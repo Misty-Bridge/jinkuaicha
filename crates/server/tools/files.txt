@@ -178,6 +178,8 @@ web/integration/check.ts
 web/integration/fixtures.sql
 web/integration/pages.ts
 web/integration/preview.ts
+web/market-pages/agreement.html
+web/market-pages/privacy.html
 web/package-lock.json
 web/package.json
 web/playwright.config.ts
@@ -195,6 +197,7 @@ web/src/detail.tsx
 web/src/main.tsx
 web/src/profile.tsx
 web/src/profit.ts
+web/src/public-market.ts
 web/src/rules.tsx
 web/src/style.css
 web/src/sw.ts

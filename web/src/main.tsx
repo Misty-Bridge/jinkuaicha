@@ -51,6 +51,7 @@ import {
 } from "lucide-react";
 import {
   list,
+  publicMarket,
   invalidatePages,
   request,
   type Board,
@@ -62,11 +63,13 @@ import {
 } from "./api";
 import {
   Login,
+  MarketAccount,
   Modal,
   Profile,
   settings,
   terms,
   useAccount,
+  useMarketFavorites,
   type Settings,
 } from "./account";
 type DetailView = typeof import("./detail").Detail;
@@ -130,9 +133,17 @@ class DetailBoundary extends Component<{
 }
 import "./style.css";
 let agreed = false;
-try {
-  localStorage.removeItem("sb_remember_pwd");
-} catch {}
+if (!publicMarket) {
+  try {
+    localStorage.removeItem("sb_remember_pwd");
+  } catch {}
+}
+const useSiteAccount = publicMarket ? useMarketFavorites : useAccount;
+function accountRoute() {
+  return publicMarket
+    ? location.hash === "#/account" || location.hash === "#/admin"
+    : /^#\/(verify|reset)$/.test(location.hash);
+}
 try {
   agreed = sessionStorage.getItem("jkc_next_agreed") === "yes";
 } catch {}
@@ -169,8 +180,8 @@ function App() {
   const [ready, accept] = useState(agreed),
     [board, choose] = useState(current),
     [dark, theme] = useState(false),
-    [login, open] = useState(/^#\/(verify|reset)$/.test(location.hash));
-  const a = useAccount(ready);
+    [login, open] = useState(accountRoute);
+  const a = useSiteAccount(ready);
   const [detail, show] = useState<Fund>(),
     [filters, expand] = useState(false),
     [wantEstimate, estimate] = useState(false);
@@ -201,7 +212,7 @@ function App() {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
   useEffect(() => {
-    if (!a.auth) {
+    if (publicMarket || !a.auth) {
       update({
         size: 50,
         show_suspended: false,
@@ -235,7 +246,11 @@ function App() {
   }, [a.auth]);
   useEffect(() => {
     function navigate() {
-      if (/^#\/(verify|reset)$/.test(location.hash)) {
+      if (accountRoute()) {
+        if (publicMarket) {
+          edit(false);
+          show(undefined);
+        }
         open(true);
         return;
       }
@@ -317,7 +332,7 @@ function App() {
       : undefined;
 
   const closing = snap?.closing;
-  const estimated = wantEstimate && !closing;
+  const estimated = !publicMarket && wantEstimate && !closing;
   const activeSort =
     closing && q.sort === "est_nav"
       ? "nav"
@@ -459,7 +474,7 @@ function App() {
       premium,
       estimated
         ? "估算折溢价"
-        : columns.includes("other_rate")
+        : publicMarket || columns.includes("other_rate")
           ? "确认折溢价"
           : "折溢价率",
     ],
@@ -504,7 +519,8 @@ function App() {
       "change_pct",
       "nav",
       "volume",
-      ...(closing ? [] : ["est_nav", "est_premium_rate", "aum"]),
+      ...(closing ? [] : ["aum"]),
+      ...(closing || publicMarket ? [] : ["est_nav", "est_premium_rate"]),
     ].includes(key);
   function clear() {
     expand(false);
@@ -532,8 +548,7 @@ function App() {
         : error;
   function close() {
     open(false);
-    if (/^#\/(verify|reset)$/.test(location.hash))
-      history.replaceState(null, "", "#/" + board);
+    if (accountRoute()) history.replaceState(null, "", "#/" + board);
   }
   return (
     <>
@@ -661,19 +676,21 @@ function App() {
                 </button>
               ))}
             </div>
-            <select
-              aria-label="净值口径"
-              disabled={!!closing}
-              value={estimated ? "est" : "nav"}
-              onChange={(e) => {
-                const est = e.target.value === "est";
-                estimate(est);
-                update({ sort: est ? "est_premium_rate" : "premium_rate" });
-              }}
-            >
-              <option value="nav">确认净值</option>
-              <option value="est">估算净值</option>
-            </select>
+            {!publicMarket && (
+              <select
+                aria-label="净值口径"
+                disabled={!!closing}
+                value={estimated ? "est" : "nav"}
+                onChange={(e) => {
+                  const est = e.target.value === "est";
+                  estimate(est);
+                  update({ sort: est ? "est_premium_rate" : "premium_rate" });
+                }}
+              >
+                <option value="nav">确认净值</option>
+                <option value="est">估算净值</option>
+              </select>
+            )}
             <button
               aria-expanded={filters}
               className="outline"
@@ -997,8 +1014,10 @@ function App() {
       {!ready ? (
         <Modal title="欢迎使用金快查">
           <p>
-            查看 LOF 与 ETF
-            折溢价，追踪自选基金。行情可能有延迟，估算净值与实际公布的净值可能不同。
+            查看 LOF 与 ETF 折溢价，追踪自选基金。
+            {publicMarket
+              ? "行情可能有延迟，折溢价按确认净值计算。自选仅保存在本机。"
+              : "行情可能有延迟，估算净值与实际公布的净值可能不同。"}
           </p>
           <p>数据仅供参考，不构成投资建议。继续前请阅读 {terms}。</p>
           <button
@@ -1027,7 +1046,9 @@ function App() {
           }}
         />
       ) : login ? (
-        a.auth ? (
+        publicMarket || !("access" in a) ? (
+          <MarketAccount close={close} count={a.codes?.length} />
+        ) : a.auth ? (
           <Profile
             key={a.auth.session_id ?? a.auth.user.id}
             account={a}

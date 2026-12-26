@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { z } from "zod";
 import { Modal, settings, type Settings } from "./account";
-import { request, message, type Session } from "./api";
+import { publicMarket, request, message, type Session } from "./api";
 export const labels = {
   close: "场内价",
   change_pct: "涨跌幅",
@@ -33,7 +33,10 @@ export const labels = {
   on_exchange_shares: "场内份额（万份）",
 };
 export type Column = keyof typeof labels;
-const keys = Object.keys(labels) as Column[];
+const available = (c: Column) =>
+  !publicMarket ||
+  (c !== "other_nav" && c !== "other_rate" && c !== "est_time");
+const keys = (Object.keys(labels) as Column[]).filter(available);
 export const standard = keys.slice(0, 5);
 const icons: Record<string, typeof LayoutList> = {
   行情概览: LayoutList,
@@ -71,7 +74,7 @@ const builtins: Record<string, Column[]> = {
   ],
 };
 export const groups: Record<string, Column[]> = {
-  确认与估算: [
+  [publicMarket ? "确认净值" : "确认与估算"]: [
     "nav",
     "other_nav",
     "other_rate",
@@ -104,7 +107,8 @@ const aliases = new Map<string, Column>([
   ["trade_date", "data_date"],
 ]);
 function canonical(raw: string): Column | undefined {
-  return keys.find((k) => k === raw) ?? aliases.get(raw);
+  const key = keys.find((k) => k === raw) ?? aliases.get(raw);
+  return key && available(key) ? key : undefined;
 }
 function decode(order: string[]) {
   return [...new Set(order.map(canonical).filter((k): k is Column => !!k))];
@@ -145,11 +149,14 @@ export function readColumns(config: unknown): Column[] {
     active.has(k),
   );
 }
-const guestKey = "jkc_guest_columns_v2";
+const guestKey = publicMarket
+  ? "jkc_public_columns_v1"
+  : "jkc_guest_columns_v2";
 export function guestPreferences() {
   try {
     const saved = localStorage.getItem(guestKey);
     if (saved) return JSON.parse(saved) as unknown;
+    if (publicMarket) return null;
     const old = JSON.parse(localStorage.getItem("lof_column_prefs_v1") ?? "{}");
     return {
       ...old,
@@ -353,6 +360,7 @@ export function Columns({
         <fieldset disabled={busy}>
           <div className="templates" role="group" aria-label="常用预设">
             {Object.entries(builtins).map(([n, cols]) => {
+              if (!cols.every(available)) return null;
               const Icon = icons[n] ?? LayoutList;
               return (
                 <button
@@ -525,7 +533,9 @@ export function Columns({
             </div>
             <div>
               {Object.entries(groups).map(([group, cols]) => {
-                const rest = cols.filter((c) => !draft.includes(c));
+                const rest = cols.filter(
+                  (c) => available(c) && !draft.includes(c),
+                );
                 return rest.length ? (
                   <section key={group}>
                     <h3>{group}</h3>

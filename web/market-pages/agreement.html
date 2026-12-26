@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>用户协议 - 金快查</title>
+    <meta name="theme-color" content="#102637" />
+    <link rel="icon" href="/brand.png" />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        color-scheme: light dark;
+        --paper: #fff;
+        --bg: #eff3f6;
+        --ink: #152d45;
+        --hint: #475f78;
+        --link: #155b88;
+        --tint: #edf5f8;
+        --border: #dae4f0;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --paper: #142330;
+          --bg: #0b1420;
+          --ink: #ecf2ff;
+          --hint: #b2c4da;
+          --link: #91c2ff;
+          --tint: #213957;
+          --border: #34485e;
+        }
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--bg);
+        font:
+          16px/1.85 "Segoe UI",
+          "PingFang SC",
+          "Microsoft YaHei",
+          sans-serif;
+        overflow-wrap: anywhere;
+      }
+      a {
+        color: var(--link);
+        text-underline-offset: 4px;
+      }
+      a:focus-visible {
+        outline: 3px solid currentColor;
+        outline-offset: 3px;
+      }
+      header {
+        background: #102637;
+        border-bottom: 3px solid #eeb657;
+        color: white;
+      }
+      header div,
+      main {
+        width: min(900px, 94%);
+        margin: auto;
+      }
+      header div {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 62px;
+        font-size: 20px;
+        font-weight: 650;
+      }
+      header img {
+        border-radius: 9px;
+      }
+      .back-btn {
+        margin-left: auto;
+        color: #fff;
+        font-size: 14px;
+        font-weight: 500;
+        padding: 8px;
+        text-decoration: none;
+      }
+      .back-btn:hover {
+        text-decoration: underline;
+      }
+      main {
+        padding: 24px 0 44px;
+      }
+      .agreement-header {
+        padding: 0 4px 18px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 26px;
+        line-height: 1.45;
+      }
+      .date {
+        color: var(--hint);
+        font-size: 14px;
+        margin-top: 4px;
+      }
+      .agreement-content {
+        padding: 30px clamp(20px, 5vw, 54px);
+        background: var(--paper);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+      }
+      .intro {
+        color: var(--ink);
+        padding: 12px 18px;
+        background: var(--tint);
+        border-left: 3px solid var(--link);
+      }
+      h2 {
+        font-size: 19px;
+        line-height: 1.55;
+        margin: 28px 0 8px;
+        padding-top: 20px;
+        border-top: 1px solid var(--border);
+      }
+      h2:first-of-type {
+        border: 0;
+        padding-top: 0;
+      }
+      p + p {
+        margin-top: 12px;
+      }
+      @media (max-width: 540px) {
+        body {
+          font-size: 15px;
+        }
+        header div {
+          min-height: 54px;
+        }
+        h1 {
+          font-size: 22px;
+        }
+        h2 {
+          font-size: 17px;
+          margin-top: 20px;
+        }
+        .agreement-content {
+          padding: 18px 15px;
+        }
+        .intro {
+          padding: 10px 12px;
+        }
+        main {
+          padding-top: 18px;
+        }
+      }
+      @media print {
+        header {
+          display: none;
+        }
+        :root {
+          color-scheme: light;
+          --ink: black;
+          --bg: white;
+          --paper: white;
+          --link: black;
+          --hint: #333;
+        }
+        main {
+          width: 100%;
+          padding: 0;
+        }
+        .agreement-content {
+          padding: 0;
+          border: 0;
+        }
+        h2 {
+          break-after: avoid;
+        }
+        body {
+          font-size: 11pt;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <img src="/brand.png" width="32" height="32" alt="" />金快查<a
+          href="/index.html"
+          class="back-btn"
+          >← 返回首页</a
+        >
+      </div>
+    </header>
+    <main class="agreement-container">
+      <div class="agreement-header">
+        <h1>金快查 用户协议</h1>
+        <p class="date">新版网页 · 2026年12月27日</p>
+      </div>
+      <div class="agreement-content">
+        <p class="intro">
+          <strong>新版公开行情无需登录。</strong
+          >金快查由个人开发者独立运营。新版账号服务尚未启用。已有账号请从<a
+            href="/classic"
+            >旧版入口</a
+          >使用原有服务。
+        </p>
+        <h2>一、行情与数据</h2>
+        <p>
+          金快查用于查询 LOF 和 ETF
+          的场内价格、净值、折溢价、成交和历史数据。浏览器直接从现有公开行情接口读取数据。您可以搜索、筛选并管理本机自选。页面在前台每五分钟尝试刷新，您也可以手动重试。实际行情取决于交易日、数据源和服务状态。
+        </p>
+        <p>
+          服务中断时，页面可能保留上次成功读取的内容。请查看行情日期、估值时间和过期提示，恢复联网后再刷新。数据缺失时请勿把横线理解为零。
+        </p>
+        <h2>二、使用风险</h2>
+        <p>
+          价格、确认净值与估算净值可能对应不同时间。跨境产品还可能受时差、汇率、市场休市、额度和申赎限制影响。折溢价与按输入参数计算的收益均不代表可成交或可实现的收益。
+        </p>
+        <p>
+          页面仅整理和展示信息，不接受交易委托，不提供投资建议。请自行核对基金公告、交易规则与适用费率。
+        </p>
+        <h2>三、本机自选与旧版账号</h2>
+        <p>
+          新版自选保存在当前网站的浏览器中，不会通过新版账号同步。换用设备、浏览器、域名或清除网站数据后，原列表可能无法显示。
+        </p>
+        <p>
+          新版尚未启用账号注册、登录、找回密码或云端同步。旧版登录状态不会成为新版登录状态。使用原服务前，请阅读<a
+            href="/classic-agreement"
+            >旧版用户协议</a
+          >和<a href="/classic-privacy">旧版隐私政策</a
+          >。共用设备上请留意账号归属并在使用后退出。
+        </p>
+        <h2>四、使用规范</h2>
+        <p>
+          请妥善保管密码、验证信息和登录状态。请勿冒用他人身份、访问未获授权的资料、干扰服务运行或上传无权使用的内容。未成年人请在监护人陪同下阅读本说明。
+        </p>
+        <h2>五、资料管理与联系</h2>
+        <p>
+          请阅读<a href="/pages/privacy.html">隐私政策</a
+          >，了解行情请求、本机存储和清除方式。<!--feedback--><a
+            href="https://github.com/Misty-Bridge/jinkuaicha/issues"
+            target="_blank"
+            rel="noopener noreferrer"
+            >打开公开反馈渠道</a
+          >。<!--/feedback-->反馈帖公开可见，请勿在帖内提交个人信息、邮箱、账号标识、密码、验证码或私密截图。涉及账号的事项须另行核实身份。
+        </p>
+      </div>
+    </main>
+  </body>
+</html>

@@ -12,6 +12,7 @@ import {
 import { z } from "zod";
 import { Modal } from "./account";
 import {
+  publicMarket,
   fund,
   decimal,
   message,
@@ -476,8 +477,7 @@ const History = memo(function History({ data }: { data: Row[] }) {
                     "收盘（元）",
                     "确认（元）",
                     "净值日期",
-                    "估算（元）",
-                    "估算时点（北京）",
+                    ...(publicMarket ? [] : ["估算（元）", "估算时点（北京）"]),
                     "折溢价",
                     "场内份额（万份）",
                   ].map((h) => (
@@ -497,8 +497,14 @@ const History = memo(function History({ data }: { data: Row[] }) {
                       <td>{display(p, "price")}</td>
                       <td>{display(p, "nav")}</td>
                       <td>{p.nav_date ?? "—"}</td>
-                      <td>{display(p, "est_nav")}</td>
-                      <td>{p.est_nav == null ? "—" : time(p.est_nav_time)}</td>
+                      {!publicMarket && (
+                        <>
+                          <td>{display(p, "est_nav")}</td>
+                          <td>
+                            {p.est_nav == null ? "—" : time(p.est_nav_time)}
+                          </td>
+                        </>
+                      )}
                       <td>{pct(p.premium_rate)}</td>
                       <td>{display(p, "on_exchange_shares")}</td>
                     </tr>
@@ -592,7 +598,7 @@ const Chart = memo(function Chart({ code }: { code: string }) {
             {k}
           </button>
         ))}
-        {group === groups[0] && (
+        {!publicMarket && group === groups[0] && (
           <label>
             <input
               type="checkbox"
@@ -964,6 +970,7 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
         if (c.signal.aborted) return;
         set(item);
         if (
+          !publicMarket &&
           item.est_nav == null &&
           item.report_date &&
           !/QDII/i.test(item.fund_type ?? "")
@@ -1009,9 +1016,11 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
         aria-label="详情快捷入口"
       >
         <button onClick={() => jump(".trend")}>看走势</button>
-        <button disabled={!info} onClick={() => jump(".profit")}>
-          算收益
-        </button>
+        {!publicMarket && (
+          <button disabled={!info} onClick={() => jump(".profit")}>
+            算收益
+          </button>
+        )}
         <button disabled={!info} onClick={() => jump(".holdingList")}>
           看持仓
         </button>
@@ -1040,10 +1049,12 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
           净值日期: f.nav_date,
           确认折溢价: pct(f.premium_rate),
           三日均溢价: pct(f.avg_premium_3d),
-          估算净值: decimal(f.est_nav, 4),
-          估算时点: time(f.est_nav_time),
+          ...(!publicMarket && {
+            估算净值: decimal(f.est_nav, 4),
+            估算时点: time(f.est_nav_time),
+          }),
           持仓报告日: info?.report_date ?? "未知，仅供参考",
-          估算折溢价: pct(f.est_premium_rate),
+          ...(!publicMarket && { 估算折溢价: pct(f.est_premium_rate) }),
           成交额: money(f.amount),
           申购:
             f.purchase_status === "open"
@@ -1072,11 +1083,20 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
       <Chart code={f.code} />
       {info && (
         <>
-          <Profit f={info} estimated={estimated} />
+          {!publicMarket && <Profit f={info} estimated={estimated} />}
           <Holdings info={info} />
         </>
       )}
-      <small>估算时点按北京时间展示，缺失时不以拉取时间替代。</small>
+      {publicMarket ? (
+        <small>
+          公开行情无法核验完整费率和测算时点，暂不提供收益测算。
+          <a href="/classic" rel="noreferrer">
+            打开旧版
+          </a>
+        </small>
+      ) : (
+        <small>估算时点按北京时间展示，缺失时不以拉取时间替代。</small>
+      )}
     </Modal>
   );
 }

@@ -31,29 +31,57 @@ export function feedbackLink(value: string = projectIssues) {
   );
 }
 const feedback = feedbackLink(process.env.JKC_PUBLIC_FEEDBACK_URL?.trim());
-export default defineConfig({
-  plugins: [
-    {
-      name: "public-feedback",
-      apply: "build",
-      writeBundle(opts) {
-        if (!opts.dir) return;
-        for (const name of ["privacy", "agreement"]) {
-          const path = join(opts.dir, "pages", name + ".html"),
-            text = readFileSync(path, "utf8");
-          const slot = /<!--feedback-->[\s\S]*?<!--\/feedback-->/;
-          if (!slot.test(text)) throw Error("反馈入口定位失败");
-          writeFileSync(
-            path,
-            text.replace(slot, () => feedback),
+export default defineConfig(({ command, mode }) => {
+  const publicMarket =
+    command === "build" &&
+    mode === "production" &&
+    process.env.JKC_PUBLIC_MARKET === "1";
+  return {
+    plugins: [
+      {
+        name: "public-market-csp",
+        apply: "build",
+        transformIndexHtml(html) {
+          if (!publicMarket) return html;
+          const original = "connect-src 'self';";
+          if (html.split(original).length !== 2)
+            throw Error("公开行情连接策略定位失败");
+          return html.replace(
+            original,
+            "connect-src 'self' https://api.jinkuaicha.com;",
           );
-        }
+        },
       },
+      {
+        name: "public-feedback",
+        apply: "build",
+        writeBundle(opts) {
+          if (!opts.dir) return;
+          for (const name of ["privacy", "agreement"]) {
+            const path = join(opts.dir, "pages", name + ".html"),
+              text = readFileSync(
+                publicMarket
+                  ? new URL("./market-pages/" + name + ".html", import.meta.url)
+                  : path,
+                "utf8",
+              );
+            const slot = /<!--feedback-->[\s\S]*?<!--\/feedback-->/;
+            if (!slot.test(text)) throw Error("反馈入口定位失败");
+            writeFileSync(
+              path,
+              text.replace(slot, () => feedback),
+            );
+          }
+        },
+      },
+    ],
+    define: {
+      __CLOSING_PIN__: JSON.stringify(pin),
+      __PUBLIC_MARKET__: publicMarket,
     },
-  ],
-  define: { __CLOSING_PIN__: JSON.stringify(pin) },
-  envDir: false,
-  worker: { rollupOptions: { output: { entryFileNames: "sw.js" } } },
-  server: { proxy },
-  preview: { proxy },
+    envDir: false,
+    worker: { rollupOptions: { output: { entryFileNames: "sw.js" } } },
+    server: { proxy },
+    preview: { proxy },
+  };
 });

@@ -1,12 +1,13 @@
 import { useState, type ReactNode } from "react";
 import {
   CalendarDays,
+  CircleCheck,
   Clock3,
   TriangleAlert,
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
-import { pct, tone, money, decimal, type Fund, cross, time } from "./api";
+import { pct, tone, money, decimal, type Fund, cross, time, publicMarket } from "./api";
 import { labels, type Column } from "./columns";
 function asOf(value?: string | null, estimated = false) {
   if (!value) return <small>{estimated ? "时点未知" : "—"}</small>;
@@ -245,15 +246,22 @@ export function Dates({
         <CalendarDays aria-hidden="true" />
         行情日期 {dates.length > 1 ? "多日，见各基金" : date || "—"}
       </small>
-      <small>
-        <Clock3 aria-hidden="true" />
-        估值时间{" "}
-        {estimates.length > 1
-          ? "见各基金"
-          : estimates[0]
-            ? time(estimates[0])
-            : "暂无"}
-      </small>
+      {publicMarket ? (
+        <small>
+          <CircleCheck aria-hidden="true" />
+          采用确认净值
+        </small>
+      ) : (
+        <small>
+          <Clock3 aria-hidden="true" />
+          估值时间{" "}
+          {estimates.length > 1
+            ? "见各基金"
+            : estimates[0]
+              ? time(estimates[0])
+              : "暂无"}
+        </small>
+      )}
       {stale && (
         <small className="stale">
           <TriangleAlert aria-hidden="true" />

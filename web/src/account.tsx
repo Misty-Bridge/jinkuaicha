@@ -11,8 +11,10 @@ import { z } from "zod";
 import {
   Failure,
   changeWatch,
+  code,
   localCodes,
   message,
+  publicMarket,
   request,
   session,
   watchlist,
@@ -66,15 +68,108 @@ export function Modal({
 }
 export const terms = (
   <>
-    <a href="/pages/agreement.html" target="_blank" rel="noopener">
+    <a
+      href="/pages/agreement.html"
+      target="_blank"
+      rel={publicMarket ? "noreferrer" : "noopener"}
+    >
       用户协议
     </a>{" "}
     和{" "}
-    <a href="/pages/privacy.html" target="_blank" rel="noopener">
+    <a
+      href="/pages/privacy.html"
+      target="_blank"
+      rel={publicMarket ? "noreferrer" : "noopener"}
+    >
       隐私政策
     </a>
   </>
 );
+
+// The static site shares an origin with /classic. Its watchlist must never
+// read or overwrite the classic site's local or synced account data.
+const marketKey = "jkc_public_favorites_v1";
+function marketCodes() {
+  try {
+    const raw = localStorage.getItem(marketKey) ?? "[]";
+    return [...new Set(code.array().parse(JSON.parse(raw)))];
+  } catch {
+    return null;
+  }
+}
+export function useMarketFavorites() {
+  const [codes, setCodes] = useState(marketCodes);
+  const [notice, say] = useState("");
+  useEffect(() => {
+    function sync() {
+      setCodes(marketCodes());
+    }
+    function changed(e: StorageEvent) {
+      if (e.key === null || e.key === marketKey) sync();
+    }
+    window.addEventListener("storage", changed);
+    window.addEventListener("pageshow", sync);
+    return () => {
+      window.removeEventListener("storage", changed);
+      window.removeEventListener("pageshow", sync);
+    };
+  }, []);
+  function toggle(value: string) {
+    const current = marketCodes();
+    if (!current || !code.safeParse(value).success) {
+      setCodes(current);
+      return;
+    }
+    const next = current.includes(value)
+      ? current.filter((c) => c !== value)
+      : [...current, value];
+    try {
+      localStorage.setItem(marketKey, JSON.stringify(next));
+      setCodes(next);
+      say("");
+    } catch {
+      say("无法保存本机自选，请检查浏览器存储权限");
+    }
+  }
+  return {
+    auth: undefined,
+    busy: false,
+    codes,
+    notice,
+    say,
+    toggle,
+    fail: (e: unknown) => say(message(e)),
+  };
+}
+
+export function MarketAccount({
+  close,
+  count,
+}: {
+  close: () => void;
+  count?: number;
+}) {
+  return (
+    <Modal title="用户中心" close={close}>
+      <h3>本机自选{count !== undefined && ` · ${count} 只`}</h3>
+      <p>
+        新版暂时只在当前浏览器保存自选。清除网站数据或更换设备后，无法在这里找回这些自选。
+      </p>
+      <p>
+        账号服务和云端自选尚未切换到新版。要查看原账号和旧版自选，请前往旧版。
+      </p>
+      <div className="line">
+        <a href="/classic" rel="noreferrer" referrerPolicy="no-referrer">
+          前往旧版金快查
+        </a>
+        <button type="button" onClick={close}>
+          继续查看行情
+        </button>
+      </div>
+      <p className="muted">{terms}</p>
+    </Modal>
+  );
+}
 function save(codes: string[]) {
   localStorage.setItem("lof_favorites", JSON.stringify(codes));
 }

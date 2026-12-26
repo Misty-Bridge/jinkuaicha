@@ -100,6 +100,10 @@ const envelope = z.object({
     })
     .optional(),
 });
+declare const __PUBLIC_MARKET__: boolean;
+export const publicMarket =
+  typeof __PUBLIC_MARKET__ !== "undefined" && __PUBLIC_MARKET__;
+let clearPublic: (() => void) | undefined;
 export const base = "/api/v1/";
 export async function request(
   path: string,
@@ -111,6 +115,24 @@ export async function request(
   } = {},
 ) {
   const { method, body, auth, signal } = options;
+  if (publicMarket) {
+    if (method !== undefined || body !== undefined || auth !== undefined)
+      throw new Failure(403);
+    if (path === "auth/capabilities")
+      return envelope.parse({
+        code: 0,
+        data: {
+          mode: "off",
+          registration: false,
+          recovery: false,
+          avatars: false,
+          management: false,
+          rules: false,
+        },
+      });
+    const legacy = await import("./public-market");
+    return envelope.parse(await legacy.readDetail(path, signal));
+  }
   const timeout = AbortSignal.timeout(15000);
   const res = await fetch(base + path, {
     method,
@@ -274,6 +296,7 @@ const pending = new Map<string, Flight>();
 const recent = new Map<string, { page: Page; expires: number }>();
 
 export function invalidatePages() {
+  clearPublic?.();
   recent.clear();
   for (const f of pending.values()) f.controller.abort();
   pending.clear();
@@ -287,6 +310,12 @@ export async function list(
   subset?: string[],
 ) {
   signal.throwIfAborted();
+  if (publicMarket) {
+    const legacy = await import("./public-market");
+    signal.throwIfAborted();
+    clearPublic = legacy.invalidate;
+    return legacy.listPublic(query, signal, subset);
+  }
   const params = new URLSearchParams(query);
   if (
     subset ||
