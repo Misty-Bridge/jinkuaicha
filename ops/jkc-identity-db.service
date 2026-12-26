@@ -1,0 +1,26 @@
+[Unit]
+Description=JinKuaicha isolated identity PostgreSQL
+After=local-fs.target
+
+[Service]
+Type=notify
+User=jkc_pg
+Group=jkc_pg
+RuntimeDirectory=jkc-identity
+RuntimeDirectoryMode=0750
+ExecStart=/usr/lib/postgresql/14/bin/postgres -D /var/lib/jkc-identity/data
+KillSignal=SIGINT
+TimeoutStopSec=90
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/jkc-identity
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+TasksMax=48

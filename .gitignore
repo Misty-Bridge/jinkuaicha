@@ -1,0 +1,14 @@
+/target/
+node_modules/
+dist/
+.env*
+*.log
+*.pem
+*.key
+*.pfx
+*.dump
+coverage/
+test-results/
+playwright-report/
+.bench/
+*.tsbuildinfo

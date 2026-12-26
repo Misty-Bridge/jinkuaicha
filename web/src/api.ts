@@ -1,0 +1,208 @@
+import { z } from "zod";
+const num = z.number().nullish(),
+  str = z.string().nullish();
+export const code = z.string().regex(/^\d{6}$/);
+export const fund = z.object({
+  code,
+  name: z.string(),
+  fund_type: str,
+  market: str,
+  trade_date: str,
+  nav_date: str,
+  est_nav_time: str,
+  price: num,
+  nav: num,
+  est_nav: num,
+  premium_rate: num,
+  est_premium_rate: num,
+  avg_premium_3d: num,
+  change_pct: num,
+  amount: num,
+  filter_amount: num,
+  turnover_rate: num,
+  volume: num,
+  purchase_status: str,
+  suspension_status: str,
+  is_suspended: z.boolean().nullish(),
+  can_purchase: z.boolean().nullish(),
+});
+export type Fund = z.infer<typeof fund>;
+export const session = z.object({
+  token: z.string().min(1),
+  expires_at: z.string().datetime({ offset: true }),
+  user: z.object({
+    id: z.string(),
+    email: z.string(),
+    nickname: str,
+    role: z.string().optional(),
+  }),
+});
+export type Session = z.infer<typeof session>;
+export class Failure extends Error {
+  constructor(public status: number) {
+    super(
+      (
+        {
+          401: "登录已失效，请重新登录",
+          403: "当前无权执行此操作",
+          404: "暂无对应数据",
+          409: "操作冲突，请核对后重试",
+          429: "请求过于频繁，请稍后再试",
+          502: "服务响应异常，请稍后重试",
+          503: "服务暂不可用，请稍后重试",
+          400: "请检查输入内容",
+          422: "请检查输入内容",
+        } as Record<number, string>
+      )[status] ?? "请求失败，请稍后重试",
+    );
+  }
+}
+export function message(e: unknown) {
+  return !navigator.onLine
+    ? "网络已断开，请联网后重试"
+    : e instanceof Failure
+      ? e.message
+      : e instanceof z.ZodError || e instanceof SyntaxError
+        ? "返回数据格式异常，请重试"
+        : e instanceof DOMException && e.name === "TimeoutError"
+          ? "请求超时，请重试"
+          : "无法连接服务，请检查网络";
+}
+const envelope = z.object({
+  code: z.number(),
+  data: z.unknown(),
+  meta: z
+    .object({
+      kpi: z
+        .object({
+          premium_count: z.number(),
+          discount_count: z.number(),
+          flat_count: z.number(),
+          avg_premium_rate: num,
+        })
+        .nullish(),
+      data_timestamp: str,
+      latest_trading_date: str,
+      data_type: str,
+      realtime_available: z.boolean().optional(),
+      total: z.number().int().nonnegative(),
+    })
+    .optional(),
+});
+export const base = "/api/v1/";
+export async function request(
+  path: string,
+  options: {
+    method?: "POST" | "DELETE" | "PUT" | "PATCH";
+    body?: object;
+    auth?: Session;
+    signal?: AbortSignal;
+  } = {},
+) {
+  const { method, body, auth, signal } = options;
+  const timeout = AbortSignal.timeout(15000);
+  const res = await fetch(base + path, {
+    method,
+    cache: "no-store",
+    mode: "same-origin",
+    credentials: "omit",
+    redirect: "error",
+    headers: {
+      Accept: "application/json",
+      ...(body && { "Content-Type": "application/json" }),
+      ...(auth && { Authorization: "Bearer " + auth.token }),
+    },
+    body: body && JSON.stringify(body),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+  });
+  if (!res.ok) throw new Failure(res.status);
+  if (
+    !res.headers
+      .get("content-type")
+      ?.toLowerCase()
+      .startsWith("application/json")
+  )
+    throw new SyntaxError();
+  const data = envelope.parse(await res.json());
+  if (data.code !== 0) throw new Failure(data.code);
+  return data;
+}
+export type Board = "lof" | "etf" | "favorites";
+export async function list(query: string, signal: AbortSignal) {
+  const { data, meta } = await request("funds?" + query, { signal });
+  const rows = fund.array().parse(data);
+  if (!meta || rows.length > meta.total || rows.length > 100)
+    throw new Failure(502);
+  return {
+    rows,
+    meta,
+    query,
+    at: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+  };
+}
+export async function watchlist(auth: Session) {
+  return z
+    .array(z.object({ fund_code: code }))
+    .parse((await request("watchlist", { auth })).data)
+    .map((item) => item.fund_code);
+}
+export async function changeWatch(
+  auth: Session,
+  value: string,
+  remove: boolean,
+) {
+  const { data } = await (remove
+    ? request("watchlist/" + value, { method: "DELETE", auth })
+    : request("watchlist", {
+        method: "POST",
+        auth,
+        body: { fund_code: value },
+      }));
+  if (remove) z.object({ deleted: z.boolean() }).parse(data);
+  else
+    z.object({ fund_code: z.literal(value), added: z.boolean() }).parse(data);
+}
+export function localCodes() {
+  try {
+    return [
+      ...new Set(
+        code
+          .array()
+          .parse(JSON.parse(localStorage.getItem("lof_favorites") ?? "[]")),
+      ),
+    ];
+  } catch {
+    return null;
+  }
+}
+
+const formats = [0, 1, 2, 3, 4].map(
+  (d) =>
+    new Intl.NumberFormat("zh-CN", {
+      minimumFractionDigits: d,
+      maximumFractionDigits: d,
+      useGrouping: false,
+    }),
+);
+export function decimal(n: number | null | undefined, d: 0 | 2 | 3 | 4 = 2) {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const formatted = formats[d]!.format(n);
+  return Number(formatted) === 0 ? formats[d]!.format(0) : formatted;
+}
+export function money(n?: number | null) {
+  if (n == null || !Number.isFinite(n)) return "—";
+  const amount = Math.abs(n);
+  if (Number(decimal(amount / 1e4)) >= 1e4) return decimal(n / 1e8) + "亿元";
+  if (Number(decimal(amount)) >= 1e4) return decimal(n / 1e4) + "万元";
+  return decimal(n) + "元";
+}
+export function pct(n?: number | null) {
+  const value = decimal(n);
+  return value === "—" ? value : (Number(value) > 0 ? "+" : "") + value + "%";
+}
+export function tone(n?: number | null) {
+  const value = Number(decimal(n));
+  return value > 0 ? "up" : value < 0 ? "down" : "";
+}
+export const cross = (f: Fund) =>
+  f.fund_type === "QDII" || f.fund_type === "指数型-海外股票";

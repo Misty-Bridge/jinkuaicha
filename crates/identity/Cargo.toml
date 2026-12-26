@@ -1,0 +1,28 @@
+[package]
+name = "jkc-identity"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+bcrypt = "0.17"
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
+rand = "0.8"
+hex = "0.4"
+email_address = "0.2"
+
+async-trait = "0.1"
+png = "0.18"
+
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+zeroize = "1"
+
+[dev-dependencies]
+tower.workspace = true

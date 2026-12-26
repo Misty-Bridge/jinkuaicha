@@ -1,0 +1,101 @@
+{
+  "as_of": "2026-06-12",
+  "calendar": [
+    {
+      "trade_date": "2026-06-10",
+      "is_trading": true
+    },
+    {
+      "trade_date": "2026-06-11",
+      "is_trading": true
+    },
+    {
+      "trade_date": "2026-06-12",
+      "is_trading": true
+    },
+    {
+      "trade_date": "2026-06-13",
+      "is_trading": false
+    },
+    {
+      "trade_date": "2026-06-14",
+      "is_trading": false
+    }
+  ],
+  "listings": [
+    {
+      "code": "501997",
+      "name": "样本ETF联接LOF"
+    },
+    {
+      "code": "159997",
+      "name": "样本海外ETF",
+      "category": "ETF",
+      "fund_type": "QDII"
+    }
+  ],
+  "portfolios": [
+    {
+      "fund_code": "501997",
+      "report_date": "2026-03-31",
+      "positions": [
+        {
+          "asset_code": "600001",
+          "market": "SH",
+          "name": "模拟股票",
+          "weight": 10
+        }
+      ]
+    },
+    {
+      "fund_code": "159997",
+      "report_date": "2026-03-31",
+      "positions": [
+        {
+          "asset_code": "MOCK",
+          "market": "US",
+          "name": "模拟外币持仓",
+          "weight": 12
+        }
+      ]
+    }
+  ],
+  "history": [
+    {
+      "code": "501997",
+      "trade_date": "2026-06-10",
+      "open": 1,
+      "high": 1.15,
+      "low": 0.95,
+      "close": 1,
+      "volume": 100,
+      "amount": 11000,
+      "nav": 1,
+      "nav_date": "2026-06-10"
+    },
+    {
+      "code": "501997",
+      "trade_date": "2026-06-11",
+      "open": 1,
+      "high": 1.15,
+      "low": 0.95,
+      "close": 1.1,
+      "volume": 100,
+      "amount": 11000,
+      "nav": 1,
+      "nav_date": "2026-06-11"
+    },
+    {
+      "code": "159997",
+      "trade_date": "2026-06-11",
+      "open": 1,
+      "high": 1.15,
+      "low": 0.95,
+      "close": 1,
+      "volume": 100,
+      "amount": 11000,
+      "nav": 1,
+      "nav_date": "2026-06-11"
+    }
+  ]
+}

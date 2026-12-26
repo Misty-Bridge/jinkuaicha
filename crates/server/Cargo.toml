@@ -1,0 +1,27 @@
+[package]
+name = "jkc-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+jkc-identity = { path = "../identity" }
+jkc-market = { path = "../market" }
+
+tower-http = { version = "0.6", features = ["cors"] }
+url = "2"
+
+jkc-operations = { path = "../operations", optional = true }
+
+jkc-formula = { path = "../formula", optional = true }
+
+[features]
+formula = ["dep:jkc-formula"]
+operations = ["dep:jkc-operations"]
+
+[dev-dependencies]
+tower.workspace = true

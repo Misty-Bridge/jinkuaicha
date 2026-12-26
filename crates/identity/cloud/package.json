@@ -1,0 +1,9 @@
+{
+  "name":"jkc-private-adapters",
+  "version":"0.1.0",
+  "private":true,
+  "type":"module",
+  "engines":{"node":">=24"},
+  "scripts":{"test":"node --test adapters.test.ts"},
+  "dependencies":{"@alicloud/dm20151123":"1.11.2","ali-oss":"6.23.0"}
+}

@@ -1,0 +1,16 @@
+[package]
+name = "jkc-operations"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+jkc-identity = { path = "../identity" }
+
+[dev-dependencies]
+tower.workspace = true

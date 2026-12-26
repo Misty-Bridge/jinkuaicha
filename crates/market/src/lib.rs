@@ -1,0 +1,526 @@
+mod assets;
+mod data;
+pub mod math;
+mod profit;
+mod supplement;
+use axum::{
+    extract::{rejection::QueryRejection, Path, Query, State},
+    http::StatusCode,
+    routing::get,
+    Json, Router,
+};
+use chrono::{NaiveDate, Utc};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Default)]
+pub struct Feed {
+    /// Only publish validated, fresh quotes. Empty is the closing snapshot.
+    pub quotes: HashMap<String, math::Quote>,
+    pub trading: bool,
+}
+#[derive(Clone)]
+struct Market {
+    pool: Option<PgPool>,
+    database_feed: bool,
+    updates: data::Updates,
+    feed: Arc<dyn Fn() -> Arc<Feed> + Send + Sync>,
+}
+
+pub fn router(pool: Option<PgPool>) -> Router {
+    routes(pool, true, || Arc::new(Feed::default()))
+}
+pub fn with_feed(
+    pool: Option<PgPool>,
+    feed: impl Fn() -> Arc<Feed> + Send + Sync + 'static,
+) -> Router {
+    routes(pool, false, feed)
+}
+fn routes(
+    pool: Option<PgPool>,
+    database_feed: bool,
+    feed: impl Fn() -> Arc<Feed> + Send + Sync + 'static,
+) -> Router {
+    Router::new()
+        .route("/api/v1/data/fund/{code}", get(data::fund))
+        .route("/api/v1/data/asset/{code}", get(data::asset))
+        .route("/api/v1/data/batch", get(data::batch))
+        .route("/api/v1/stream", get(data::stream))
+        .route("/api/v1/assets", get(assets::list))
+        .route("/api/v1/assets/{code}", get(assets::detail))
+        .route("/api/v1/assets/{code}/funds", get(assets::funds))
+        .route("/api/v1/assets/{code}/chart", get(assets::chart))
+        .route("/api/v1/funds", get(list))
+        .route("/api/v1/funds/batch", get(batch))
+        .route("/api/v1/funds/rankings", get(rankings))
+        .route("/api/v1/funds/{code}", get(detail))
+        .route("/api/v1/funds/{code}/holdings", get(supplement::holdings))
+        .route("/api/v1/funds/{code}/est_nav", get(supplement::estimate))
+        .route("/api/v1/funds/{code}/profit", get(profit::profit))
+        .route("/api/v1/funds/{code}/chart", get(chart))
+        .with_state(Market {
+            pool,
+            database_feed,
+            updates: Default::default(),
+            feed: Arc::new(feed),
+        })
+}
+
+#[derive(Deserialize, Default)]
+struct Params {
+    show_suspended: Option<bool>,
+    codes: Option<String>,
+    page: Option<u32>,
+    size: Option<u32>,
+    sort: Option<String>,
+    order: Option<String>,
+    search: Option<String>,
+    fund_type: Option<String>,
+    filter_mode: Option<String>,
+    premium_min: Option<f64>,
+    premium_max: Option<f64>,
+    amount_max: Option<f64>,
+    turnover_min: Option<f64>,
+    amount_min: Option<f64>,
+}
+type Failure = (StatusCode, Json<Value>);
+type Reply = Result<Json<Value>, Failure>;
+fn fail(status: StatusCode, msg: &str) -> Failure {
+    (status, Json(json!({"code":status.as_u16(),"message":msg})))
+}
+fn bad() -> Failure {
+    fail(StatusCode::UNPROCESSABLE_ENTITY, "invalid parameters")
+}
+fn unavailable() -> Failure {
+    fail(StatusCode::SERVICE_UNAVAILABLE, "service unavailable")
+}
+fn success(data: impl serde::Serialize) -> Json<Value> {
+    Json(json!({"code":0,"message":"success","data":data}))
+}
+
+fn code6(code: String) -> Result<String, Failure> {
+    if code.is_empty() || code.len() > 6 || !code.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(bad());
+    }
+    Ok(format!("{code:0>6}"))
+}
+
+async fn list(State(m): State<Market>, q: Result<Query<Params>, QueryRejection>) -> Reply {
+    fetch(m, q.map_err(|_| bad())?.0, None).await
+}
+async fn detail(State(m): State<Market>, Path(code): Path<String>) -> Reply {
+    fetch(m, Params::default(), Some(code6(code)?)).await
+}
+fn codes(raw: &str, limit: usize) -> Result<Vec<String>, Failure> {
+    let values = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(limit + 1)
+        .map(|s| code6(s.to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if values.len() > limit {
+        return Err(bad());
+    }
+    Ok(values)
+}
+#[derive(Deserialize)]
+struct Batch {
+    codes: String,
+}
+async fn batch(State(m): State<Market>, q: Result<Query<Batch>, QueryRejection>) -> Reply {
+    let input = q.map_err(|_| bad())?.codes.clone();
+    codes(&input, 50)?;
+    let mut response = fetch(
+        m,
+        Params {
+            codes: Some(input),
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+    response.0.as_object_mut().unwrap().remove("meta");
+    Ok(response)
+}
+async fn rankings(State(m): State<Market>) -> Reply {
+    fetch(
+        m,
+        Params {
+            sort: Some("premium_rate".into()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+}
+const SORT: &[&str] = &[
+    "est_nav",
+    "est_premium_rate",
+    "premium_rate",
+    "close",
+    "amount",
+    "turnover_rate",
+    "change_pct",
+    "nav",
+    "volume",
+    "float_share",
+    "aum",
+    "code",
+    "name",
+];
+const EXTRA: &[&str] = &[
+    "category",
+    "suspension_status",
+    "purchase_status",
+    "float_share",
+    "is_suspended",
+];
+
+fn statement(q: &Params, cols: &[String], detail: bool) -> String {
+    let available = |k: &str| cols.iter().any(|c| c == k);
+    let sort = q
+        .sort
+        .as_deref()
+        .filter(|k| SORT.contains(k) && (*k != "float_share" || available(k)))
+        .unwrap_or("amount");
+    let dir = if q
+        .order
+        .as_deref()
+        .unwrap_or("desc")
+        .eq_ignore_ascii_case("desc")
+    {
+        "DESC"
+    } else {
+        "ASC"
+    };
+    let optional = EXTRA
+        .iter()
+        .filter(|k| available(k))
+        .map(|k| format!("s.{k},"))
+        .collect::<String>();
+    let suspension = if q.show_suspended == Some(false) {
+        let flag = if available("is_suspended") {
+            "s.is_suspended"
+        } else {
+            "NULL"
+        };
+        let status = if available("suspension_status") {
+            "s.suspension_status='suspended'"
+        } else {
+            "NULL"
+        };
+        format!("NOT coalesce(rt.suspended,{flag},{status},false) AND")
+    } else {
+        String::new()
+    };
+    include_str!("list.sql")
+        .replace("/*suspension*/", &suspension)
+        .replace("/*sort*/", &format!("{sort} {dir}"))
+        .replace("/*optional*/", &optional)
+        .replace(
+            "/*detail*/",
+            if detail {
+                include_str!("detail.sql")
+            } else {
+                ""
+            },
+        )
+}
+
+#[derive(Default)]
+struct Sources {
+    price: bool,
+    estimate: bool,
+}
+
+// A historical slice can predate the worker's eligibility checks. Do not
+// display an incomplete domestic-only estimate for a known overseas portfolio.
+const LEGACY_GUARD: &str = r#"
+ AND EXISTS (
+   SELECT FROM fund_info fi WHERE fi.code=__CODE__
+   AND upper(concat_ws(' ',fi.name,fi.fund_type,fi.index_code)) !~
+       '(QDII|海外|全球|美股|纳斯达克|标普|港股|恒生|恒指|香港|中概|日经|日本|越南|印度|德国|法国|欧洲|东南亚)'
+   AND NOT EXISTS (
+      SELECT FROM fund_asset_map fm LEFT JOIN asset_master a ON a.code=fm.asset_code
+      WHERE fm.fund_code=fi.code
+      AND fm.report_date=(SELECT max(report_date) FROM fund_asset_map WHERE fund_code=fi.code)
+      AND NOT coalesce(
+        (upper(trim(a.market))='SH' AND fm.asset_code ~ '^(sh)?6[0-9]{5}$') OR
+        (upper(trim(a.market))='SZ' AND fm.asset_code ~ '^(sz)?[03][0-9]{5}$'), false)
+   )
+ )
+"#;
+const CAN_ESTIMATE:&str="EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('fund_est_nav')
+    AND has_table_privilege(attrelid,'SELECT') AND attname='snapshot_time' AND attnum>0 AND NOT attisdropped)
+    AND NOT EXISTS (SELECT FROM unnest(ARRAY['fund_info','fund_asset_map','asset_master']) t(rel)
+        WHERE NOT coalesce(has_table_privilege(to_regclass(rel),'SELECT'),false))";
+
+impl Sources {
+    async fn detect(m: &Market, pool: &PgPool) -> Result<Self, Failure> {
+        if !m.database_feed {
+            return Ok(Self::default());
+        }
+        let check=format!("SELECT coalesce(has_table_privilege(to_regclass('ingest_point'),'SELECT'),false),{CAN_ESTIMATE}");
+        let (price, estimate) = sqlx::query_as::<_, (bool, bool)>(&check)
+            .fetch_one(pool)
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(Self { price, estimate })
+    }
+
+    fn joins(&self) -> String {
+        let (calendar, rest) = include_str!("overlay.sql")
+            .split_once("/*price*/")
+            .expect("price marker");
+        let (quote, estimate) = rest.split_once("/*estimate*/").expect("estimate marker");
+        let mut sql = calendar.to_owned();
+        if self.price {
+            sql.push_str(quote)
+        }
+        if self.estimate {
+            sql.push_str(
+                &estimate.replace("/*guard*/", &LEGACY_GUARD.replace("__CODE__", "s.code")),
+            )
+        }
+        sql
+    }
+
+    fn apply(&self, sql: String) -> String {
+        let price = if self.price {
+            "qt.price"
+        } else {
+            "NULL::numeric"
+        };
+        let nav = if self.estimate {
+            "ev.est_nav"
+        } else {
+            "NULL::numeric"
+        };
+        let amount = if self.price {
+            "OR qt.amount >= $10::text::numeric"
+        } else {
+            ""
+        };
+        let mut fields = String::new();
+        if self.price {
+            fields.push_str("to_jsonb(qt) AS _qt,")
+        }
+        if self.estimate {
+            fields.push_str("to_jsonb(ev) AS _est,")
+        }
+        sql.replace("/*overlay*/", &self.joins())
+            .replace("/*source*/", &fields)
+            .replace("/*live_amount*/", amount)
+            .replace(
+                "rt.suspended",
+                if self.price {
+                    "qt.suspended"
+                } else {
+                    "NULL::boolean"
+                },
+            )
+            .replace("rt.est_nav", nav)
+            .replace("rt.price", price)
+    }
+}
+
+fn point(row: &mut Value) -> math::Quote {
+    let qt = row
+        .as_object_mut()
+        .and_then(|r| r.remove("_qt"))
+        .unwrap_or_default();
+    let ev = row
+        .as_object_mut()
+        .and_then(|r| r.remove("_est"))
+        .unwrap_or_default();
+    row["price_time"] = qt["price_time"].clone();
+    let estimate = ev["est_nav"]
+        .as_f64()
+        .zip(ev["nav"].as_f64())
+        .map(|(nav, base)| math::Estimate {
+            nav,
+            base,
+            coverage: ev["coverage"].as_f64().unwrap_or_default(),
+            change_pct: ev["est_change_pct"].as_f64().unwrap_or_default(),
+        });
+    math::Quote {
+        price: qt["price"].as_f64(),
+        amount: qt["amount"].as_f64(),
+        volume: qt["volume"].as_i64(),
+        change_pct: qt["change_pct"].as_f64(),
+        turnover_rate: qt["turnover_rate"].as_f64(),
+        estimate,
+        estimate_time: ev["est_nav_time"].as_str().map(str::to_owned),
+        suspended: qt["suspended"].as_bool(),
+    }
+}
+
+async fn fetch(m: Market, q: Params, code: Option<String>) -> Reply {
+    let page = q.page.unwrap_or(1);
+    let size = q.size.unwrap_or(50);
+    if page == 0
+        || !(1..=100).contains(&size)
+        || [
+            q.premium_min,
+            q.premium_max,
+            q.amount_min,
+            q.amount_max,
+            q.turnover_min,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_finite())
+    {
+        return Err(bad());
+    }
+    let pool = m.pool.as_ref().ok_or_else(unavailable)?;
+    let category = match q.filter_mode.as_deref() {
+        Some("lof") => Some("LOF"),
+        Some("etf") => Some("ETF"),
+        Some("watchlist") => return Err(fail(StatusCode::UNAUTHORIZED, "authentication required")),
+        _ => None,
+    };
+    let subset = q.codes.as_deref().map(|s| codes(s, 100)).transpose()?;
+    let feed = (m.feed)();
+    let eligible: Vec<&str> = feed
+        .quotes
+        .iter()
+        .filter(|(_, v)| matches!((q.amount_min,v.amount),(Some(min),Some(a)) if a>=min))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let cols=sqlx::query_scalar::<_,String>("SELECT attname::text FROM pg_attribute WHERE attrelid='fund_snapshot'::regclass AND attnum>0 AND NOT attisdropped").fetch_all(pool).await.map_err(|_|unavailable())?;
+    let mut overlay = Vec::new();
+    if q.show_suspended == Some(false)
+        || matches!(q.sort.as_deref(), Some("est_nav" | "est_premium_rate"))
+    {
+        for (code, v) in &feed.quotes {
+            let nav = v
+                .estimate
+                .filter(|e| e.meaningful() && e.nav > 0.)
+                .map(|e| e.nav);
+            overlay
+                .push(json!({"code":code,"suspended":v.suspended,"price":v.price,"est_nav":nav}));
+        }
+    }
+    let mut sql = statement(&q, &cols, code.is_some());
+    if m.database_feed {
+        sql = Sources::detect(&m, pool).await?.apply(sql);
+    } else if overlay.is_empty() {
+        sql = sql
+            .replace("rt.suspended", "NULL::boolean")
+            .replace("rt.est_nav", "NULL::numeric")
+            .replace("rt.price", "NULL::numeric");
+    } else {
+        sql=sql.replace("/*overlay*/","LEFT JOIN jsonb_to_recordset($14::jsonb) rt(code text,price numeric,est_nav numeric,suspended boolean) ON rt.code=s.code");
+    }
+    let query = sqlx::query_as::<_, (i64, Value, Option<Value>)>(&sql)
+        .bind(q.search.filter(|s| !s.is_empty()).map(|s| format!("%{s}%")))
+        .bind(q.fund_type.filter(|s| !s.is_empty()))
+        .bind(q.premium_min.map(|n| n.to_string()))
+        .bind(q.premium_max.map(|n| n.to_string()))
+        .bind(q.amount_max.map(|n| n.to_string()))
+        .bind(q.turnover_min.map(|n| n.to_string()))
+        .bind(category)
+        .bind(&code)
+        .bind(eligible)
+        .bind(q.amount_min.map(|n| n.to_string()))
+        .bind(i64::from(size))
+        .bind(i64::from(page - 1) * i64::from(size))
+        .bind(subset);
+    let query = if overlay.is_empty() {
+        query
+    } else {
+        query.bind(Value::Array(overlay))
+    };
+    let rows = query.fetch_all(pool).await.map_err(|_| unavailable())?;
+    let total = rows.first().map_or(0, |r| r.0);
+    let mut live = false;
+    let kpi = rows.first().map(|r| r.1.clone()).unwrap_or_default();
+    let mut data = Vec::with_capacity(rows.len());
+    for mut row in rows.into_iter().filter_map(|r| r.2) {
+        let db_quote = point(&mut row);
+        let quote = row["code"]
+            .as_str()
+            .and_then(|c| feed.quotes.get(c))
+            .unwrap_or(&db_quote);
+        live |= quote.price.is_some();
+        math::normalize(&mut row, quote);
+        row["price_source"] = json!(if quote.price.is_some() {
+            if m.database_feed {
+                "qt"
+            } else {
+                "feed"
+            }
+        } else if row["price"].is_null() {
+            "missing"
+        } else {
+            "snapshot"
+        });
+        row["est_source"] = if row["est_nav"].is_null() {
+            Value::Null
+        } else if m.database_feed {
+            json!("slice")
+        } else {
+            json!("feed")
+        };
+        if code.is_some() {
+            supplement::weights(&mut row);
+        }
+        data.push(row);
+    }
+    if code.is_some() {
+        return data
+            .pop()
+            .map(success)
+            .ok_or_else(|| fail(StatusCode::NOT_FOUND, "fund not found"));
+    }
+    let latest=sqlx::query_scalar::<_,Option<NaiveDate>>("SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND trade_date <= (now() AT TIME ZONE 'Asia/Shanghai')::date").fetch_one(pool).await.map_err(|_|unavailable())?;
+
+    let mut out = success(data);
+    out.0["meta"] = json!({"kpi":kpi,"page":page,"size":size,"total":total,"total_pages":(total+i64::from(size)-1)/i64::from(size),
+        "data_timestamp":Utc::now(),"data_type":if (m.database_feed||feed.trading) && live {"realtime"}else{"closing"},
+        "latest_trading_date":latest,"realtime_available":live});
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct Days {
+    days: Option<i32>,
+}
+async fn chart(
+    State(m): State<Market>,
+    Path(code): Path<String>,
+    q: Result<Query<Days>, QueryRejection>,
+) -> Reply {
+    let days = q.map_err(|_| bad())?.days.unwrap_or(30);
+    if !(1..=365).contains(&days) {
+        return Err(bad());
+    }
+    let pool = m.pool.as_ref().ok_or_else(unavailable)?;
+    let has_slices = sqlx::query_scalar::<_, bool>(&format!("SELECT {CAN_ESTIMATE}"))
+        .fetch_one(pool)
+        .await
+        .map_err(|_| unavailable())?;
+    let sql = if has_slices {
+        include_str!("chart.sql").replace("/*guard*/", &LEGACY_GUARD.replace("__CODE__", "$1"))
+    } else {
+        // Legacy daily-only schema. Never invent a snapshot time.
+        let (series, _) = include_str!("chart.sql")
+            .split_once("SELECT to_jsonb(s)")
+            .ok_or_else(unavailable)?;
+        format!("{series} SELECT to_jsonb(s) FROM series s ORDER BY s.date")
+    };
+    let mut rows = sqlx::query_scalar::<_, Value>(&sql)
+        .bind(code6(code)?)
+        .bind(days)
+        .fetch_all(pool)
+        .await
+        .map_err(|_| unavailable())?;
+    for row in &mut rows {
+        math::history(row)
+    }
+    Ok(success(rows))
+}
