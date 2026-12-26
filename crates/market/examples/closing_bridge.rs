@@ -118,11 +118,12 @@ async fn transfer(src: &mut PgConnection, dst: &mut PgConnection, days: u32) -> 
         'halted',count(*) FILTER(WHERE priced AND is_suspended),
         'blocked',count(*) FILTER(WHERE priced AND NOT is_suspended AND purchase_status='suspended'),
         'visible',count(*) FILTER(WHERE priced AND NOT is_suspended AND purchase_status IS DISTINCT FROM 'suspended'),
-        'missing_fee',count(*) FILTER(WHERE no_fee),'missing_nav_day',count(*) FILTER(WHERE no_day),
+        'missing_fee',count(*) FILTER(WHERE no_fee),'no_fee_row',count(*) FILTER(WHERE absent_fee),
+        'missing_close_day',count(*) FILTER(WHERE trade_date IS NULL),'missing_nav_day',count(*) FILTER(WHERE no_day),
         'stale_close',count(*) FILTER(WHERE trade_date IS DISTINCT FROM $1))
         FROM (SELECT c.category,s.trade_date,s.is_suspended,s.purchase_status,
-        f.code IS NULL OR f.purchase_fee_rate IS NULL AS no_fee,s.nav IS NOT NULL AND d.nav_date IS NULL AS no_day,
-        s.premium_rate IS NOT NULL OR (coalesce(s.nav>0,false) AND s.close IS NOT NULL) AS priced
+        f.code IS NULL AS absent_fee,f.code IS NULL OR f.purchase_fee_rate IS NULL AS no_fee,s.nav IS NOT NULL AND d.nav_date IS NULL AS no_day,
+        coalesce(s.nav>0 AND s.nav<'Infinity'::numeric AND s.close>0 AND s.close<'Infinity'::numeric,false) AS priced
         FROM fund_category c JOIN fund_snapshot s USING(code) LEFT JOIN fund_fee f USING(code)
         LEFT JOIN fund_daily d ON d.code=s.code AND d.trade_date=s.trade_date) u GROUP BY category ORDER BY category")
         .bind(end).fetch_all(&mut *dst).await?;
@@ -175,8 +176,8 @@ async fn run() -> Result<()> {
     }
     let mut src = open(src_dir, port.parse()?, "jkc_close_reader", db).await?;
     let mut dst = open(
-        "/run/jkc-identity",
-        55439,
+        "/run/jkc-close-stage",
+        55441,
         "jkc_close_stage",
         "jkc_market_stage",
     )
@@ -248,15 +249,18 @@ async fn synthetic() -> Result<()> {
     CREATE TEMP TABLE fund_fee AS SELECT code,0.0012 purchase_fee_rate,0.005 redemption_fee_rate,
         NULL::numeric purchase_limit,CASE WHEN code='000005' THEN 'suspended' END purchase_status,
         NULL::text redeem_status,now() fetched_at FROM fund_info WHERE code<>'000002';
+    UPDATE fund_fee SET purchase_fee_rate=NULL WHERE code='000006';
     CREATE TEMP TABLE fund_daily AS SELECT code,current_date-i trade_date,1 AS open,2 high,1 low,
         1.1256 AS close,100 AS volume,110 amount,CASE WHEN code<>'000004' THEN 1 END nav,current_date-i nav_date,
         CASE WHEN code='000003' THEN 'suspended' END suspension_status,'confirmed' nav_type,100 float_share,
         100 total_share,NULL::numeric premium_rate,2 turnover_rate,0 change_pct,'excluded' fetch_batch_id
         FROM fund_info CROSS JOIN generate_series(0,8) i WHERE code<>'000001' OR i=8;
+    DELETE FROM fund_daily WHERE code='000007';
+    UPDATE fund_daily SET close=NULL WHERE code='000008';
     CREATE TEMP TABLE fund_snapshot AS SELECT DISTINCT ON (code) code,name,fund_type,market,trade_date,close,nav,
         premium_rate,turnover_rate,change_pct,amount,volume,float_share,suspension_status,
         coalesce(suspension_status='suspended',false) is_suspended,aum,purchase_status
-        FROM fund_info JOIN fund_daily USING(code) LEFT JOIN fund_fee USING(code) ORDER BY code,trade_date DESC;
+        FROM fund_info LEFT JOIN (SELECT * FROM fund_daily WHERE close IS NOT NULL) d USING(code) LEFT JOIN fund_fee USING(code) ORDER BY code,trade_date DESC;
     ").execute(&mut src).await?;
     for mismatch in [false, true] {
         if mismatch {
@@ -273,10 +277,21 @@ async fn synthetic() -> Result<()> {
             assert_eq!(result.unwrap_err().to_string(), "mismatch")
         } else {
             result?;
-            assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=15394 AND bool_and(fetch_batch_id IS NULL AND close=1.1256) FROM fund_daily").fetch_one(&mut dst).await?);
+            assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=15387 AND bool_and(fetch_batch_id IS NULL AND (close=1.1256 OR close IS NULL)) FROM fund_daily").fetch_one(&mut dst).await?);
             assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM fund_snapshot JOIN fund_category c USING(code)
                 WHERE c.category='LOF' AND NOT is_suspended AND purchase_status IS DISTINCT FROM 'suspended'
-                AND (premium_rate IS NOT NULL OR (nav>0 AND close IS NOT NULL))").fetch_one(&mut dst).await?,497);
+                AND nav>0 AND close>0").fetch_one(&mut dst).await?,495);
+            assert!(sqlx::query_scalar::<_,bool>("SELECT count(*)=2200 AND count(*) FILTER(WHERE trade_date IS NULL AND close IS NULL)=2
+                AND count(*) FILTER(WHERE f.code IS NULL)=1 AND count(*) FILTER(WHERE f.code IS NOT NULL AND purchase_fee_rate IS NULL)=1
+                FROM fund_snapshot s LEFT JOIN fund_fee f USING(code)").fetch_one(&mut dst).await?);
+            assert!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT count(*)=7 AND bool_and(code='000008' AND close IS NULL)
+                FROM fund_daily WHERE code IN ('000007','000008')"
+                )
+                .fetch_one(&mut dst)
+                .await?
+            );
         }
         sqlx::raw_sql("ROLLBACK").execute(&mut src).await?;
         sqlx::raw_sql("ROLLBACK").execute(&mut dst).await?;

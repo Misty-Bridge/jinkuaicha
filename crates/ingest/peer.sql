@@ -5,7 +5,7 @@
 BEGIN;
 DO $guard$
 BEGIN
- IF current_database()<>'jkc_market' OR inet_server_addr() IS NOT NULL
+ IF current_database() NOT IN ('jkc_market','jkc_market_replay') OR inet_server_addr() IS NOT NULL
     OR current_setting('port')<>'55439'
     OR current_setting('server_version_num')::int NOT BETWEEN 140000 AND 149999
     OR NOT EXISTS(SELECT FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner

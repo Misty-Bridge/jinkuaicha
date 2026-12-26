@@ -19,6 +19,9 @@ export const fund = z.object({
   change_pct: num,
   amount: num,
   filter_amount: num,
+  change_amount: num,
+  aum: num,
+  on_exchange_shares: num,
   turnover_rate: num,
   volume: num,
   purchase_status: str,
@@ -114,7 +117,11 @@ export async function request(
     cache: "no-store",
     mode: "same-origin",
     credentials:
-      auth?.session_id || path.startsWith("auth/") ? "same-origin" : "omit",
+      path === "auth/capabilities"
+        ? "omit"
+        : auth?.session_id || path.startsWith("auth/")
+          ? "same-origin"
+          : "omit",
     redirect: "error",
     headers: {
       Accept: "application/json",

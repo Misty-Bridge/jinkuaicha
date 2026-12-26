@@ -16,7 +16,7 @@ LEFT JOIN LATERAL (
  AND p.observed::date=p.day
  AND p.observed<=now() AT TIME ZONE 'Asia/Shanghai'
  AND p.observed>(now() AT TIME ZONE 'Asia/Shanghai')-interval '360 seconds'
- AND jsonb_typeof(p.data->'price')='number' AND (p.data->>'price')::numeric>0
+ AND CASE WHEN jsonb_typeof(p.data->'price')='number' THEN (p.data->>'price')::numeric>0 ELSE false END
  LIMIT 1
 ) qt ON true
 /*estimate*/

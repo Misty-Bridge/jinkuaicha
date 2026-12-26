@@ -4,7 +4,8 @@ cd "${1:?supply a release directory}"
 case "${2:-both}" in
   both) bins=(jkc-server jkc-transfer) ;;
   identity) bins=(jkc-server jkc-smoke) ;;
-  market) bins=(jkc-server) ;;
+  market|accounts|modules) bins=(jkc-server) ;;
+  shadow) bins=(public_shadow) ;;
   transfer) bins=(jkc-transfer) ;;
   *) exit 2 ;;
 esac
@@ -22,6 +23,10 @@ for bin in "${bins[@]}"; do
   fi
   sha256sum "$bin"
 done
+if [[ ${2:-both} == shadow ]]; then
+  if printf '%s' '<html>unexpected</html>' | env -i ./public_shadow --stdin >/dev/null 2>&1; then exit 1; fi
+  exit 0
+fi
 if [[ ${2:-both} == transfer ]]; then
   env -i ./jkc-transfer protection-check
   exit
@@ -40,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 mode=()
 case "${2:-both}" in
-  market|identity) mode=("JKC_SERVICE_MODE=$2") ;;
+  market|identity|accounts|modules) mode=("JKC_SERVICE_MODE=$2") ;;
 esac
 env -i "${mode[@]}" JKC_BIND=127.0.0.1:0 JKC_ALLOWED_ORIGINS=https://app.example.org ./jkc-server 2>"$tmp" &
 pid=$!

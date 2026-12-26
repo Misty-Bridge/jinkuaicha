@@ -18,7 +18,7 @@ const script = new vm.Script(
 );
 
 // The real Pages handler never receives a network-capable fetch.
-export function pages(upstream: Upstream, configured: string = expected) {
+export function pages(upstream: Upstream, configured: string = expected, mode="identity", features="") {
   const ctx = vm.createContext({
     exports: {},
     URL,
@@ -36,5 +36,5 @@ export function pages(upstream: Upstream, configured: string = expected) {
   });
   script.runInContext(ctx);
   return (request: Request): Promise<Response> =>
-    ctx.exports.onRequest({ request, env: { JKC_API_ORIGIN: configured } });
+    ctx.exports.onRequest({ request, env: { JKC_API_ORIGIN: configured,JKC_ACCOUNT_MODE:mode,JKC_ACCOUNT_FEATURES:features } });
 }

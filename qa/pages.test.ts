@@ -207,3 +207,15 @@ test("Public feedback links disclose visibility and forbid personal information"
     );
   }
 });
+test("Pages account modes expose only selected controls locally",async()=>{
+ for(const [mode,flags,visible] of [["identity","avatars,rules","identity"],["off","registration","off"],["unknown","rules","identity"],["accounts","avatars, rules","accounts"]]){
+ const handler=pages(async()=>{throw Error("capability lookup must stay local")},undefined,mode,flags);
+ const reply=await handler(new Request(base+"auth/capabilities"));
+ assert.equal(reply.status,200);
+ assert.ok(reply.headers.get("cache-control")?.includes("no-store"));
+ const {data}=await reply.json();
+ assert.equal(data.mode,visible);
+ for(const key of ["registration","recovery","avatars","management","rules"])assert.equal(data[key],mode==="accounts"&&["avatars","rules"].includes(key));
+ assert.equal((await handler(new Request(base+"auth/capabilities",{method:"POST"}))).status,405);
+ }
+});

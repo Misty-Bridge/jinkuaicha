@@ -598,7 +598,7 @@ async function restricted(admin, url, mode) {
     } else {
       await db.query(read("../crates/market/schema.sql"));
       await db.query(
-        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO qa_market",
+        "GRANT SELECT ON fund_snapshot,fund_info,fund_daily,fund_fee,fund_holdings,fund_category,asset_master,asset_daily,fund_asset_map,trade_calendar,fund_est_verified TO qa_market",
       );
     }
     const input = account(90);
@@ -615,7 +615,9 @@ async function restricted(admin, url, mode) {
         } else await db.query(read("seed.sql"));
         check((await direct("/readyz")).ok, "seeded database");
         if (identity) {
-          await api("funds", 404);
+          await api("funds",404);
+          const caps=(await api("auth/capabilities")).data;
+          check(caps.mode==="identity"&&["registration","recovery","management","rules","avatars"].every(k=>caps[k]===false),"identity capabilities");
           await api("auth/register", 404, "POST", account(91));
           const a = (await api("auth/login", 200, "POST", input)).data;
           await api("auth/me", 200, "GET", undefined, a);
@@ -637,6 +639,7 @@ async function restricted(admin, url, mode) {
           await api("auth/me", 401, "GET", undefined, a);
         } else {
           await api("auth/me", 404);
+          await api("auth/capabilities",404);
           await market({ api });
         }
       },

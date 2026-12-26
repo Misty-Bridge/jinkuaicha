@@ -139,7 +139,7 @@ function inspect(dir: string) {
         inspect(path);
     } else if (
       entry.isFile() &&
-      /\.(?:rs|toml|lock|sql|ts|tsx|css|html|webmanifest|service|conf|md|sh|ps1|json|ya?ml|png|svg)$/i.test(
+      /\.(?:rs|toml|lock|sql|ts|mts|mjs|tsx|css|html|webmanifest|service|conf|md|sh|ps1|json|ya?ml|png|svg)$/i.test(
         name,
       ) &&
       !pending.has(path)

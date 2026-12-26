@@ -1,6 +1,6 @@
 # 金快查用户中心
 
-Axum 0.8 + sqlx/PostgreSQL。仅在隔离环境按序手动应用 migrations/0001_identity.sql、migrations/0002_management.sql、migrations/0003_sync_mail.sql，服务不会自行建库。无库返回 503。所有登录态采用显式 Bearer、随机 256 位不透明凭证、服务端仅存摘要、24 小时有效。客户端只在内存持有，页面重载后重新登录。GET /api/v1/auth/me 可恢复仍持有凭证的会话。所有响应禁止缓存。禁止记录 Authorization、请求体、令牌、SQL 参数和错误上下文。
+Axum 0.8 + sqlx/PostgreSQL。仅在隔离环境按序手动应用 migrations/0001_identity.sql、migrations/0002_management.sql、migrations/0003_sync_mail.sql，服务不会自行建库。无库返回 503。所有登录态采用显式 Bearer、随机 256 位不透明凭证、服务端仅存摘要、24 小时有效。直连 Rust API 的客户端自行持有 Bearer，若只存在内存，进程重启或页面重载后需重新登录。Pages 浏览器入口由同源 HttpOnly Cookie 保留会话，页面刷新可通过 GET /api/v1/auth/me 恢复。Pages 在服务端转换成 Bearer，前端脚本不可读取凭证。失效、撤销、封禁或切换时清除 Cookie 后必须重新认证。所有响应禁止缓存。禁止记录 Authorization、请求体、令牌、SQL 参数和错误上下文。
 
 ## 仅核对汇总
 
@@ -36,7 +36,7 @@ FROM expected e FULL JOIN actual a USING(account_id,fund_code);
 
 ## 邮件、头像和隔离验证
 
-默认禁用注册和所有出站。JKC_ALLOW_REGISTRATION=1 只登记待验证申请，由受信侧通过 VerificationMail 适配 DirectMail。发送端应使用一次性令牌并避免 URL 查询和访问日志，消费时 POST JSON，验证/重置令牌 15 分钟过期。已验证账户可走 deliver_recovery，pending 必须独立核验旧 UUID 才可通过 verified_recovery。登录、发信与申请还需网关限频和队列清理。调试版 local-test 仅供本机合成联调，发布版未编译该枚举入口。PrivateAvatars 仅按用户 UUID 与随机对象 UUID 访问私有对象，PNG 限 32 KiB、512×512，解码重编码。未配置 OSS 返回 503。官方 SDK 适配见下文。未实发、未连接云端。
+默认禁用注册和所有出站。JKC_ALLOW_REGISTRATION=1 与 JKC_MAIL_QUEUE=enabled 且通过服务检查时只登记待验证申请，由受信侧通过 VerificationMail 适配 DirectMail。发送端应使用一次性令牌并避免 URL 查询和访问日志，消费时 POST JSON，验证/重置令牌 15 分钟过期。已验证账户可走 deliver_recovery，pending 不可通过 verified_recovery，只接受文末独立人工核验流程。登录、发信与申请还需网关限频和队列清理。调试版 local-test 仅供本机合成联调，发布版未编译该枚举入口。PrivateAvatars 仅按用户 UUID 与随机对象 UUID 访问私有对象，PNG 限 32 KiB、512×512，解码重编码。未配置 OSS 返回 503。官方 SDK 适配见下文。未实发、未连接云端。
 
 在本机临时 PostgreSQL 监听 127.0.0.1:55433，创建空白 jkc_identity_test，仅限合成数据、postgres 有建库权限。运行 cargo test --locked --offline -p jkc-identity -- --include-ignored --test-threads=1 --skip sdk_pipe。迁入测试自动创建多套随机名合成库并保留到临时集群销毁。无 PostgreSQL 时只运行 cargo test -p jkc-identity。
 在 02 的 Windows 本机工具链下可从 jkc-next 运行以下命令。脚本只使用 55433，若端口被占用会退出。使用同包 postgres.exe 的单用户模式在监听前建库，依赖需预先缓存，测试结束停止临时集群，保留带随机目录名的测试文件用于复验。
@@ -59,8 +59,8 @@ FROM expected e FULL JOIN actual a USING(account_id,fund_code);
 ## 管理与私有适配器
 
 - 其他模块每个请求调用 authenticate 或 require_admin，按返回的 id 限定查询。GET /api/v1/admin/users 按 UUID 游标 after 返回最多 50 条；POST /api/v1/admin/users/{id} 提交 action 和 current_password，动作 ban、unban、promote、demote、revoke 均核对操作者权限并撤销目标会话。POST /api/v1/auth/close 需 confirm=true 和 current_password。管理员自行关闭之前须由另一名管理员降权。
-- cloud/adapters.ts 使用 Node 24 与固定版本 @alicloud/dm20151123、ali-oss，宿主显式提供经审查的短时 SDK 配置和发件地址。默认无客户端、无网络监听、无自动发信。宿主调用 listen 前必须预建受保护的 /run/jkc-private 目录和限制 umask，仅允许服务身份连接 adapter.sock，禁用外部代理及数据日志。收件地址、模板与对象路径受限，头像强制私有、禁止覆盖。真实发信和对象访问尚未验收。禁止在未核实地域、权限、限额、退订与清理要求前启用。
-- Rust 仅 Linux 可创建 cloud::LocalSdk::connect()。JKC_PRIVATE_AVATARS=local-sdk 单独启用私有头像桥接；邮件调用 cloud::dispatch_pending 时最多处理注册与重置各 10 条，需由受控宿主显式调用，无后台任务。仅在允许注册时传入 registration=true。网关限频、真实送达和旧头像清理仍由部署方确认。本地测试从 cloud 目录运行 npm test，使用注入的内存替身，不访问真实云资源。
+- cloud/adapters.ts 使用 Node 24 与固定版本 @alicloud/dm20151123、ali-oss，宿主显式提供经审查的短时 SDK 配置和发件地址。默认无客户端、无网络监听、无自动发信。宿主调用 listen 前必须预建受保护的 /run/jkc-private（头像）或 /run/jkc-mail（邮件）目录和限制 umask，仅允许服务身份连接 adapter.sock，禁用外部代理及数据日志。收件地址、模板与对象路径受限，头像强制私有、禁止覆盖。真实发信和对象访问尚未验收。禁止在未核实地域、权限、限额、退订与清理要求前启用。
+- Rust 仅 Linux 可创建 cloud::LocalSdk::connect()。JKC_PRIVATE_AVATARS=local-sdk 单独启用私有头像桥接；邮件部署入口为 jkc-mail-once，每次只处理一个用途。cloud::dispatch_pending 仅供内部集成。网关限频、真实送达和旧头像清理仍由部署方确认。本地测试从 cloud 目录运行 npm test，使用注入的内存替身，不访问真实云资源。
 ## 切换日复演与二次同步
 
 0001 支持 inventory。新版 check、apply 及 LegacyUser 导入需额外应用 0003，0002 是管理和注销审计。0003 只增加 legacy.source_revision 和两张邮件申请表的 attempts、next_attempt。已存在的旧快照不凭空补标记。版本标记采用 UUID 和已验证旧源凭据版本计算，只用于比较，禁止出域或输出。未验证账号的旧口令没有迁入。变更检测与当前目标凭据独立。
@@ -76,7 +76,7 @@ FROM expected e FULL JOIN actual a USING(account_id,fund_code);
 
 ## 离线 SDK 与邮件失败策略
 
-使用 Node 24，在 cloud 下执行 npm ci --offline --ignore-scripts --no-audit --no-fund（本机须已有缓存）和 npm test。部署宿主按服务分别提供实现 getCredential() 的受限临时凭据提供器。调用 await sdkClients({mail:{sender,regionId,provider:mailProvider},storage:{region,bucket,provider:ossProvider}})，允许只注入一侧。DirectMail 使用官方 OpenAPI credential，OSS 使用临时 STS 和 refreshSTSToken，限制到所需私有桶 avatars 前缀。不可把配置或提供器放入网页、常驻 Rust 服务、源码、命令参数或日志。无提供器时不启动。真实地域、账户、发件身份与费用须另行确认。
+使用 Node 24，在 cloud 下执行 npm ci --offline --ignore-scripts --no-audit --no-fund（本机须已有缓存）和 npm test。部署宿主按服务分别提供实现 getCredential() 的受限临时凭据提供器。调用 await sdkClients({mail:{sender,regionId,provider:mailProvider},storage:{region,bucket,provider:ossProvider}})，仅供测试组合使用，部署时每个进程只注入一侧。DirectMail 使用官方 OpenAPI credential，OSS 使用临时 STS 和 refreshSTSToken，限制到所需私有桶 avatars 前缀。不可把配置或提供器放入网页、常驻 Rust 服务、源码、命令参数或日志。无提供器时不启动。真实地域、账户、发件身份与费用须另行确认。
 
 单个邮箱注册、单个已激活账号找回的请求窗口各 30 分钟，出站按数据库条件原子领取，最多 3 次。失败立即使本次令牌不可用，重试最早分别在 1 分钟与 2 分钟后，超过上限需窗口结束重新申请。成功发出的令牌 15 分钟有效，已使用、过期或被撤销的令牌均拒绝，过期可重新申请。只登记并不代表已发信。显式调用 dispatch_pending 才处理到期任务，不自动调度。外层还需出口配额、网关全局和按来源限频。合成数据覆盖发送失败、重试、抑制重复、验证和重置过期、撤销旧会话。
 ## 候选角色与拒绝验证
@@ -139,3 +139,45 @@ JKC_MAIL_ONCE=reset JKC_MAIL_SINCE="${APPROVED_FROM:?}" jkc-mail-once --send res
 ```
 
 每次只处理一种用途、至多 10 条批次开始前申请。注册排除已有账号，找回仅限活跃账号。验证码有效 15 分钟，成功提交后不会重复领取。失败停止本批并尝试注销该码，最多三次尝试，前两次失败后需分别等待至少 1、2 分钟，再由人工重新执行。sent 只统计适配器确认的 SDK 成功响应。超时、崩溃或汇总缺失时无法断言云端是否接收，禁止盲目重放。没有定时器、自动任务或常驻投递循环。
+
+### 离线 Linux 合成验收
+
+使用可丢弃的 Linux 测试环境，以 root 在私有网络与挂载命名空间内运行，要求 bash、ip、setpriv、daemon、nobody、www-data 和 nogroup。只接受已核验的测试包。PG14 txz 根目录含 bin 和 lib，Node 24 官方 Linux npm 平台包含 package/bin/node。在临时目录按 cloud/package-lock.json 离线安装 SDK，执行 tar -cf sdk.tar node_modules。最后两个参数分别是上述两个 Linux 测试构建。禁止使用生产目录或数据库。
+
+```sh
+unshare --mount --net -- bash ./test-cloud.sh "$PG14_TXZ" "$NODE24_TGZ" "$SDK_TAR" "$ACCOUNTS_TEST_SERVER" "$MAIL_TEST_BINARY"
+```
+
+测试将 /run 私有挂载为 tmpfs，仅启用 lo。模拟层截断官方 SDK 传输，收件箱及头像仅驻留测试进程内存。覆盖未启用入口拒绝、受限角色预检、可写标记拒绝、注册、验证和重放拒绝、登录、私有头像读写、找回、旧会话及旧密码拒绝、新密码登录和退出。测试中两个模拟适配器合用一个进程，部署时须按上文分离。
+
+## 待核验旧身份的独立审批
+
+仅对旧系统未确认、迁入后仍为 pending 的普通用户逐人办理。停用普通账号服务写入，核实旧源仍完整且未被删除、禁用、改绑或分叉。通过经批准的独立渠道核验旧 UUID 的控制权和原邮箱归属，由另一名复核人批准，记录一次性工单 UUID 与审批时间。只有同名邮箱、过期授权、无权核实旧源或任何不一致时保持 pending。原管理员权限另行复核。注册申请不会覆盖，普通找回与邮件工人均跳过 pending，旧密码不能用于登录。
+
+1. 在已受控的离线管理环境，由数据库所有者预置 NOLOGIN NOINHERIT 的 jkc_verifier，仅经授权的操作员能 SET LOCAL ROLE。授权范例见 tests/flows.rs 的 legacy_database。accounts 的 UPDATE(last_login) 仅供 FOR UPDATE 行锁。只授 legacy 检查所需列、注销表 account_id、审计 event_id 和追加权限及 recovery 读写，普通应用与邮件工人不得获得此角色或成员资格。
+2. 由申请人在获批准的独立客户端生成 32 字节密码学随机数，保留其 64 字符小写十六进制字符串作一次性证明。将该字符串 UTF-8 的 SHA-256 原始 32 字节摘要经独立认证渠道绑定到审批工单。不得在聊天、命令行、日志或项目文件中交付明文或摘要。证明与新密码均不交给审批人。没有可信客户端和通道时不办理。
+3. 在独立连接开启事务并 SET LOCAL ROLE jkc_verifier，以参数化驱动执行 ops/approve-pending.sql。参数依次是经核实的旧 UUID、复核员 UUID、唯一工单 UUID、5 分钟内的 UTC 审批时间及 bytea 摘要。参考 tests/flows.rs 的 manual。仅返回 1 时提交，其他结果或任何异常回滚。禁止按邮箱查找替代 UUID。审计只追加工单、操作员、目标与状态。此操作不激活账号，不发信。
+4. 在受控的 accounts 重置入口启用 JKC_MAIL_QUEUE=enabled，申请人于 15 分钟内通过同源 POST /api/v1/auth/reset 提交 token 和新 password，不通过 URL。旧 UUID 和关联数据保留，成功时原子消费证明并撤销旧会话。过期、封禁、注销或已消费时拒绝。需要重发则重新核验，用新工单和新证明，至少相隔 1 分钟，连续最多 3 次，冷却 30 分钟。新证明覆盖旧证明。审批撤销时在恢复入口开放前按工单核对并作废对应 recovery，禁止重放备份中的批准。若部署未提供获批的核验通道则不启用此路径。
+
+## 备份、重建和分叉处理
+
+- 先关闭所有写入口与投递，记录唯一权威库和冻结点。源码导出不含用户数据。对照受信发布清单逐文件校验版本、锁文件、迁移以及两条 ops SQL，在全新目录按上文离线构建，运行 test-isolated.ps1 -Cloud 和 test-cloud.sh。不得让新旧服务同时写入。
+- 首次接管且新库尚无独立写入时，用全新隔离目标做来源检查、受控全量重建和重复检查。比较 UUID 集合、确认状态、源版本、角色/禁用、收藏和偏好。旧源增删、改密、改绑、收藏及角色差异禁止直接覆盖。只比较总数不能证明一致。旧源凭据版本只代表迁入时刻，不证明目标此后未改密。
+- 已有目标写入时，不可重新导入旧源覆盖。受控备份在新离线库恢复到最后权威提交点，复核日志连续性、模式与角色权限。按 UUID 在受限库内双向比较 accounts 的资料、状态、角色、密码版本和头像引用、watchlist 关联及时间、settings JSON、legacy 来源、注销记录、审计事件和恢复点。只输出分类差异计数。不得导出明细。缺失改密、注销、封禁、权限收回或无法证明时间线完整，保持停服并从更新备份与连续日志重新恢复。没有完整日志时不可仅靠审计表证明改密已恢复。
+- 仅对未接流量的可丢弃恢复库，禁止对现网库或原备份执行。由独立 NOLOGIN jkc_restore 仅获 schema USAGE 和 sessions、enrollment、recovery 的 DELETE。在线服务仍关闭时，受控连接 BEGIN，SET LOCAL ROLE jkc_restore，参数化执行 ops/quarantine-restore.sql，绑定审批中指定的恢复库名。首列必须为 true，核对三项清理计数并由独立读账号复核三表为空。提交后重查，不允许后续重放旧会话或重置证明。任何不符停用此候选。切换前重新核实账号、自选、设置、权限和注销状态。清除 Pages 旧 Cookie，要求所有人重新登录，检查旧会话、旧密码、已注销账号均拒绝。
+- tests/flows.rs 的 offline_restore_requires_latest_security_state 用 PostgreSQL TEMPLATE 在完全停止连接时克隆两个合成时间点，验证旧副本被拒与较新副本清理后的登录行为。supabase_transfer 覆盖旧源分叉和重建。此演练不证明真实备份介质、归档日志连续性或云端恢复可用性。
+
+
+## 离线容量验收
+
+仅限空白可丢弃的 Linux 环境，使用前述 PG14、Node 24、accounts 测试构建和单独的 pg 客户端 tar。需要 cgroup v2 已有 cpu、memory、memory.peak 可用，临时叶节点可写，系统已有 Perl 和支持 bcrypt 的 crypt。不要修改父 cgroup 或全局内核参数。客户端单独在空临时目录 npm install --prefix . --offline --ignore-scripts --no-fund --no-audit pg@8.23.1，打包 tar -cf pgclient.tar node_modules。只允许经过核验的测试归档，禁止指定任何现有数据库或生产服务。Node 24 直接运行 capacity.mts。类型检查可在独立临时目录安装 typescript@5.9.3 与 @types/node@24.19.5，执行 tsc --noEmit --strict --target es2023 --module nodenext --types node capacity.mts。
+
+```sh
+unshare --mount --net -- bash ./test-capacity.sh "$PG14_TXZ" "$NODE24_TGZ" "$PG_CLIENT_TAR" "$ACCOUNTS_TEST_SERVER" 10
+# 上一轮成功、临时库与子组均关闭后才执行下一轮
+unshare --mount --net -- bash ./test-capacity.sh "$PG14_TXZ" "$NODE24_TGZ" "$PG_CLIENT_TAR" "$ACCOUNTS_TEST_SERVER" 12
+```
+
+每组 1、2、4 路由独立临时叶节点限制服务进程。PG 和客户端位于限额之外。检查匿名、未挂载路由、首登升级、重登、双会话撤销、改密、排队与计算途中取消、注销、清理及内存事件。客户端以 6 秒为测试停止线。新申请无摘要槽时返回 429，调用方提示稍后再试，不自动重放。两条成本 12 的首登被拒时，测试会先确认无新增会话与升级，再以独立的新一轮请求验证。阻塞摘要计算无法因客户端断开而立即停止，占位直至实际结束。数据库池和网关需另行限流。
+
+保留原算法及验证成本。四个共享名额中每个 Argon2id 或成本 4–10 的迁入 bcrypt 操作占一个，11–12 占两个，13–14 占四个。不承诺高成本单次验证也能满足限时，超出实测成本或硬件变化须重新验收。压测结果只代表该隔离实例，不可折算成生产吞吐承诺。

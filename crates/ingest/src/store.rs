@@ -241,10 +241,10 @@ pub(crate) async fn sync_nav(
 ) -> Result<u64, Error> {
     let mut daily = 0;
     daily+=sqlx::query("INSERT INTO fund_daily AS d(code,trade_date,nav,nav_date,nav_source)
-            SELECT code,day,(data->>'nav')::numeric,day,'lsjz' FROM ingest_point
+            SELECT code,day,(data->>'nav')::numeric,day,CASE WHEN data ? 'replay_ref' THEN 'public_nav' ELSE 'lsjz' END FROM ingest_point
             WHERE kind='lsjz' AND observed=$1 AND code=ANY($2)
             ON CONFLICT(code,trade_date) DO UPDATE SET nav=excluded.nav,nav_date=excluded.nav_date,
-              nav_source='lsjz',premium_rate=round((d.close-excluded.nav)*100/excluded.nav,4),updated_at=now()
+              nav_source=excluded.nav_source,premium_rate=round((d.close-excluded.nav)*100/excluded.nav,4),updated_at=now()
             WHERE (d.nav,d.nav_date) IS DISTINCT FROM (excluded.nav,excluded.nav_date)")
             .bind(now).bind(incoming).execute(&mut *tx).await?.rows_affected();
     daily += sqlx::query(
@@ -252,10 +252,10 @@ pub(crate) async fn sync_nav(
             SELECT DISTINCT ON (code) code,trade_date,close FROM fund_daily
             WHERE close IS NOT NULL AND code=ANY($1) ORDER BY code,trade_date DESC
         ), picked AS (
-            SELECT l.*,n.day,(n.data->>'nav')::numeric AS nav FROM latest l
+            SELECT l.*,n.day,(n.data->>'nav')::numeric AS nav, CASE WHEN n.data ? 'replay_ref' THEN 'public_nav' ELSE 'lsjz' END AS origin FROM latest l
             JOIN LATERAL (SELECT day,data FROM ingest_point WHERE code=l.code AND kind='lsjz'
                 AND day<=l.trade_date ORDER BY day DESC LIMIT 1) n ON true
-        ) UPDATE fund_daily d SET nav=p.nav,nav_date=p.day,nav_source='lsjz',
+        ) UPDATE fund_daily d SET nav=p.nav,nav_date=p.day,nav_source=p.origin,
             premium_rate=round((p.close-p.nav)*100/p.nav,4),updated_at=now()
             FROM picked p WHERE d.code=p.code AND d.trade_date=p.trade_date
             AND (d.nav_date IS NULL OR d.nav_date<=p.day)
@@ -266,7 +266,7 @@ pub(crate) async fn sync_nav(
     .await?
     .rows_affected();
     sqlx::query("INSERT INTO fund_fee AS f(code,purchase_status,redeem_status,fetched_at)
-            SELECT DISTINCT ON (code) code,data->>'purchase_status',data->>'redeem_status', observed AT TIME ZONE 'Asia/Shanghai'
+            SELECT DISTINCT ON (code) code,data->>'purchase_status',data->>'redeem_status', coalesce((data->>'received_at')::timestamp, observed) AT TIME ZONE 'Asia/Shanghai'
             FROM ingest_point WHERE kind='lsjz' AND code=ANY($1) ORDER BY code,day DESC
             ON CONFLICT(code) DO UPDATE SET purchase_status=excluded.purchase_status,redeem_status=excluded.redeem_status,
             fetched_at=excluded.fetched_at WHERE f.fetched_at<excluded.fetched_at")

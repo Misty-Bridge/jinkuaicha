@@ -7,9 +7,16 @@ SELECT current_user=session_user
  AND NOT EXISTS (SELECT FROM pg_namespace WHERE nspname='jkc_identity')
  AND NOT EXISTS (
    SELECT FROM unnest(ARRAY['fund_snapshot','fund_info','fund_daily','fund_fee','fund_holdings',
-     'fund_category','asset_master','asset_daily','fund_asset_map','trade_calendar','fund_est_nav']) AS t(tab)
+     'fund_category','asset_master','asset_daily','fund_asset_map','trade_calendar']) AS t(tab)
    WHERE NOT has_table_privilege('public.'||tab,'SELECT')
  )
+ AND NOT coalesce(has_any_column_privilege(to_regclass('public.fund_est_nav'),'SELECT'),false)
+ AND NOT coalesce(has_any_column_privilege(to_regclass('public.fund_est_evidence'),'SELECT'),false)
+ AND (NOT coalesce(has_table_privilege(to_regclass('public.fund_est_verified'),'SELECT'),false)
+   OR EXISTS (SELECT FROM pg_class v WHERE v.oid=to_regclass('public.fund_est_verified')
+      AND v.relkind='v' AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid=v.oid
+        AND a.attnum>0 AND NOT a.attisdropped AND a.attname IN
+        ('code','trade_date','snapshot_time','est_nav','est_change_pct','holdings_contrib','index_contrib','coverage','nav'))=9))
  AND NOT EXISTS (
    SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
    WHERE n.nspname NOT IN ('information_schema','pg_catalog') AND c.relkind IN ('r','p','m','v','f')

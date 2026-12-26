@@ -19,6 +19,39 @@ export function metric(f: Fund, c: Column, estimated: boolean) {
           <small>{estimated ? time(f.est_nav_time) : f.nav_date || "—"}</small>
         </>
       );
+    case "other_nav":
+      return (
+        <>
+          {decimal(estimated ? f.nav : f.est_nav, 4)}
+          <small>{estimated ? f.nav_date || "—" : time(f.est_nav_time)}</small>
+        </>
+      );
+    case "other_rate": {
+      const n = estimated ? f.premium_rate : f.est_premium_rate;
+      return <span className={tone(n)}>{pct(n)}</span>;
+    }
+    case "is_suspended":
+      return f.is_suspended == null ? "—" : f.is_suspended ? "停牌" : "未停牌";
+    case "aum":
+      return decimal(f.aum);
+    case "on_exchange_shares":
+      return decimal(f.on_exchange_shares);
+    case "market":
+      return f.market || "—";
+    case "fund_type":
+      return f.fund_type || "—";
+    case "est_time":
+      return time(f.est_nav_time);
+    case "nav_date":
+      return f.nav_date || "—";
+    case "data_date":
+      return f.trade_date || "—";
+    case "change_amount":
+      return (
+        <span className={tone(f.change_amount)}>
+          {decimal(f.change_amount, 4)}
+        </span>
+      );
     case "change_pct":
       return <span className={tone(f.change_pct)}>{pct(f.change_pct)}</span>;
     case "turnover_rate":
@@ -28,7 +61,17 @@ export function metric(f: Fund, c: Column, estimated: boolean) {
     case "volume":
       return decimal(f.volume, 0);
     case "purchase_status":
-      return f.purchase_status ?? (f.can_purchase === false ? "暂停" : "—");
+      return (
+        (
+          {
+            open: "开放申购",
+            restricted: "限额申购",
+            suspended: "暂停申购",
+          } as Record<string, string>
+        )[f.purchase_status ?? ""] ??
+        f.purchase_status ??
+        (f.can_purchase === false ? "暂停" : "—")
+      );
     case "avg_premium_3d":
       return pct(f.avg_premium_3d);
   }
@@ -48,10 +91,9 @@ export function Card({
 }) {
   const [more, expand] = useState(false);
   const premium = estimated ? f.est_premium_rate : f.premium_rate;
-  const rest = [
-    ...columns,
-    ...(Object.keys(labels) as Column[]).filter((k) => !columns.includes(k)),
-  ].filter((k) => k !== "close" && k !== "nav");
+  const rest = columns.filter(
+    (k) => k !== "close" && k !== "nav" && k !== "change_pct",
+  );
   return (
     <article className="fund">
       <div className="line">
@@ -82,20 +124,32 @@ export function Card({
         <dl>
           {rest.map((c) => (
             <div key={c}>
-              <dt>{labels[c]}</dt>
+              <dt>
+                {c === "other_nav"
+                  ? estimated
+                    ? "确认净值"
+                    : "估算净值"
+                  : c === "other_rate"
+                    ? estimated
+                      ? "确认折溢价"
+                      : "估算折溢价"
+                    : labels[c]}
+              </dt>
               <dd>{metric(f, c, estimated)}</dd>
             </div>
           ))}
         </dl>
       )}
-      <button
-        className="more"
-        aria-expanded={more}
-        onClick={() => expand(!more)}
-      >
-        {more ? "收起指标" : "更多指标"}
-        {more ? <ChevronUp /> : <ChevronDown />}
-      </button>
+      {rest.length > 0 && (
+        <button
+          className="more"
+          aria-expanded={more}
+          onClick={() => expand(!more)}
+        >
+          {more ? "收起指标" : "更多指标"}
+          {more ? <ChevronUp /> : <ChevronDown />}
+        </button>
+      )}
     </article>
   );
 }

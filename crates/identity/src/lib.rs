@@ -188,8 +188,25 @@ async fn password_job(password: String, existing: Option<String>) -> Result<Stri
     {
         return Err(BAD);
     }
+    // Bound both resident memory and CPU bursts. A blocking verification keeps
+    // its permits until completion, even if the HTTP future is cancelled.
+    let weight = match existing.as_deref() {
+        Some(hash) if hash.starts_with("$2") => {
+            match hash
+                .parse::<bcrypt::HashParts>()
+                .map_err(|_| AUTH)?
+                .get_cost()
+            {
+                4..=10 => 1,
+                11..=12 => 2,
+                13..=14 => 4,
+                _ => return Err(AUTH),
+            }
+        }
+        _ => 1,
+    };
     let permit = SLOTS
-        .try_acquire()
+        .try_acquire_many(weight)
         .map_err(|_| Failure(StatusCode::TOO_MANY_REQUESTS))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -320,7 +337,7 @@ async fn recover(State(app): State<App>, body: Body<Recovery>) -> Reply {
         return Err(OFFLINE);
     }
     let address = email(&input(body)?.email)?;
-    sqlx::query("INSERT INTO jkc_identity.recovery(account_id) SELECT id FROM jkc_identity.accounts WHERE email=$1 AND state<>'banned' ON CONFLICT(account_id) DO UPDATE SET requested_at=now(),digest=NULL,expires_at=NULL,attempts=0,next_attempt=now()
+    sqlx::query("INSERT INTO jkc_identity.recovery(account_id) SELECT id FROM jkc_identity.accounts WHERE email=$1 AND state='active' ON CONFLICT(account_id) DO UPDATE SET requested_at=now(),digest=NULL,expires_at=NULL,attempts=0,next_attempt=now()
  WHERE jkc_identity.recovery.requested_at<now()-interval '30 minutes' OR
  (jkc_identity.recovery.expires_at IS NOT NULL AND jkc_identity.recovery.expires_at<now() AND jkc_identity.recovery.requested_at<now()-interval '1 minute')").bind(address).execute(db).await?;
     ok(json!({"accepted":true,"delivery":"queued_or_ignored"}))
@@ -328,7 +345,7 @@ async fn recover(State(app): State<App>, body: Body<Recovery>) -> Reply {
 /// Trusted verifier only. Never expose through an HTTP handler or log the result.
 pub async fn verified_recovery(db: &PgPool, id: Uuid) -> Result<String, Failure> {
     let t = random_token();
-    sqlx::query_scalar::<_,Uuid>("UPDATE jkc_identity.recovery r SET digest=$1,expires_at=now()+interval '15 minutes', attempts=r.attempts+1,next_attempt=now()+interval '1 minute'*(r.attempts+1) FROM jkc_identity.accounts a WHERE r.account_id=a.id AND a.id=$2 AND a.state<>'banned' AND requested_at>now()-interval '30 minutes' AND r.digest IS NULL AND r.attempts<3 AND r.next_attempt<=now() RETURNING r.account_id")
+    sqlx::query_scalar::<_,Uuid>("UPDATE jkc_identity.recovery r SET digest=$1,expires_at=now()+interval '15 minutes', attempts=r.attempts+1,next_attempt=now()+interval '1 minute'*(r.attempts+1) FROM jkc_identity.accounts a WHERE r.account_id=a.id AND a.id=$2 AND a.state='active' AND requested_at>now()-interval '30 minutes' AND r.digest IS NULL AND r.attempts<3 AND r.next_attempt<=now() RETURNING r.account_id")
  .bind(digest(&t)).bind(id).fetch_optional(db).await?.ok_or(AUTH)?;
     Ok(t)
 }

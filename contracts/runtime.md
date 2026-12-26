@@ -119,3 +119,57 @@ DATABASE_URL=postgresql://jkc_accounts@localhost:55439/jkc_identity?host=/run/jk
 - 启用找回与重置须显式 JKC_MAIL_QUEUE=enabled，注册和验证另须 JKC_ALLOW_REGISTRATION=1。独立监管进程仅在邮件工人通过授权及健康检查后更新 /run/jkc-status/mail-ready 空文件。目录及文件均为 root 所有，组与其他用户不可写，不能是软链接。凭据缺失或工人离线时停止更新并移除标志。标志超过 60 秒即失效。仅新申请 register 和 recover 要求标志新鲜。已发出的验证与重置仍需开关，但不依赖工人此刻在线。当前没有部署监管进程，默认保持关闭。未授权不发信。排队响应不保证实际投递。
 - 头像须显式 JKC_PRIVATE_AVATARS=local-sdk，独立授权的本地适配器提供 /run/jkc-private/adapter.sock。未接通返回 503。禁止把邮件或对象存储授权塞给 HTTP 进程。就绪探针验证核心账号数据库，外部能力分别验收。
 - 测试机上以 `cargo test --release --locked -j1 -p jkc-server --no-default-features --features accounts --test accounts --no-run` 编译 Linux 测试文件。用 `unshare --mount --net --propagation private bash crates/server/tools/test-isolation.sh <PG14归档> <受限身份ELF> <行情ELF> <账号测试ELF>` 执行。只限独立构建机，依赖 Linux、util-linux、iproute2、curl、tar、xz 与可信的内嵌 PG14 工具包。新账号路径在临时集群中单独创建 peer 角色并拒绝其他角色连接。结束后临时文件随命名空间消失。
+
+
+## 业务模块独立进程
+
+使用 `cargo build --release --locked -j1 -p jkc-server --no-default-features --features modules`。显式设置 JKC_SERVICE_MODE=modules、JKC_BIND=127.0.0.1:18087、JKC_ALLOW_REGISTRATION=0，使用独立 peer 映射和 `postgresql://jkc_modules@localhost:55439/jkc_identity?host=/run/jkc-identity`。保持 JKC_ALERT_EVALUATION 与 JKC_ALLOW_MV_REFRESH 关闭。随时可独立停进程、撤销连接并关闭该站点的对应路径，不影响账号或行情。此配置与开发兼容模式相互独立。
+
+私有身份库应用 0001–0003、crates/formula/schema.sql 与 crates/operations/schema.sql。建立独立 LOGIN NOINHERIT 角色 jkc_modules，无成员关系、建表或跨库权限。撤销 PUBLIC 的 CREATE、跨库 CONNECT，另按 [列授权与投影](../crates/server/tools/modules-grants.sql) 初始化一次。仅允许读取会话核验列、账号标识、状态、角色、昵称和注销标志。不得读凭据、邮箱及迁入记录，不得写账号或会话。管理员目录只读。对公式、规则和审计的授权分开配置。独立角色共享账号库的受限会话读取权限，严禁向行情库建立连接、外部表或授予行情写权。
+
+预警只从 jkc_ops.fund_projection 读取九个公开字段。独立导入者按审核过的批次在事务内更新投影，不授业务角色导入权。没有自动同步或外发任务。合成验收用 evaluate_projection 按上海交易日期计算，单批最多 50 条，重复计算不重复触发。空投影不会产生触发，缺表时依赖查询报错。管理员诊断查无目标返回 404，缺少依赖返回 503。合成账号验收加 `--features accounts,modules` 可同时检查权限、双账号隔离、公式、预警和管理拒绝。
+
+Pages 的 JKC_ACCOUNT_MODE 默认为 identity，也可设 off 或 accounts。仅 accounts 会读取 JKC_ACCOUNT_FEATURES，允许的逗号分隔值为 registration、recovery、avatars、management、rules。完成后端、转发和授权验收后才可显式打开对应入口。该声明不能实时探测故障。直连 Rust 的能力接口仅在核心账号库就绪时返回可用功能，否则 503。邮件能力还依赖开关、列授权和监管标志。头像能力需要本地适配器和同样受限的 /run/jkc-status/avatar-ready 标志。维护方只在验证授权和依赖后创建或刷新，最长有效 60 秒。不要根据前端开关自动扩大权限。
+
+## 行情只读授权与收盘测试
+
+新一轮行情合成验收在 127.0.0.1:18088 独立监听，原 18085 不变。新行情仍使用默认构建并显式设置 JKC_SERVICE_MODE=market。为每份验收版本建立独立只读角色，禁止复用可读原始估值的旧角色。新角色不持有对象，无其他角色成员、DDL、DML 或身份库访问权。旧版 11 个关系中保留 10 个基础关系。下列 SQL 只用于单独的空白验收环境，角色名为示例，须另行限制 CONNECT 与 peer。
+
+```sql
+GRANT USAGE ON SCHEMA public TO jkc_market;
+GRANT SELECT ON public.fund_snapshot,public.fund_info,public.fund_daily,
+ public.fund_fee,public.fund_holdings,public.fund_category,public.asset_master,
+ public.asset_daily,public.fund_asset_map,public.trade_calendar TO jkc_market;
+-- 只有审核过 market/schema.sql 中的核验视图后才执行
+GRANT SELECT ON public.fund_est_verified TO jkc_market;
+```
+
+核验视图是可选的第 11 项，替代 fund_est_nav。实例拒绝带有 fund_est_nav 或 fund_est_evidence 原表读取权限的角色。视图由独立受信角色持有，须按源码确认其九列与切片一致性验证。服务检查关系类型和必需列，不能替代定义审查。未授权或没有核验视图时估值为空，收盘列表和历史图表可用。未授 ingest_point 时不提供实时报价。不能为消除空值直接授予原表权限。老实例使用原有独立角色和匹配的发行物，回退只切回已验证的旧组合。
+
+收盘桥的隔离验收只构建测试程序。Linux 使用 `cargo test --release --locked -j1 -p jkc-market --example closing_bridge --no-run`，Windows 交叉构建使用 `./crates/server/tools/linux.ps1 -Component closing-test`。可信机器检查程序摘要后执行下列命令，所有路径使用本机可信测试文件。
+
+```sh
+unshare --mount --net --propagation private bash crates/server/tools/test-closing.sh <PG14归档> <测试程序>
+```
+
+测试只在新网络与挂载空间内创建 tmpfs 集群，回环 55432 和非超级用户 postgres 仅用于临时测试。程序检查 2200 个合成代码、七日窗口及缺日回补、错行拒绝，并核对回滚后无残留目标 schema。不要在已有集群上直接运行该测试。此程序不提供正式复制、源库连接参数或持久化功能，参见 [收盘示例](../crates/market/CLOSING.md)。
+
+
+### 双实例合成预演
+
+另一个独立验收入口模拟两个 PG14 实例，各自启用本机 peer，不向外开放 TCP。受信任的构建机可用 `./crates/server/tools/linux.ps1 -Component bridge` 或 `cargo build --offline --release --locked -j1 -p jkc-market --example closing_bridge` 构建示例。仅把可信二进制交给下列合成脚本，不使用现有实例或业务账号。
+
+```sh
+unshare --mount --net --propagation private bash crates/server/tools/test-bridge-peer.sh <PG14归档> <收盘桥示例程序>
+```
+
+脚本在私有 tmpfs 内创建两个集群、新角色和新数据库，在源端授予五个关系的指定列读取权限，在目标端仅授权新 schema。检查合成源的空收盘、缺费用和交叉分类，在七日演练结束后验证目标为空。脚本不传入保留目标的选项。此实验不能证明外部 API 与数据库快照一致，也不授权创建任何实际环境角色。
+
+
+## 账号与模块的隔离验收
+
+在前述合成测试命令的账号测试程序之后，还可依次追加完整账号和独立模块两份发行可执行文件。测试程序必须同时编入 accounts 和 modules，服务发行文件各自只启用一个对应特性。脚本检查能力开关、未认证请求、跨域路由、授权用户的预警及公式隔离、管理员读取与禁止刷新。随后仅在一次性测试库中模拟超出授权的投影写权限与密码列读取权限，二者都必须返回 503 未就绪。模块审计限定 SELECT(id,action,status,created_at)，无管理写入或审计追加权。模块与账号共用专用身份库，但 OS 用户、peer 角色、单元和端口分离。
+
+## 公开行情输入检查
+
+`cargo build --release --locked --offline -j1 -p jkc-market --example public_shadow` 或 `./crates/server/tools/linux.ps1 -Component shadow` 生成独立程序。程序从标准输入读取两份匿名公开列表 JSON，按 ETF、LOF 排列。不得夹带请求头、Cookie、身份或自选，不保存输入明细。用 `bash crates/server/tools/test-shadow.sh <测试二进制>` 做本机合成检查。工具不访问网络或数据库，输出仅为统计摘要。返回 0 仅代表已公开字段的投影一致，不能证明实际新库一致或原始四位排序无误。格式或完整性错误退出 2，差异和批次漂移退出 3，不自动重试。

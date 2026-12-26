@@ -30,3 +30,18 @@
 - 只有 combined 可挂载额外特性。formula 需要同库身份与公式表，提供 /formulas、/formulas/{id} 和 /formulas/groups 的增删改查。operations 需要同库身份与 jkc_ops，预警计算与基金诊断另需同库只读行情投影。不能把两个隔离库的权限合并给任一常驻账号。管理写操作与出站均默认关闭。
 
 - accounts 在受限 identity 之上开放本人 PUT/PATCH /auth/me、POST /auth/password 和 /auth/close。改密与注销后旧会话立即失效。独立头像 GET/PUT /auth/avatar、邮件 POST /auth/recover 与 /auth/reset 未授权时返回 503，关闭注册时 POST /auth/register、/auth/verify 返回 403。无管理、行情、预警或公式路由。接口可用性独立于前端转发配置。
+
+
+## 同源能力查询
+
+网页匿名 GET /api/v1/auth/capabilities，不带参数。响应为 JSON 且 no-store。受限实例示例
+
+```json
+{"code":0,"data":{"mode":"identity","registration":false,"recovery":false,"avatars":false,"management":false,"rules":false}}
+```
+
+mode 是界面档位。off 只显示游客功能，identity 保留登录、本人、自选和设置，accounts 另有昵称、改密和注销。仅 accounts 可按五个布尔字段启用注册、找回、头像、管理和规则入口。错误、缺失字段、HTML 或超时时回到受限界面。不得公开版本、角色、凭据、依赖详情或内部地址。
+
+Pages 根据本站已验收路径离线声明功能，不代理此请求，也不传 Cookie。无权或缺依赖的运行时错误仍以真实接口返回为准。直接连接 Rust 的开发环境使用同一路径及字段，额外核验账号依赖，独立管理和规则入口默认关闭。修改站点配置不能跳过服务端鉴权。
+
+modules 仅提供既有 /formulas 与分组、/alerts 与开关、GET /admin/users、/diagnostics、/admin/monitor、/admin/diagnose/{kind}、/admin/audit-log。所有诊断与管理目录都要求管理员会话。其他身份请求和管理写入不会转入账号实例。刷新及清缓存行为未启用，管理员请求返回 503，非管理员为 403。预警保存不代表通知投递。

@@ -43,11 +43,31 @@ try {
   });
   browser = await chromium.launch({ channel: "chrome" });
   for (const width of [1440, 375]) {
+    if (
+      (process.argv.includes("--phone") && width !== 375) ||
+      (process.argv.includes("--desktop") && width !== 1440)
+    )
+      continue;
     const page = await browser.newPage({ viewport: { width, height: 850 } });
     await page.route("**/*", (r) =>
       new URL(r.request().url()).origin === "http://127.0.0.1:15205"
         ? r.continue()
         : r.abort(),
+    );
+    await page.route("**/auth/capabilities", (r) =>
+      r.fulfill({
+        json: {
+          code: 0,
+          data: {
+            mode: "accounts",
+            registration: true,
+            recovery: false,
+            avatars: false,
+            management: false,
+            rules: true,
+          },
+        },
+      }),
     );
     await page.goto("http://127.0.0.1:15205");
     const click = (name: string) =>
@@ -103,10 +123,64 @@ try {
     await expect(page.locator(".market tbody tr, article.fund")).toHaveCount(1);
     await page.locator(".name").click();
     await expect(page.getByText("查看每日价格与净值")).toBeVisible();
+    const history = page.locator(".trend");
+    const query = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname.endsWith("/funds/000091/chart") &&
+        new URL(r.url()).searchParams.get("days") === "365",
+    );
+    await history.getByLabel("日线范围").selectOption("365");
+    const response = await query;
+    expect(response.status()).toBe(200);
+    const points = (await response.json()).data;
+    expect(points.length).toBeGreaterThan(0);
+    await history.getByText("查看每日价格与净值").click();
+    const latest = history.locator("tbody tr").first();
+    await expect(latest).toContainText(points.at(-1).date);
+    await expect(history.locator("tbody tr")).toHaveCount(points.length);
+    await history.getByRole("button", { name: "场内份额" }).click();
+    await expect(history.locator(".reading")).toContainText("万份");
+    await history.getByText("查看每日价格与净值").click();
 
     await page.getByText(/套利测算/).click();
     await click("按确认净值测算");
     await expect(page.getByText(/预计差额/)).toBeVisible();
+    // Only synthetic cost vectors enter this loopback test. The UI never sends user costs.
+    for (const [capital, commission, minimum] of [
+      ["1500", "1.5", "5"],
+      ["100", "0", "0"],
+      ["777.77", "1.1234", "0"],
+      ["100", "0", "4.10"],
+    ] as const) {
+      await page.getByLabel("本金（元）").fill(capital);
+      await page.getByLabel("佣金（万分）").fill(commission);
+      await page.getByLabel("最低佣金（元）").fill(minimum);
+      const query = new URLSearchParams({
+        max_capital: capital,
+        commission_rate: commission,
+        commission_min: minimum,
+      });
+      const data = (
+        await (await fetch(api + "/api/v1/funds/000091/profit?" + query)).json()
+      ).data;
+      const rendered = page
+        .getByRole("dialog")
+        .getByRole("status")
+        .filter({ hasText: data.available ? "预计差额" : data.reason });
+      await expect(rendered).toBeVisible();
+      if (data.available) {
+        await expect(rendered).toContainText(
+          "预计差额 " +
+            data.amount.toLocaleString("zh-CN", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            }) +
+            "元",
+        );
+        await expect(rendered).toContainText(data.rate.toFixed(4) + "%");
+      }
+    }
+    console.log("Rust profit comparison OK", width);
     await page.getByText(/重仓明细/).click();
     await expect(page.getByText("暂无持仓数据")).toBeVisible();
     await click("关闭");

@@ -114,6 +114,7 @@ try {
                 : "text/html",
             body: assets.get(path),
           });
+        if(u.origin===origin&&path==="/api/v1/auth/capabilities")return r.fulfill({status:503,json:{code:503}});
         if (u.origin === origin && path === "/api/v1/auth/me")
           return r.fulfill({ status: 401, json: { code: 401 } });
         if (u.origin !== origin || path !== "/api/v1/funds") {
@@ -428,6 +429,8 @@ async function live(browser, assets, width, { api, direct }, db) {
     await button("取消自选 甲合成").waitFor();
     stage = "logout";
     await button("我的账户").click();
+    await page.getByText(/当前提供基础账号服务/).waitFor();
+    check((await page.locator('input[type=file],input[name=nickname]').count())===0,"identity-only UI");
     await button("退出登录").click();
     await button("用户中心").waitFor();
     await page.reload();
@@ -559,7 +562,7 @@ async function sameOrigin(
     }
     errors++;
     return Response.json({ code: 404 }, { status: 404 });
-  });
+  },undefined,"accounts","avatars");
   const local = createServer(async (req, res) => {
     try {
       const u = new URL(req.url!, site);
@@ -756,6 +759,8 @@ async function sameOrigin(
     await button("取消自选 甲合成").waitFor();
     stage = "avatar";
     await button("我的账户").click();
+    const details=page.locator("details").filter({hasText:"个人资料"}).first();
+    if(await details.count() && !await details.evaluate(d=>d.hasAttribute("open")))await details.locator("summary").first().click();
     await page.getByAltText("我的头像").waitFor();
     await page.locator("input[type=file]").setInputFiles({
       name: "sample.png",

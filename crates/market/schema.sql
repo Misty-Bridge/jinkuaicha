@@ -157,6 +157,15 @@ CREATE TABLE fund_est_evidence (
     revision bigint NOT NULL CHECK (revision>0),
     inputs jsonb NOT NULL CHECK (jsonb_typeof(inputs)='object' AND inputs<>'{}'::jsonb),
     slice jsonb NOT NULL CHECK (jsonb_typeof(slice)='object'),
+    CHECK ((inputs->>'model'='jkc_market.estimate.v1'
+        AND inputs->'base'=slice->'nav'
+        AND jsonb_typeof(inputs->'nav_date')='string'
+        AND (inputs->>'nav_date')::date BETWEEN trade_date-14 AND trade_date
+        AND jsonb_array_length(inputs->'weights') BETWEEN 1 AND 10
+        AND jsonb_array_length(inputs->'pairs')=jsonb_array_length(inputs->'weights')
+        AND jsonb_typeof(inputs->'observed_beijing')='object'
+        AND inputs->'observed_beijing'<>'{}'::jsonb
+        AND inputs ?& ARRAY['index','index_change']) IS TRUE),
     PRIMARY KEY(code,trade_date,snapshot_time),
     FOREIGN KEY(code,trade_date,snapshot_time) REFERENCES fund_est_nav ON DELETE CASCADE,
     CHECK ((snapshot_time AT TIME ZONE 'Asia/Shanghai')::date=trade_date),

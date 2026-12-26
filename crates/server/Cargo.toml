@@ -21,6 +21,7 @@ jkc-formula = { path = "../formula", optional = true }
 
 [features]
 accounts = []
+modules = ["dep:jkc-formula", "dep:jkc-operations"]
 default = ["market"]
 market = ["dep:jkc-market"]
 formula = ["market", "dep:jkc-formula"]

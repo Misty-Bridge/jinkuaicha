@@ -30,7 +30,13 @@ insert into asset_daily(code,trade_date,close) values ('699991','2026-01-05',12.
 -- Evidence for synthetic fund slices only. The raw Jan 2 row is intentionally unverified.
 insert into fund_est_evidence(code,trade_date,snapshot_time,source,quarter,report_date,holdings,revision,inputs,slice)
 select a.code,a.trade_date,a.snapshot_time,'official_statement',h.quarter,h.report_date,h.holdings,
-       1,jsonb_build_object('nav',a.nav),to_jsonb(a)
+       1,jsonb_build_object(
+         'model','jkc_market.estimate.v1','base',a.nav,'nav_date','2026-01-02',
+         'weights',jsonb_build_array(jsonb_build_array('sh699991',40)),
+         'pairs',jsonb_build_array(jsonb_build_array(40,a.est_change_pct*2.5)),
+         'index',null,'index_change',null,
+         'observed_beijing',jsonb_build_object('sh699991',a.snapshot_time AT TIME ZONE 'Asia/Shanghai')
+       ),to_jsonb(a)
 from fund_est_nav a join fund_holdings h using(code) where a.code='000001';
 insert into fund_est_nav(code,trade_date,snapshot_time,est_nav,est_change_pct,nav)
 values ('000001','2026-01-02','2026-01-02 15:09:59+08',1.07,7,1);

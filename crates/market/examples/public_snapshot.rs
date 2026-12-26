@@ -158,8 +158,8 @@ impl Artifact {
 const PUBLIC_SQL: &str = r#"
  SELECT m.category,jsonb_build_object(
   'code',s.code,'name',s.name,'market',s.market,'fund_type',s.fund_type,
-  'trade_date',s.trade_date,'nav_date',d.nav_date,'price',CASE WHEN s.close>0 THEN s.close END,
-  'nav',CASE WHEN s.nav>0 THEN s.nav END,'amount',s.amount,'volume',s.volume,
+  'trade_date',s.trade_date,'nav_date',d.nav_date,'price',CASE WHEN s.close>0 AND s.close<'Infinity'::numeric THEN s.close END,
+  'nav',CASE WHEN s.nav>0 AND s.nav<'Infinity'::numeric THEN s.nav END,'amount',s.amount,'volume',s.volume,
   'change_pct',s.change_pct,'turnover_rate',s.turnover_rate,
   'is_suspended',coalesce((to_jsonb(s)->>'is_suspended')::boolean,to_jsonb(s)->>'suspension_status'='suspended'),
   'can_purchase',CASE to_jsonb(s)->>'purchase_status' WHEN 'open' THEN true WHEN 'restricted' THEN true WHEN 'suspended' THEN false END,
@@ -170,7 +170,7 @@ const PUBLIC_SQL: &str = r#"
    WHERE code=s.code AND trade_date=s.trade_date AND nav=s.nav LIMIT 1) d ON true
  LEFT JOIN LATERAL (
    SELECT jsonb_agg(x.premium_rate ORDER BY x.trade_date DESC) AS rates
-   FROM (SELECT trade_date,premium_rate FROM fund_daily WHERE code=s.code AND trade_date<=s.trade_date
+   FROM (SELECT trade_date,CASE WHEN close>0 AND close<'Infinity'::numeric AND nav>0 AND nav<'Infinity'::numeric AND abs(premium_rate)<'Infinity'::numeric THEN premium_rate END AS premium_rate FROM fund_daily WHERE code=s.code AND trade_date<=s.trade_date
          ORDER BY trade_date DESC LIMIT 3) x
  ) r ON true
  ORDER BY m.category,s.code LIMIT $1
@@ -251,7 +251,7 @@ async fn benchmark(output: Option<&str>) -> Result<()> {
       CASE WHEN code::int%23=0 THEN 'suspended' ELSE 'open' END AS purchase_status,
       'excluded' AS internal_note
       FROM fund_category CROSS JOIN trade_calendar;
-    CREATE TEMP TABLE fund_daily AS SELECT code,trade_date-i AS trade_date,trade_date-i AS nav_date,nav,premium_rate
+    CREATE TEMP TABLE fund_daily AS SELECT code,trade_date-i AS trade_date,trade_date-i AS nav_date,close,nav,premium_rate
        FROM fund_snapshot CROSS JOIN generate_series(0,2) i;
     CREATE UNIQUE INDEX ON fund_daily(code,trade_date);
     ANALYZE fund_daily;
@@ -259,6 +259,7 @@ async fn benchmark(output: Option<&str>) -> Result<()> {
     CREATE TEMP TABLE fund_holdings(code text PRIMARY KEY,report_date date);
     CREATE TEMP TABLE fund_est_nav(code text,trade_date date,snapshot_time timestamptz,nav numeric,
         est_nav numeric,est_change_pct numeric,PRIMARY KEY(code,trade_date,snapshot_time));
+    CREATE TEMP VIEW fund_est_verified AS SELECT * FROM fund_est_nav WHERE false;
     CREATE TEMP TABLE ingest_point(kind text,code text,day date,observed timestamp,data jsonb,PRIMARY KEY(kind,code,day));
     CREATE TEMP TABLE ingest_health(checked_at timestamptz);
     CREATE TEMP TABLE ingest_task(slot timestamp);

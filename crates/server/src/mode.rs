@@ -8,6 +8,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Identity,
+    #[cfg(feature = "modules")]
+    Modules,
     #[cfg(feature = "accounts")]
     Accounts,
     #[cfg(feature = "market")]
@@ -19,6 +21,8 @@ pub enum Mode {
 impl Mode {
     pub fn parse(value: Option<&str>) -> Result<Self, &'static str> {
         match value {
+            #[cfg(feature = "modules")]
+            Some("modules") => Ok(Self::Modules),
             #[cfg(feature = "accounts")]
             Some("accounts") => Ok(Self::Accounts),
             Some("identity") => Ok(Self::Identity),
@@ -41,6 +45,8 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Self::Identity => "identity",
+            #[cfg(feature = "modules")]
+            Self::Modules => "modules",
             #[cfg(feature = "accounts")]
             Self::Accounts => "accounts",
             #[cfg(feature = "market")]
@@ -66,6 +72,8 @@ impl Mode {
         match self {
             #[cfg(feature="accounts")]
             Self::Accounts=>include_str!("accounts-ready.sql"),
+            #[cfg(feature="modules")]
+            Self::Modules=>include_str!("modules-ready.sql"),
             Self::Identity=>include_str!("identity-ready.sql"),
             #[cfg(feature="market")]
             Self::Market=>include_str!("market-ready.sql"),
@@ -78,8 +86,13 @@ impl Mode {
         if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
             return Err("invalid DATABASE_URL");
         }
-        let opts = if self.accounts() || (self == Self::Identity && !cfg!(debug_assertions)) {
-            let role = if self.accounts() {
+        let opts = if self.name() == "modules"
+            || self.accounts()
+            || (self == Self::Identity && !cfg!(debug_assertions))
+        {
+            let role = if self.name() == "modules" {
+                "jkc_modules"
+            } else if self.accounts() {
                 "jkc_accounts"
             } else {
                 "jkc_identity"
@@ -122,7 +135,7 @@ impl Mode {
                     if !sqlx::query_scalar::<_,bool>(self.sql()).fetch_one(&mut *conn).await?{
                         return Err(sqlx::Error::Protocol("invalid service privileges".into()));
                     }
-                    if (self.accounts() || (self==Mode::Identity && !cfg!(debug_assertions))) &&
+                    if (self.name()=="modules" || self.accounts() || (self==Mode::Identity && !cfg!(debug_assertions))) &&
                         !sqlx::query_scalar::<_,bool>("SELECT inet_server_addr() IS NULL AND inet_client_addr() IS NULL AND current_setting('port')='55439'").fetch_one(conn).await? {
                         return Err(sqlx::Error::Protocol("invalid identity transport".into()));
                     }
@@ -173,8 +186,7 @@ pub(super) async fn limited(req: Request, next: Next) -> Response {
 
 // Only a supervisor may assert that a separately authorized mail worker is healthy.
 // The HTTP process has no mail socket, delivery credentials or dispatch privileges.
-#[cfg(feature = "accounts")]
-fn mail_ready() -> bool {
+pub(super) fn authorized_marker(name: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -182,7 +194,7 @@ fn mail_ready() -> bool {
         let Ok(dir) = std::fs::symlink_metadata("/run/jkc-status") else {
             return false;
         };
-        let Ok(file) = std::fs::symlink_metadata("/run/jkc-status/mail-ready") else {
+        let Ok(file) = std::fs::symlink_metadata(format!("/run/jkc-status/{name}")) else {
             return false;
         };
         dir.is_dir()
@@ -196,7 +208,10 @@ fn mail_ready() -> bool {
                 .is_some_and(|age| age < Duration::from_secs(60))
     }
     #[cfg(not(target_os = "linux"))]
-    false
+    {
+        let _ = name;
+        false
+    }
 }
 
 #[cfg(feature = "accounts")]
@@ -219,12 +234,21 @@ pub(super) async fn personal(req: Request, next: Next) -> Response {
             }
             if std::env::var("JKC_MAIL_QUEUE").as_deref() != Ok("enabled")
                 || (matches!(path, "/api/v1/auth/register" | "/api/v1/auth/recover")
-                    && !mail_ready())
+                    && !authorized_marker("mail-ready"))
             {
                 return super::error(StatusCode::SERVICE_UNAVAILABLE);
             }
             next.run(req).await
         }
         _ => limited(req, next).await,
+    }
+}
+
+#[cfg(feature = "modules")]
+pub(super) async fn admin_directory(req: Request, next: Next) -> Response {
+    if req.method() == axum::http::Method::GET && req.uri().path() == "/api/v1/admin/users" {
+        next.run(req).await
+    } else {
+        super::error(StatusCode::NOT_FOUND)
     }
 }

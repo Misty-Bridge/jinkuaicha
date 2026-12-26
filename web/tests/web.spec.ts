@@ -77,6 +77,15 @@ async function setup(page: Page, role = "user") {
         { date: "2026-01-06", price: 1.2 },
       ]);
     if (path.startsWith("funds/")) return send(fund);
+    if (path === "auth/capabilities")
+      return send({
+        mode: "accounts",
+        registration: true,
+        recovery: true,
+        avatars: true,
+        management: true,
+        rules: true,
+      });
     if (path === "auth/login") {
       current++;
       return send({
@@ -300,23 +309,50 @@ test("弱网旧响应不覆盖新板块，静态协议可读", async ({ page }) 
 test("窄屏卡片、指标设置、空态和服务异常", async ({ page }) => {
   const t = await setup(page);
   async function fits() {
-    expect(
-      await page.evaluate(
-        () =>
-          document.documentElement.scrollWidth <= innerWidth &&
-          [
-            ...document.querySelectorAll(
-              "dialog[open],.fund,.tools,.view,section",
-            ),
-          ].every((el) => el.scrollWidth <= el.clientWidth + 1),
-      ),
-    ).toBe(true);
+    const overflow = await page.evaluate(() =>
+      [
+        document.documentElement,
+        ...document.querySelectorAll("dialog[open],.fund,.tools,.view,section"),
+      ].flatMap((el) => {
+        const max =
+          el === document.documentElement ? innerWidth : el.clientWidth + 1;
+        return el.scrollWidth > max
+          ? [
+              {
+                viewport: innerWidth,
+                element: el.tagName,
+                classes: el.className,
+                actual: el.scrollWidth,
+                max,
+              },
+            ]
+          : [];
+      }),
+    );
+    expect(overflow).toEqual([]);
   }
   for (const width of [320, 390, 430]) {
     await page.setViewportSize({ width, height: 844 });
     if (await page.getByText("切换卡片").count())
       await page.getByText("切换卡片").click();
     await expect(page.locator(".fund").first()).toContainText("1.0000");
+    await expect(page.locator(".fund .metrics").first()).toHaveCSS(
+      "display",
+      "grid",
+    );
+    expect(
+      await page
+        .locator(".fund .metrics")
+        .first()
+        .evaluate(
+          (el) =>
+            new Set(
+              [...el.children].map(
+                (child) => child.getBoundingClientRect().top,
+              ),
+            ).size,
+        ),
+    ).toBe(1);
     await fits();
     await page.getByText("更多指标").first().click();
     await fits();
@@ -767,4 +803,115 @@ test("反馈地址默认新仓，只接受不含账号和参数的公开 HTTPS �
     "https://demo@example.org/",
   ])
     expect(() => feedbackLink(value)).toThrow();
+});
+
+test("历史图同轴价格、估算断点、单位、触控、键盘、关闭", async ({
+  page,
+}, info) => {
+  await setup(page);
+  const phone = info.project.name === "phone";
+  if (phone) await page.setViewportSize({ width: 320, height: 660 });
+  const data = [5, 6, 7, 8].map((i) => ({
+    date: "2026-01-0" + i,
+    price: i === 6 ? null : 1 + i / 100,
+    nav: 1.04,
+    nav_date: "2026-01-05",
+    est_nav: 1.05,
+    est_nav_time: i === 6 ? null : "2026-01-0" + i + "T06:55:00Z",
+    premium_rate: i - 7,
+    on_exchange_shares: i * 100,
+  }));
+  await page.route("**/chart?**", (r) =>
+    r.fulfill({ json: { code: 0, data: data.reverse() } }),
+  );
+  await page.getByText(fund.name).click();
+  const chart = page.locator(".trend"),
+    dialog = page.getByRole("dialog");
+  await expect(chart.locator("[data-series=price] path")).toHaveAttribute(
+    "d",
+    /M[^ML]+M[^ML]+L/,
+  );
+  await expect(chart.locator("[data-series=est_nav]")).toHaveCount(0);
+  await chart.getByLabel("显示估算").check();
+  await expect(chart.locator("[data-series=est_nav] path")).toHaveAttribute(
+    "d",
+    /M[^ML]+M[^ML]+L/,
+  );
+  await chart.getByText("放大").click();
+  await expect(chart.getByText("还原")).toBeInViewport();
+  await expect(chart).toContainText("净值日期 2026-01-05");
+  const slider = chart.getByRole("slider");
+  const plot = chart.locator(".plot");
+  if (phone) await plot.tap({ position: { x: 12, y: 42 } });
+  else await plot.hover({ position: { x: 12, y: 42 } });
+  await expect(slider).toHaveValue("0");
+  await expect(chart.locator(".reading")).toContainText("1.050");
+  await expect(chart.locator(".reading")).toContainText("1.0400");
+  await expect(chart.locator(".reading")).toContainText("1.0500");
+  await expect(chart).toContainText("14:55:00");
+  await slider.press("ArrowRight");
+  await expect(chart.locator(".reading")).toContainText("估算净值 —");
+  await slider.press("End");
+  await expect(chart.locator(".reading")).toContainText("1.080");
+  await chart.getByRole("button", { name: "折溢价" }).click();
+  await expect(chart.locator(".reading")).toContainText("+1.00%");
+  await slider.press("Home");
+  await expect(chart.locator(".reading")).toContainText("-2.00%");
+  await chart.getByRole("button", { name: "场内份额" }).click();
+  await expect(chart.locator(".reading")).toContainText("500.00");
+  await expect(chart.locator(".reading")).toContainText("万份");
+  await chart.getByText("查看每日价格与净值").click();
+  await expect(
+    chart.locator("tbody tr").nth(2).locator("td").nth(3),
+  ).toHaveText("—");
+  await axe(page);
+  await chart.getByText("还原").click();
+  await dialog.evaluate((d) => {
+    d.scrollTop = d.scrollHeight;
+  });
+  expect(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth)).toBe(
+    true,
+  );
+  const close = dialog.getByRole("button", { name: "关闭", exact: true });
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await close.click();
+  await expect(dialog).toHaveCount(0);
+});
+test("日线按范围请求、过期响应、空表、HTML 错误与重试", async ({ page }) => {
+  await setup(page);
+  const ranges: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((done) => {
+    release = done;
+  });
+  await page.route("**/chart?**", async (r) => {
+    const url = new URL(r.request().url());
+    const days = url.searchParams.get("days")!;
+    ranges.push(days);
+    if (days === "90") await pending;
+    if (days === "365" && ranges.length === 4)
+      return r.fulfill({ contentType: "text/html", body: "<html></html>" });
+    const data =
+      days === "180"
+        ? []
+        : [{ date: "2026-01-05", price: 1.44, est_nav: null }];
+    await r.fulfill({ json: { code: 0, data } });
+  });
+  await page.getByText(fund.name).click();
+  const chart = page.locator(".trend"),
+    range = chart.getByLabel("日线范围");
+  await expect(chart.getByRole("img")).toBeVisible();
+  await chart.getByLabel("显示估算").check();
+  await expect(chart).toContainText("没有带时点");
+  await range.selectOption("90");
+  await expect.poll(() => ranges.length).toBe(2);
+  await range.selectOption("180");
+  await expect(chart).toContainText("暂无日线");
+  release();
+  await expect(chart.getByRole("img")).toHaveCount(0);
+  await range.selectOption("365");
+  await expect(chart.getByText("重新获取日线")).toBeVisible();
+  await chart.getByText("重新获取日线").click();
+  await expect(chart.getByRole("img")).toBeVisible();
+  expect(ranges).toEqual(["30", "90", "180", "365", "365"]);
 });

@@ -151,7 +151,8 @@ async fn serial_publication() {
         &codes,
         &points,
         Some((&cfg, &stats)),
-        || cfg.plan.slot
+        || cfg.plan.slot,
+        None
     )
     .await
     .unwrap());

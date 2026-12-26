@@ -72,7 +72,7 @@ impl Plan {
 }
 
 #[cfg(target_os = "linux")]
-async fn connect() -> Result<PgConnection> {
+async fn connect_to(database: &'static str) -> Result<PgConnection> {
     use sqlx::postgres::{PgConnectOptions, PgSslMode};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     // Reject ambient libpq settings before even constructing PgConnectOptions.
@@ -105,7 +105,7 @@ async fn connect() -> Result<PgConnection> {
         .socket(dir)
         .port(55439)
         .username("jkc_ingest")
-        .database("jkc_market")
+        .database(database)
         .ssl_mode(PgSslMode::Disable)
         .application_name("jkc-ingest-peer")
         .options([
@@ -118,7 +118,7 @@ async fn connect() -> Result<PgConnection> {
         ]);
     let mut db = PgConnection::connect_with(&opts).await.map_err(|_| DB)?;
     let ok:bool=sqlx::query_scalar("SELECT inet_server_addr() IS NULL AND inet_client_addr() IS NULL
-        AND current_database()='jkc_market' AND current_user='jkc_ingest' AND session_user=current_user
+        AND current_database()=$1 AND current_user='jkc_ingest' AND session_user=current_user
         AND current_setting('port')='55439' AND current_setting('server_version_num')::int BETWEEN 140000 AND 149999
         AND NOT has_database_privilege(current_database(),'CREATE')
         AND NOT has_database_privilege(current_database(),'TEMP')
@@ -128,14 +128,15 @@ async fn connect() -> Result<PgConnection> {
         AND NOT EXISTS(SELECT FROM pg_class WHERE relowner=r.oid AND relnamespace IN ('public'::regnamespace,'jkc_publish'::regnamespace))
         AND NOT(rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit)
         AND rolconnlimit=1 AND has_function_privilege('jkc_publish.refresh_snapshot()','EXECUTE')
-        FROM pg_roles r WHERE rolname=current_user").fetch_one(&mut db).await.map_err(|_|DB)?;
+        FROM pg_roles r WHERE rolname=current_user").bind(database).fetch_one(&mut db).await.map_err(|_|DB)?;
     if !ok {
         return Err("peer isolation check failed");
     }
     Ok(db)
 }
 #[cfg(not(target_os = "linux"))]
-async fn connect() -> Result<PgConnection> {
+async fn connect_to(database: &'static str) -> Result<PgConnection> {
+    let _ = database;
     Err("Linux peer socket required")
 }
 
@@ -214,8 +215,8 @@ fn collect(
             if plan.job == Job::Quote && (now - p.observed).num_seconds() >= 360 {
                 return Err("expired quote");
             }
+            p.data["received_at"] = serde_json::json!(received);
             if plan.job == Job::Nav || plan.job == Job::Bar {
-                p.data["received_at"] = serde_json::json!(received);
                 p.observed = plan.slot;
             }
             all.push(p)
@@ -230,7 +231,7 @@ async fn publish(
     codes: &[String],
     points: &[Point],
 ) -> Result<bool> {
-    publish_inner(db, plan, codes, points, None, worker::now).await
+    publish_inner(db, plan, codes, points, None, worker::now, None).await
 }
 async fn publish_inner(
     db: &mut PgConnection,
@@ -239,6 +240,7 @@ async fn publish_inner(
     points: &[Point],
     download: Option<(&Download, &Progress)>,
     clock: impl Fn() -> NaiveDateTime,
+    replay: Option<&Replay>,
 ) -> Result<bool> {
     let mut tx = db.begin().await.map_err(|_| DB)?;
     sqlx::raw_sql(
@@ -247,7 +249,12 @@ async fn publish_inner(
     .execute(&mut *tx)
     .await
     .map_err(|_| DB)?;
-    if universe(&mut tx, plan).await? != codes {
+    let checked = if let Some(r) = replay {
+        replay_codes(&mut tx, r).await?
+    } else {
+        universe(&mut tx, plan).await?
+    };
+    if checked != codes {
         return Err("universe changed");
     }
     let newer: bool = sqlx::query_scalar(
@@ -263,6 +270,21 @@ async fn publish_inner(
     }
     let claim=sqlx::query("INSERT INTO jkc_publish.rounds(job,slot,expected_count) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
         .bind(plan.job.name()).bind(plan.slot).bind(codes.len() as i32).execute(&mut *tx).await.map_err(|_|DB)?;
+    if let Some(r) = replay {
+        let inserted = claim.rows_affected() == 1;
+        let payload = sqlx::types::Json((codes, points));
+        let ok:bool=sqlx::query_scalar("WITH rec AS (
+             INSERT INTO jkc_publish.replay_receipts(job,slot,source_ref,as_of,normalized_sha256)
+             SELECT $1,$2,$3,$4,sha256(convert_to($5::jsonb::text,'UTF8')) WHERE $6
+             RETURNING 1)
+            SELECT EXISTS(SELECT FROM rec) OR EXISTS(SELECT FROM jkc_publish.replay_receipts
+             WHERE job=$1 AND slot=$2 AND source_ref=$3 AND as_of=$4 AND normalized_sha256=sha256(convert_to($5::jsonb::text,'UTF8')))")
+            .bind(plan.job.name()).bind(plan.slot).bind(&r.source_ref).bind(r.as_of).bind(payload).bind(inserted)
+            .fetch_one(&mut *tx).await.map_err(|_|DB)?;
+        if !ok {
+            return Err("replay conflicts with receipt");
+        }
+    }
     if claim.rows_affected() == 0 {
         if download.is_some() {
             return Err("publication already recorded");
@@ -344,6 +366,10 @@ async fn publish_inner(
         check_download(cfg, clock(), points)?;
         finish_download(&mut tx, plan, stats, "ok").await?;
     }
+    if replay.is_some_and(|r| !r.keep) {
+        tx.rollback().await.map_err(|_| DB)?;
+        return Ok(false);
+    }
     tx.commit().await.map_err(|_| DB)?;
     Ok(true)
 }
@@ -356,7 +382,7 @@ pub async fn run(path: PathBuf) -> Result<()> {
     plan.validate(worker::now())?;
     let task = async {
         let start = Instant::now();
-        let mut db = connect().await?;
+        let mut db = connect_to("jkc_market").await?;
         let codes = universe(&mut db, &plan).await?;
         let data = collect(&plan, worker::now(), &codes, |n, _| plan.read(n))?;
         plan.validate(worker::now())?;
@@ -546,7 +572,7 @@ pub async fn fetch_once(path: PathBuf) -> Result<()> {
     let cfg: Download = worker::read_json(path, 16384).map_err(|_| "invalid download plan")?;
     cfg.budget(worker::now())?;
     let client = vendor::Vendor::new(cfg.request_timeout_secs).map_err(|_| "client unavailable")?;
-    let mut db = tokio::time::timeout(Duration::from_secs(10), connect())
+    let mut db = tokio::time::timeout(Duration::from_secs(10), connect_to("jkc_market"))
         .await
         .map_err(|_| DB)??;
     let p = &cfg.plan;
@@ -574,6 +600,7 @@ pub async fn fetch_once(path: PathBuf) -> Result<()> {
                 &points,
                 Some((&cfg, &stats)),
                 worker::now,
+                None,
             ),
         )
         .await
@@ -603,6 +630,110 @@ pub async fn fetch_once(path: PathBuf) -> Result<()> {
         codes.len()
     );
     outcome
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replay {
+    plan: Plan,
+    source_ref: String,
+    as_of: NaiveDateTime,
+    #[serde(default)]
+    keep: bool,
+}
+async fn replay_codes(db: &mut PgConnection, r: &Replay) -> Result<Vec<String>> {
+    let p = &r.plan;
+    let target = p.target()?;
+    let approved:bool=sqlx::query_scalar("SELECT EXISTS(
+        SELECT FROM jkc_publish.replay_slots s
+        JOIN trade_calendar c ON c.trade_date=$6
+        JOIN trade_calendar u ON u.trade_date=s.slot::date
+        WHERE job=$1 AND slot=$2 AND source_ref=$3 AND as_of=$4 AND expected_count=$5
+           AND (c.is_trading OR job='lsjz'))
+        AND NOT EXISTS(SELECT FROM jkc_publish.replay_receipts WHERE as_of>$4)
+        AND NOT EXISTS(SELECT FROM jkc_publish.replay_slots s
+            WHERE s.as_of<$4 AND NOT EXISTS(SELECT FROM jkc_publish.replay_receipts a WHERE a.slot=s.slot AND a.job=s.job))")
+        .bind(p.job.name()).bind(p.slot).bind(&r.source_ref).bind(r.as_of)
+        .bind(p.expected_count as i32).bind(target).fetch_one(&mut *db).await.map_err(|_|DB)?;
+    if !approved {
+        return Err("unapproved replay, calendar gap or out-of-order cycle");
+    }
+    let codes: Vec<String> = sqlx::query_scalar(
+        "SELECT r.code FROM jkc_publish.replay_roster r
+        JOIN fund_info f USING(code)
+        WHERE r.first_day<=$1 AND (r.delisted_on IS NULL OR r.delisted_on>$1)
+        AND (f.listing_date IS NULL OR f.listing_date<=$1)
+        AND f.name NOT LIKE '%货币%' AND coalesce(f.fund_type,'') NOT LIKE '货币%'
+        AND EXISTS(SELECT FROM fund_category c WHERE c.code=f.code AND c.category IN ('LOF','ETF'))
+        AND ((f.market='SH' AND f.code LIKE '5%') OR (f.market='SZ' AND f.code LIKE '1%'))
+        ORDER BY r.code LIMIT 2201",
+    )
+    .bind(target)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(|_| DB)?;
+    if codes.len() != p.expected_count || !codes.iter().all(|c| crate::valid(c)) {
+        return Err("replay coverage mismatch");
+    }
+    if p.job == Job::Archive {
+        let ready:i64=sqlx::query_scalar("SELECT count(*) FROM unnest($1::text[]) c(code)
+          WHERE EXISTS(SELECT FROM ingest_point b WHERE b.code=c.code AND b.day=$2 AND b.data ? 'replay_ref'
+            AND (b.kind='day' OR (b.kind='qt' AND b.observed::time>=time '15:00')))
+          AND EXISTS(SELECT FROM ingest_point n WHERE n.kind='lsjz' AND n.code=c.code
+             AND n.day BETWEEN $2::date-14 AND $2 AND n.data ? 'replay_ref')")
+            .bind(&codes).bind(target).fetch_one(db).await.map_err(|_|DB)?;
+        if ready as usize != codes.len() {
+            return Err("replay close or nav unavailable");
+        }
+    }
+    Ok(codes)
+}
+
+/// No clock override for the service. A separate peer database and read-only
+/// administrator manifest are mandatory for historical input.
+pub async fn replay_once(path: PathBuf) -> Result<()> {
+    if std::env::var("JKC_INGEST_REPLAY").as_deref() != Ok("1")
+        || ["JKC_INGEST_HTTP", "JKC_INGEST_ENABLED", "JKC_INGEST_PEER"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some())
+    {
+        return Err("isolated replay disabled");
+    }
+    let r: Replay = worker::read_json(path, 16384).map_err(|_| "invalid replay")?;
+    let p = &r.plan;
+    p.validate(r.as_of)?;
+    if r.as_of > worker::now() || (p.job == Job::Archive && p.inbox.is_some()) {
+        return Err("invalid replay time or inbox");
+    }
+    let task = async {
+        let mut db = connect_to("jkc_market_replay").await?;
+        let codes = replay_codes(&mut db, &r).await?;
+        let mut points = collect(p, r.as_of, &codes, |n, chunk| {
+            let f = p.read(n)?;
+            if p.job == Job::Quote && f.quotes.len() != chunk.len() {
+                return Err("missing or duplicate quote");
+            }
+            Ok(f)
+        })?;
+        for row in &mut points {
+            row.data["replay_ref"] = serde_json::json!(&r.source_ref);
+        }
+        let changed =
+            publish_inner(&mut db, p, &codes, &points, None, worker::now, Some(&r)).await?;
+        db.close().await.map_err(|_| DB)?;
+        println!(
+            "job={} count={} keep={} committed_new={}",
+            p.job.name(),
+            codes.len(),
+            r.keep,
+            changed
+        );
+        Ok(())
+    };
+    tokio::select! {
+        _=worker::shutdown()=>Err("replay interrupted; inspect receipts"),
+        result=tokio::time::timeout(Duration::from_secs(60),task)=>result.unwrap_or(Err("replay timed out; inspect receipts"))
+    }
 }
 
 #[cfg(test)]

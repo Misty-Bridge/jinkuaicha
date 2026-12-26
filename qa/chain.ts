@@ -111,8 +111,364 @@ try {
     pathToFileURL(join(modules, "miniflare", "dist", "src", "index.js")).href
   );
   const apiOrigin = "https://api.jinkuaicha.com";
-  await database(async (db, connection) => {
-    await db.query(`
+  const input = { email: "chain@example.invalid", password: randomUUID() };
+  const idx = process.argv.indexOf("--split");
+  const isolated = idx >= 0;
+  const mobile = process.argv.includes("--phone");
+  check(
+    !isolated || !process.argv.includes("--bench"),
+    "use the combined 2176-row fixture for benchmarks",
+  );
+  const exercise = async (direct) => {
+    let invalid = 0,
+      revoked = 0,
+      bytes = 0,
+      replies = 0;
+    const mf = new Miniflare(
+      convertV4MiniflareOptions({
+        host: "127.0.0.1",
+        port: 0,
+        https: true,
+        cf: false,
+        compatibilityDate,
+        modules: true,
+        modulesRoot: work,
+        scriptPath: join(work, "worker", "index.js"),
+        bindings: {
+          JKC_API_ORIGIN: apiOrigin,
+          ...(isolated && {
+            JKC_ACCOUNT_MODE: "accounts",
+            JKC_ACCOUNT_FEATURES: "rules",
+          }),
+        },
+        outboundService: async (r: Request) => {
+          const u = new URL(r.url);
+          if (
+            u.origin !== apiOrigin ||
+            !u.pathname.startsWith("/api/v1/") ||
+            r.headers.has("cookie") ||
+            r.headers.has("x-jkc-session")
+          ) {
+            invalid++;
+            return new Reply(null, { status: 502 });
+          }
+          const headers = new Headers();
+          for (const name of ["authorization", "content-type", "accept"]) {
+            const v = r.headers.get(name);
+            if (v) headers.set(name, v);
+          }
+          const payload = await r.arrayBuffer();
+          const response = await direct(u.pathname + u.search, {
+            method: r.method,
+            headers,
+            body: payload.byteLength ? payload : undefined,
+          });
+          if (
+            u.pathname.endsWith("/auth/logout") &&
+            response.ok &&
+            !payload.byteLength
+          )
+            revoked++;
+          const data = await response.arrayBuffer();
+          bytes += data.byteLength;
+          replies++;
+          return new Reply(data, {
+            status: response.status,
+            headers: {
+              "content-type": response.headers.get("content-type"),
+              "cache-control": response.headers.get("cache-control"),
+            },
+          });
+        },
+        serviceBindings: {
+          ASSETS: async (r: Request) => {
+            const path = new URL(r.url).pathname;
+            if (path.startsWith("/api/")) invalid++;
+            const data =
+              assets.get(path === "/" ? "/index.html" : path) ??
+              (/^\/(brand(-512)?\.png|manifest\.webmanifest)$/.test(path)
+                ? readFileSync("../web/public" + path)
+                : undefined);
+            if (!data) return new Reply(null, { status: 404 });
+            return new Reply(data, {
+              headers: {
+                "content-type": path.endsWith(".js")
+                  ? "text/javascript"
+                  : path.endsWith(".css")
+                    ? "text/css"
+                    : path.endsWith(".png")
+                      ? "image/png"
+                      : "text/html",
+              },
+            });
+          },
+        },
+      }),
+    );
+    let browser;
+    try {
+      stage = "workerd";
+      const url = await mf.ready;
+      check(
+        url.hostname === "127.0.0.1" && url.protocol === "https:",
+        "loopback",
+      );
+      browser = await chromium.launch({
+        channel: "chrome",
+        args: [
+          "--disable-background-networking",
+          "--proxy-server=http://127.0.0.1:1",
+          "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        ],
+      });
+      const ctx = await browser.newContext({
+        serviceWorkers: "block",
+        ignoreHTTPSErrors: true,
+        viewport: { width: mobile ? 390 : 1366, height: 844 },
+        isMobile: mobile,
+        hasTouch: mobile,
+      });
+      ctx.setDefaultTimeout(15000);
+      await ctx.route("**/*", async (route) => {
+        const r = route.request();
+        if (
+          new URL(r.url()).origin !== url.origin ||
+          (await r.allHeaders()).authorization
+        ) {
+          invalid++;
+          return route.abort();
+        }
+        await route.continue();
+      });
+      const page = await ctx.newPage();
+      const btn = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      const rows = page.locator(mobile ? "article.fund" : "tbody tr");
+      const metrics = async (name: string, start: number) => {
+        const result = await page.evaluate(() =>
+          [
+            performance.getEntriesByType("navigation"),
+            performance.getEntriesByType("resource"),
+          ]
+            .flat()
+            .map((r: PerformanceResourceTiming) => [
+              r.transferSize,
+              r.decodedBodySize,
+            ]),
+        );
+        const current = result.reduce(
+          (v, n) => [v[0] + n[0], v[1] + n[1]],
+          [0, 0],
+        );
+        console.log("UI", name, {
+          ms: Math.round(performance.now() - start),
+          transfer: current[0] - last[0],
+          decoded: current[1] - last[1],
+          upstream: bytes - prev,
+          requests: replies - count,
+        });
+        last = current;
+        prev = bytes;
+        count = replies;
+      };
+      let last = [0, 0],
+        prev = 0,
+        count = 0;
+      stage = "entry";
+      let start = performance.now();
+      await page.goto(url.origin + "/#/lof");
+      await btn("同意并进入").click();
+      await rows.nth(49).waitFor();
+      await metrics(stage, start);
+      stage = "next";
+      start = performance.now();
+      const first = await rows.allTextContents();
+      await btn("下一页").click();
+      await page.waitForFunction(
+        (old) =>
+          document.querySelector("article.fund,tbody tr")?.textContent !==
+            old &&
+          document.querySelectorAll("article.fund,tbody tr").length === 50,
+        first[0],
+      );
+      check(
+        new Set([...first, ...(await rows.allTextContents())]).size === 100,
+        "duplicate",
+      );
+      await metrics(stage, start);
+      stage = "search";
+      start = performance.now();
+      await page.getByLabel("搜索基金").fill("000001");
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll("article.fund,tbody tr").length === 1 &&
+          document
+            .querySelector("article.fund,tbody tr")
+            ?.textContent.includes("000001"),
+      );
+      await metrics(stage, start);
+      stage = "detail";
+      start = performance.now();
+      await Promise.all([
+        page.waitForResponse(
+          (r) => r.url().endsWith("/funds/000001") && r.ok(),
+        ),
+        rows.first().locator("button.name").click(),
+      ]);
+      await page
+        .getByRole("dialog")
+        .getByText("2026-01-02", { exact: true })
+        .first()
+        .waitFor();
+      await metrics(stage, start);
+      await page.keyboard.press("Escape");
+      stage = "login";
+      start = performance.now();
+      await btn("用户中心").click();
+      await page.locator("input[name=email]").fill(input.email);
+      await page.locator("input[name=password]").fill(input.password);
+      await btn("登录").click();
+      await btn("我的账户").waitFor();
+      await metrics(stage, start);
+      stage = "watch add";
+      start = performance.now();
+      await page.getByLabel("加入自选 甲合成").click();
+      await page.getByLabel("取消自选 甲合成").waitFor();
+      await metrics(stage, start);
+      stage = "restore";
+      await page.reload();
+      await btn("我的账户").waitFor();
+      await page.getByLabel("取消自选 甲合成").waitFor();
+      const second = await ctx.newPage();
+      await second.goto(url.origin);
+      await second.getByText("同意并进入").click();
+      await second.getByText("我的账户").waitFor();
+      await second.getByRole("link", { name: "我的自选" }).click();
+      await second.getByLabel("取消自选 甲合成").waitFor();
+      stage = "account controls";
+      await btn("我的账户").click();
+      if (isolated) {
+        await btn("公式管理").waitFor();
+        await btn("行情提醒").waitFor();
+        await page.locator("summary").filter({ hasText: "个人资料" }).waitFor();
+        await page.getByText("修改密码", { exact: true }).waitFor();
+        check(
+          (await page.locator("input[type=file]").count()) === 0,
+          "avatars disabled",
+        );
+        stage = "accounts and rules";
+        const statuses = await page.evaluate(async () => {
+          const me = await (await fetch("/api/v1/auth/me")).json();
+          const submit = async (
+            path: string,
+            method = "GET",
+            data?: unknown,
+          ) => {
+            const reply = await fetch("/api/v1/" + path, {
+              method,
+              headers: {
+                "X-JKC-Session": me.data.session_id,
+                ...(data ? { "Content-Type": "application/json" } : {}),
+              },
+              body: data ? JSON.stringify(data) : undefined,
+            });
+            return { status: reply.status, data: (await reply.json()).data };
+          };
+          const profile = await submit("auth/me", "PUT", {
+            nickname: "合成昵称",
+          });
+          const f = await submit("formulas", "POST", {
+            name: "sample",
+            expression: "close/nav-1",
+          });
+          const v = await submit(
+            "formulas/" + f.data?.id + "?version=1",
+            "PUT",
+            { expression: "nav" },
+          );
+          const a = await submit("alerts", "POST", {
+            name: "sample",
+            fund_code: "000001",
+            condition: {
+              op: "and",
+              conditions: [{ field: "premium_rate", op: ">", value: 5 }],
+            },
+          });
+          const list = await submit("watchlist");
+          const codes = [
+            profile.status,
+            f.status,
+            v.status,
+            a.status,
+            list.status,
+          ];
+          if (a.data?.id)
+            codes.push((await submit("alerts/" + a.data.id, "DELETE")).status);
+          if (f.data?.id)
+            codes.push(
+              (await submit("formulas/" + f.data.id, "DELETE")).status,
+            );
+          return {
+            codes,
+            ok:
+              list.data?.length === 1 &&
+              v.data?.version === 2 &&
+              profile.data?.nickname === "合成昵称",
+          };
+        });
+        check(
+          statuses.codes.length === 7 &&
+            statuses.codes.every((n) => n === 200) &&
+            statuses.ok,
+          "split status " + statuses.codes.join(","),
+        );
+        console.log(
+          "PASS profile, favorites, versioned formula, alerts across isolated instances",
+        );
+      } else await page.getByText(/当前提供基础账号服务/).waitFor();
+      stage = "logout";
+      const exit = page.waitForResponse((r) =>
+        r.url().endsWith("/auth/logout"),
+      );
+      await btn("退出登录").click();
+      const status = (await exit).status();
+      check(status === 200 && revoked === 1, "logout " + status);
+      await second.getByText("用户中心", { exact: true }).waitFor();
+      for (const tab of [page, second]) {
+        const denied = tab.waitForResponse((r) => r.url().endsWith("/auth/me"));
+        await tab.reload();
+        check((await denied).status() === 401, "revoked");
+      }
+      check(
+        !(await ctx.cookies()).some((c) => c.name === "__Host-jkc") && !invalid,
+        "session isolation",
+      );
+      console.log(
+        "PASS Chrome HTTPS workerd Rust PG",
+        isolated ? "NGINX accounts/modules/market" : "2176",
+        "session, watch, dual-tab logout",
+      );
+      stage = "hot";
+      if (process.argv.includes("--bench")) await bench(page);
+      check(!invalid, "unexpected network");
+    } finally {
+      await browser?.close();
+      await mf.dispose();
+    }
+  };
+  if (isolated) {
+    stage = "split bootstrap";
+    const { split } = await import("./split.ts");
+    await split(
+      work,
+      process.argv[idx + 1],
+      process.argv[idx + 2],
+      input,
+      exercise,
+    );
+  } else {
+    await database(async (db, connection) => {
+      await db.query(`
  insert into fund_info(code,name,fund_type,market)
  select lpad(i::text,6,'0'),'样本'||i,'指数','SH' from generate_series(108,2176)i;
  insert into fund_daily(code,trade_date,close,nav,nav_date,premium_rate,volume,amount,turnover_rate)
@@ -120,267 +476,23 @@ try {
  insert into fund_category select code,'LOF' from fund_info where code>'000107';
  refresh materialized view fund_snapshot;
  analyze;`);
-    check(
-      (await db.query("select count(*)::int as n from fund_snapshot")).rows[0]
-        .n === 2176,
-      "scale",
-    );
-    await server(connection, true, async ({ api, direct }) => {
-      const input = { email: "chain@example.invalid", password: randomUUID() };
-      const session = (await api("auth/register", 200, "POST", input)).data;
-      await api("auth/logout", 200, "POST", undefined, session);
-      let invalid = 0,
-        revoked = 0,
-        bytes = 0,
-        replies = 0;
-      const mf = new Miniflare(
-        convertV4MiniflareOptions({
-          host: "127.0.0.1",
-          port: 0,
-          https: true,
-          cf: false,
-          compatibilityDate,
-          modules: true,
-          modulesRoot: work,
-          scriptPath: join(work, "worker", "index.js"),
-          bindings: { JKC_API_ORIGIN: apiOrigin },
-          outboundService: async (r: Request) => {
-            const u = new URL(r.url);
-            if (
-              u.origin !== apiOrigin ||
-              !u.pathname.startsWith("/api/v1/") ||
-              r.headers.has("cookie") ||
-              r.headers.has("x-jkc-session")
-            ) {
-              invalid++;
-              return new Reply(null, { status: 502 });
-            }
-            const headers = new Headers();
-            for (const name of ["authorization", "content-type", "accept"]) {
-              const v = r.headers.get(name);
-              if (v) headers.set(name, v);
-            }
-            const payload = await r.arrayBuffer();
-            const response = await direct(u.pathname + u.search, {
-              method: r.method,
-              headers,
-              body: payload.byteLength ? payload : undefined,
-            });
-            if (
-              u.pathname.endsWith("/auth/logout") &&
-              response.ok &&
-              !payload.byteLength
-            )
-              revoked++;
-            const data = await response.arrayBuffer();
-            bytes += data.byteLength;
-            replies++;
-            return new Reply(data, {
-              status: response.status,
-              headers: {
-                "content-type": response.headers.get("content-type"),
-                "cache-control": response.headers.get("cache-control"),
-              },
-            });
-          },
-          serviceBindings: {
-            ASSETS: async (r: Request) => {
-              const path = new URL(r.url).pathname;
-              if (path.startsWith("/api/")) invalid++;
-              const data =
-                assets.get(path === "/" ? "/index.html" : path) ??
-                (/^\/(brand(-512)?\.png|manifest\.webmanifest)$/.test(path)
-                  ? readFileSync("../web/public" + path)
-                  : undefined);
-              if (!data) return new Reply(null, { status: 404 });
-              return new Reply(data, {
-                headers: {
-                  "content-type": path.endsWith(".js")
-                    ? "text/javascript"
-                    : path.endsWith(".css")
-                      ? "text/css"
-                      : path.endsWith(".png")
-                        ? "image/png"
-                        : "text/html",
-                },
-              });
-            },
-          },
-        }),
+      check(
+        (await db.query("select count(*)::int as n from fund_snapshot")).rows[0]
+          .n === 2176,
+        "scale",
       );
-      let browser;
-      try {
-        stage = "workerd";
-        const url = await mf.ready;
-        check(
-          url.hostname === "127.0.0.1" && url.protocol === "https:",
-          "loopback",
-        );
-        browser = await chromium.launch({
-          channel: "chrome",
-          args: [
-            "--disable-background-networking",
-            "--proxy-server=http://127.0.0.1:1",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-          ],
-        });
-        const ctx = await browser.newContext({
-          serviceWorkers: "block",
-          ignoreHTTPSErrors: true,
-          viewport: { width: 1366, height: 844 },
-        });
-        ctx.setDefaultTimeout(15000);
-        await ctx.route("**/*", async (route) => {
-          const r = route.request();
-          if (
-            new URL(r.url()).origin !== url.origin ||
-            (await r.allHeaders()).authorization
-          ) {
-            invalid++;
-            return route.abort();
-          }
-          await route.continue();
-        });
-        const page = await ctx.newPage();
-        const btn = (name: string) =>
-          page.getByRole("button", { name, exact: true });
-        const rows = page.locator("tbody tr");
-        const metrics = async (name: string, start: number) => {
-          const result = await page.evaluate(() =>
-            [
-              performance.getEntriesByType("navigation"),
-              performance.getEntriesByType("resource"),
-            ]
-              .flat()
-              .map((r: PerformanceResourceTiming) => [
-                r.transferSize,
-                r.decodedBodySize,
-              ]),
-          );
-          const current = result.reduce(
-            (v, n) => [v[0] + n[0], v[1] + n[1]],
-            [0, 0],
-          );
-          console.log("UI", name, {
-            ms: Math.round(performance.now() - start),
-            transfer: current[0] - last[0],
-            decoded: current[1] - last[1],
-            upstream: bytes - prev,
-            requests: replies - count,
-          });
-          last = current;
-          prev = bytes;
-          count = replies;
-        };
-        let last = [0, 0],
-          prev = 0,
-          count = 0;
-        stage = "entry";
-        let start = performance.now();
-        await page.goto(url.origin + "/#/lof");
-        await btn("同意并进入").click();
-        await rows.nth(49).waitFor();
-        await metrics(stage, start);
-        stage = "next";
-        start = performance.now();
-        const first = await rows.allTextContents();
-        await btn("下一页").click();
-        await page.waitForFunction(
-          (old) =>
-            document.querySelector("tbody tr")?.textContent !== old &&
-            document.querySelectorAll("tbody tr").length === 50,
-          first[0],
-        );
-        check(
-          new Set([...first, ...(await rows.allTextContents())]).size === 100,
-          "duplicate",
-        );
-        await metrics(stage, start);
-        stage = "search";
-        start = performance.now();
-        await page.getByLabel("搜索基金").fill("000001");
-        await page.waitForFunction(
-          () =>
-            document.querySelectorAll("tbody tr").length === 1 &&
-            document.querySelector("tbody tr")?.textContent.includes("000001"),
-        );
-        await metrics(stage, start);
-        stage = "detail";
-        start = performance.now();
-        await Promise.all([
-          page.waitForResponse(
-            (r) => r.url().endsWith("/funds/000001") && r.ok(),
-          ),
-          rows.first().locator("button.name").click(),
-        ]);
-        await page
-          .getByRole("dialog")
-          .getByText("2026-01-02", { exact: true })
-          .first()
-          .waitFor();
-        await metrics(stage, start);
-        await page.keyboard.press("Escape");
-        stage = "login";
-        start = performance.now();
-        await btn("用户中心").click();
-        await page.locator("input[name=email]").fill(input.email);
-        await page.locator("input[name=password]").fill(input.password);
-        await btn("登录").click();
-        await btn("我的账户").waitFor();
-        await metrics(stage, start);
-        stage = "watch add";
-        start = performance.now();
-        await page.getByLabel("加入自选 甲合成").click();
-        await page.getByLabel("取消自选 甲合成").waitFor();
-        await metrics(stage, start);
-        stage = "restore";
-        await page.reload();
-        await btn("我的账户").waitFor();
-        await page.getByLabel("取消自选 甲合成").waitFor();
-        const second = await ctx.newPage();
-        await second.goto(url.origin);
-        await second.getByText("同意并进入").click();
-        await second.getByText("我的账户").waitFor();
-        await second.getByRole("link", { name: "我的自选" }).click();
-        await second.getByLabel("取消自选 甲合成").waitFor();
-        stage = "logout";
-        await btn("我的账户").click();
-        const exit = page.waitForResponse((r) =>
-          r.url().endsWith("/auth/logout"),
-        );
-        await btn("退出登录").click();
-        const status = (await exit).status();
-        check(status === 200 && revoked === 1, "logout " + status);
-        await second.getByText("用户中心", { exact: true }).waitFor();
-        for (const tab of [page, second]) {
-          const denied = tab.waitForResponse((r) =>
-            r.url().endsWith("/auth/me"),
-          );
-          await tab.reload();
-          check((await denied).status() === 401, "revoked");
-        }
-        check(
-          !(await ctx.cookies()).some((c) => c.name === "__Host-jkc") &&
-            !invalid,
-          "session isolation",
-        );
+      await server(connection, true, async ({ api, direct }) => {
+        const session = (await api("auth/register", 200, "POST", input)).data;
+        await api("auth/logout", 200, "POST", undefined, session);
+        await exercise(direct);
         check(
           (await db.query("select count(*)::int n from jkc_identity.watchlist"))
             .rows[0].n === 1,
           "saved",
         );
-        console.log(
-          "PASS Chrome HTTPS workerd Rust PG 2176, session, watch, dual-tab logout",
-        );
-        stage = "hot";
-        if (process.argv.includes("--bench")) await bench(page);
-        check(!invalid, "unexpected network");
-      } finally {
-        await browser?.close();
-        await mf.dispose();
-      }
+      });
     });
-  });
+  }
 } catch (e) {
   process.exitCode = 1;
   console.log("FAIL chain", stage, e.name === "QaFailure" ? e.message : e.name);

@@ -258,7 +258,41 @@ async fn legacy_database() {
     )
     .await;
     assert!(deliver_recovery(&db, id, &mail).await.is_err());
-    let proof = verified_recovery(&db, id).await.unwrap();
+    assert!(verified_recovery(&db, id).await.is_err());
+    sqlx::raw_sql("CREATE ROLE jkc_verifier NOLOGIN NOINHERIT;
+    GRANT USAGE ON SCHEMA jkc_identity TO jkc_verifier;
+    GRANT SELECT(id,email,role,state,password_hash),UPDATE(last_login) ON jkc_identity.accounts TO jkc_verifier;
+    GRANT SELECT(account_id,source,confirmed,source_status,source_revision,snapshot) ON jkc_identity.legacy TO jkc_verifier;
+    GRANT SELECT(account_id) ON jkc_identity.account_closures TO jkc_verifier;
+    GRANT SELECT,INSERT,UPDATE ON jkc_identity.recovery TO jkc_verifier;
+    GRANT SELECT(event_id),INSERT ON jkc_identity.audit TO jkc_verifier;").execute(&db).await.unwrap();
+    let case = Uuid::new_v4();
+    let old = random() + &random();
+    let proof = random() + &random();
+    assert_eq!(manual(&db, id, case, &old, 6).await, 0);
+    assert_eq!(manual(&db, id, case, &old, 0).await, 1);
+    assert_eq!(manual(&db, id, Uuid::new_v4(), &proof, 0).await, 0);
+    sqlx::query("UPDATE jkc_identity.recovery SET expires_at=now()-interval '1 second',next_attempt=now()-interval '1 second' WHERE account_id=$1").bind(id).execute(&db).await.unwrap();
+    api(
+        &app,
+        "POST",
+        "auth/reset",
+        "",
+        json!({"token":old,"password":credentials["password"]}),
+        401,
+    )
+    .await;
+    assert_eq!(manual(&db, id, case, &proof, 0).await, 0);
+    assert_eq!(manual(&db, id, Uuid::new_v4(), &proof, 0).await, 1);
+    api(
+        &app,
+        "POST",
+        "auth/reset",
+        "",
+        json!({"token":old,"password":credentials["password"]}),
+        401,
+    )
+    .await;
     api(
         &app,
         "POST",
@@ -309,6 +343,29 @@ async fn legacy_database() {
     )
     .await;
     assert!(verified_recovery(&db, user.id).await.is_err());
+    assert_eq!(manual(&db, user.id, Uuid::new_v4(), &proof, 0).await, 0);
+    assert_eq!(manual(&db, id, Uuid::new_v4(), &proof, 0).await, 0);
+}
+async fn manual(db: &PgPool, id: Uuid, case: Uuid, proof: &str, minutes: i64) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE jkc_verifier")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let count = sqlx::query_scalar(include_str!("../ops/approve-pending.sql"))
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .bind(case)
+        .bind(
+            chrono::Utc::now() - chrono::Duration::minutes(minutes) - chrono::Duration::seconds(1),
+        )
+        .bind(Sha256::digest(proof.as_bytes()).to_vec())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    count
 }
 async fn empty_database() -> PgPool {
     let admin = PgPool::connect("postgresql://postgres@127.0.0.1:55433/jkc_identity_test")
@@ -1084,4 +1141,139 @@ async fn separate_service_and_delivery_roles() {
         200,
     )
     .await;
+}
+
+#[tokio::test]
+#[ignore = "dedicated loopback database; run serially"]
+async fn offline_restore_requires_latest_security_state() {
+    let admin = db().await;
+    let original = empty_database().await;
+    initialize(&original).await;
+    let name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&original)
+        .await
+        .unwrap();
+    assert!(
+        name.starts_with("synthetic_")
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    );
+    let app = configured_router(Some(original.clone()), Registration::Synthetic, None);
+    let pw = random();
+    let new = random();
+    let address = addr();
+    let c = json!({"email":address,"password":pw});
+    let closed = json!({"email":addr(),"password":random()});
+    let first = api(&app, "POST", "auth/register", "", c.clone(), 200).await;
+    let second = api(&app, "POST", "auth/register", "", closed.clone(), 200).await;
+    let id = serde_json::from_value::<Uuid>(first["user"]["id"].clone()).unwrap();
+    sqlx::query("UPDATE jkc_identity.accounts SET role='admin' WHERE id=$1")
+        .bind(id)
+        .execute(&original)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO jkc_identity.watchlist(account_id,fund_code) VALUES ($1,'000001')")
+        .bind(id)
+        .execute(&original)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO jkc_identity.settings(account_id,prefs) VALUES ($1,$2)")
+        .bind(id)
+        .bind(json!({"page_size":40}))
+        .execute(&original)
+        .await
+        .unwrap();
+    original.close().await;
+    let stale = format!("stale_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {stale} TEMPLATE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let connect = |n: &str| format!("postgresql://postgres@127.0.0.1:55433/{n}");
+    let live = PgPool::connect(&connect(&name)).await.unwrap();
+    let app = configured_router(Some(live.clone()), Registration::Closed, None);
+    api(
+        &app,
+        "POST",
+        "auth/password",
+        token(&first),
+        json!({"current_password":pw,"password":new}),
+        200,
+    )
+    .await;
+    api(
+        &app,
+        "POST",
+        "auth/close",
+        token(&second),
+        json!({"current_password":closed["password"],"confirm":true}),
+        200,
+    )
+    .await;
+    let changed = json!({"email":address,"password":new});
+    let active = api(&app, "POST", "auth/login", "", changed.clone(), 200).await;
+    api(
+        &app,
+        "POST",
+        "auth/recover",
+        "",
+        json!({"email":address}),
+        200,
+    )
+    .await;
+    sqlx::query("INSERT INTO jkc_identity.enrollment(email) VALUES($1)")
+        .bind(addr())
+        .execute(&live)
+        .await
+        .unwrap();
+    live.close().await;
+    let reconciled = format!("reconciled_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {reconciled} TEMPLATE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("CREATE ROLE jkc_restore NOLOGIN NOINHERIT")
+        .execute(&admin)
+        .await
+        .unwrap();
+    for candidate in [&stale, &reconciled] {
+        let pool = PgPool::connect(&connect(candidate)).await.unwrap();
+        sqlx::raw_sql("GRANT USAGE ON SCHEMA jkc_identity TO jkc_restore;
+            GRANT DELETE ON jkc_identity.sessions,jkc_identity.recovery,jkc_identity.enrollment TO jkc_restore;").execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL ROLE jkc_restore")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let result: (bool, i64, i64, i64) =
+            sqlx::query_as(include_str!("../ops/quarantine-restore.sql"))
+                .bind(candidate)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        tx.commit().await.unwrap();
+        let ok:bool=sqlx::query_scalar("SELECT
+            (SELECT count(*) FROM jkc_identity.accounts)=2
+            AND EXISTS(SELECT FROM jkc_identity.accounts WHERE id=$1 AND role='admin' AND state='active')
+            AND EXISTS(SELECT FROM jkc_identity.watchlist WHERE account_id=$1 AND fund_code='000001')
+            AND EXISTS(SELECT FROM jkc_identity.settings WHERE account_id=$1 AND prefs->>'page_size'='40')
+            AND EXISTS(SELECT FROM jkc_identity.account_closures c JOIN jkc_identity.accounts a ON a.id=c.account_id WHERE a.state='banned' AND a.password_hash IS NULL)
+            AND NOT EXISTS(SELECT FROM jkc_identity.sessions)
+            AND NOT EXISTS(SELECT FROM jkc_identity.recovery)
+            AND NOT EXISTS(SELECT FROM jkc_identity.enrollment)").bind(id).fetch_one(&pool).await.unwrap();
+        if candidate == &stale {
+            assert_eq!(result, (true, 2, 0, 0));
+            assert!(!ok);
+            continue; // Never route a stale candidate.
+        }
+        assert!(ok);
+        assert_eq!(result, (true, 1, 1, 1));
+        let app = configured_router(Some(pool), Registration::Closed, None);
+        for session in [&first, &second, &active] {
+            api(&app, "GET", "auth/me", token(session), Value::Null, 401).await;
+        }
+        for old in [&c, &closed] {
+            api(&app, "POST", "auth/login", "", old.clone(), 401).await;
+        }
+        api(&app, "POST", "auth/login", "", changed.clone(), 200).await;
+    }
 }

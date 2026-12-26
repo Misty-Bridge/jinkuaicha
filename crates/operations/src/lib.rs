@@ -14,12 +14,13 @@ use uuid::Uuid;
 
 mod admin;
 mod evaluate;
-pub use evaluate::evaluate_batch;
+pub use evaluate::{evaluate_batch, evaluate_projection};
 
 #[derive(Clone)]
 struct Ops {
     pool: Option<PgPool>,
     refresh: bool,
+    projected: bool,
 }
 impl Ops {
     fn db(&self) -> Result<&PgPool, Error> {
@@ -44,6 +45,12 @@ pub fn router(pool: Option<PgPool>) -> Router {
 }
 
 pub fn configured_router(pool: Option<PgPool>, refresh: bool) -> Router {
+    routes(pool, refresh, false)
+}
+pub fn modules_router(pool: Option<PgPool>) -> Router {
+    routes(pool, false, true)
+}
+fn routes(pool: Option<PgPool>, refresh: bool, projected: bool) -> Router {
     Router::new()
         .route("/api/v1/alerts", get(list).post(create))
         .route("/api/v1/alerts/{id}", delete(remove))
@@ -54,7 +61,11 @@ pub fn configured_router(pool: Option<PgPool>, refresh: bool) -> Router {
         .route("/api/v1/admin/audit-log", get(admin::audit))
         .route("/api/v1/admin/ops/mv-refresh", post(admin::refresh))
         .route("/api/v1/admin/ops/cache-clear", post(admin::cache))
-        .with_state(Ops { pool, refresh })
+        .with_state(Ops {
+            pool,
+            refresh,
+            projected,
+        })
 }
 
 #[derive(Debug)]
@@ -124,7 +135,12 @@ async fn create(
         return Err(OFFLINE);
     }
     let mut tx = s.db()?.begin().await?;
-    sqlx::query("SELECT id FROM jkc_identity.accounts WHERE id=$1 AND state='active' FOR UPDATE")
+    // Serialize per-owner quotas without granting UPDATE on identity records.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text,48119))")
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT id FROM jkc_identity.accounts WHERE id=$1 AND state='active'")
         .bind(owner)
         .fetch_one(&mut *tx)
         .await?;

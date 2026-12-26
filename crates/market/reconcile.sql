@@ -7,7 +7,7 @@ SELECT current_setting('server_version_num')::int/10000 AS pg_major,
        current_setting('transaction_read_only') AS read_only;
 WITH targets(rel) AS (VALUES
  ('fund_snapshot'),('fund_info'),('fund_category'),('fund_daily'),('fund_fee'),('fund_holdings'),
- ('trade_calendar'),('fund_est_nav'),('fund_asset_map'),('asset_master'),('asset_daily'),
+ ('trade_calendar'),('fund_est_nav'),('fund_est_verified'),('fund_asset_map'),('asset_master'),('asset_daily'),
  ('ingest_point'),('ingest_health'),('ingest_task'))
 SELECT rel,c.relkind AS kind,
        has_table_privilege(c.oid,'SELECT') AS readable,

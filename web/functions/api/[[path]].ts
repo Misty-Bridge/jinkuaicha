@@ -1,4 +1,11 @@
-type Context = { request: Request; env: { JKC_API_ORIGIN?: string } };
+type Context = {
+  request: Request;
+  env: {
+    JKC_API_ORIGIN?: string;
+    JKC_ACCOUNT_MODE?: string;
+    JKC_ACCOUNT_FEATURES?: string;
+  };
+};
 const methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const headers = {
   "Cache-Control": "private, no-store",
@@ -34,6 +41,33 @@ export async function onRequest({ request, env }: Context): Promise<Response> {
   if (origin !== "https://api.jinkuaicha.com") return failure(503);
   const { pathname, search } = new URL(request.url);
 
+  if (pathname === "/api/v1/auth/capabilities") {
+    if (request.method !== "GET" || search) return failure(405);
+    const mode =
+      env.JKC_ACCOUNT_MODE === "accounts"
+        ? "accounts"
+        : env.JKC_ACCOUNT_MODE === "off"
+          ? "off"
+          : "identity";
+    const flags =
+      mode === "accounts"
+        ? new Set(env.JKC_ACCOUNT_FEATURES?.split(",").map((x) => x.trim()))
+        : new Set<string>();
+    return Response.json(
+      {
+        code: 0,
+        data: {
+          mode,
+          registration: flags.has("registration"),
+          recovery: flags.has("recovery"),
+          avatars: flags.has("avatars"),
+          management: flags.has("management"),
+          rules: flags.has("rules"),
+        },
+      },
+      { headers },
+    );
+  }
   const monitor = pathname === "/api/v1/admin/monitor";
   if (monitor && (request.method !== "GET" || search)) return failure(405);
   const url = new URL(request.url);

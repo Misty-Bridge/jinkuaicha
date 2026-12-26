@@ -80,7 +80,10 @@ async fn local_postgres() {
      ('000001','2026-01-03',1.03,1.05,'2026-01-03 15:05+08') RETURNING *)
     INSERT INTO fund_est_evidence
     SELECT a.code,a.trade_date,a.snapshot_time,'official_statement',h.quarter,h.report_date,h.holdings,
-           1,jsonb_build_object('nav',a.nav),to_jsonb(a) FROM fresh a JOIN fund_holdings h USING(code);
+           1,jsonb_build_object('model','jkc_market.estimate.v1','base',a.nav,'nav_date',a.trade_date,
+             'weights',jsonb_build_array(jsonb_build_array('sh600001',20)),
+             'pairs',jsonb_build_array(jsonb_build_array(20,10)),'index',null,'index_change',null,
+             'observed_beijing',jsonb_build_object('sh600001',a.snapshot_time AT TIME ZONE 'Asia/Shanghai')),to_jsonb(a) FROM fresh a JOIN fund_holdings h USING(code);
     SET LOCAL TIME ZONE 'America/New_York';
     INSERT INTO asset_master(code,name,market) VALUES ('600001','样本','SH');
     INSERT INTO asset_daily(code,trade_date,close) VALUES ('600001','2026-01-05',1);
@@ -331,7 +334,10 @@ async fn worker_points(pool: &sqlx::PgPool, app: &Router) {
         SELECT code,day,1,1.02,2,40,observed AT TIME ZONE 'Asia/Shanghai' FROM ingest_point WHERE code='000002' RETURNING *)
       INSERT INTO fund_est_evidence
       SELECT a.code,a.trade_date,a.snapshot_time,h.source,h.quarter,h.report_date,h.holdings,
-             h.revision,jsonb_build_object('nav',a.nav),to_jsonb(a) FROM fresh a JOIN ingest_holding_evidence h USING(code);
+             h.revision,jsonb_build_object('model','jkc_market.estimate.v1','base',a.nav,'nav_date',a.trade_date,
+             'weights',jsonb_build_array(jsonb_build_array('sh600001',20)),
+             'pairs',jsonb_build_array(jsonb_build_array(20,10)),'index',null,'index_change',null,
+             'observed_beijing',jsonb_build_object('sh600001',a.snapshot_time AT TIME ZONE 'Asia/Shanghai')),to_jsonb(a) FROM fresh a JOIN ingest_holding_evidence h USING(code);
       SET LOCAL TIME ZONE 'Asia/Shanghai';
     "#,
     )
@@ -379,6 +385,24 @@ async fn worker_points(pool: &sqlx::PgPool, app: &Router) {
         .await
         .unwrap();
     assert_eq!(request(app, "/2/profit", 200).await["data"]["amount"], 195.);
+    // A later page reads the same fresh quote and slice as estimate sorting.
+    let later = request(app, "?sort=code&order=asc&page=2&size=1", 200).await;
+    assert_eq!(later["data"][0]["code"], "000002");
+    assert_eq!(later["data"][0]["est_source"], "slice");
+    assert_eq!(later["data"][0]["est_nav"], 1.02);
+    assert_eq!(later["data"][0]["price"], 1.2);
+    assert!(later["data"][0]["fetched_at"].is_string());
+    let empty = request(app, "?sort=code&order=asc&page=500&size=1", 200).await;
+    assert_eq!(empty["data"], serde_json::json!([]));
+    assert_eq!(empty["meta"]["kpi"], later["meta"]["kpi"]);
+    assert_eq!(empty["meta"]["total"], later["meta"]["total"]);
+    sqlx::raw_sql("UPDATE fund_info SET aum=123.45 WHERE code='000200'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let by_aum = request(app, "?sort=aum&order=desc&size=1", 200).await;
+    assert_eq!(by_aum["data"][0]["code"], "000200");
+    assert_eq!(by_aum["data"][0]["aum"], 123.45);
     no_mapping_fallback(pool, app).await;
     for days in [None, Some(-1), Some(201), Some(200)] {
         sqlx::query("UPDATE fund_holdings SET report_date=(now() AT TIME ZONE 'Asia/Shanghai')::date-$1::int WHERE code='000002'").bind(days).execute(pool).await.unwrap();
@@ -704,6 +728,270 @@ async fn homepage_defaults() {
         .unwrap();
     assert_eq!(
         request(&app, "/200010/profit", 200).await["data"]["available"],
+        false
+    );
+    sqlx::raw_sql("ROLLBACK").execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "isolated loopback PostgreSQL only"]
+async fn profit_detail_parity() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect("postgresql://postgres@127.0.0.1:55432/jkc_market?sslmode=disable")
+        .await
+        .unwrap();
+    sqlx::raw_sql("BEGIN;CREATE SCHEMA market_profit;SET LOCAL search_path=market_profit;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../schema.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../ingest/schema.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(r#"
+        INSERT INTO fund_info(code,name,market)
+        SELECT lpad(i::text,6,'0'),'sample','SH' FROM generate_series(1,12)i;
+        INSERT INTO fund_daily(code,trade_date,close,nav,premium_rate)
+        SELECT code,current_date-1,CASE WHEN code<>'000008' THEN 128.158 END,
+            CASE WHEN code<>'000007' THEN 128 END,
+            CASE code WHEN '000002' THEN -2.3456 WHEN '000003' THEN NULL WHEN '000004' THEN 0
+                WHEN '000006' THEN -5 WHEN '000009' THEN 3.2178 ELSE 0.1234 END
+        FROM fund_info;
+        INSERT INTO fund_fee(code,purchase_fee_rate,redemption_fee_rate,purchase_limit,purchase_status,redeem_status)
+        SELECT code,CASE WHEN code='000005' THEN -1 WHEN code='000010' THEN NULL ELSE 0 END,
+            CASE WHEN code='000006' THEN -0.1 ELSE 0.1 END,
+            CASE WHEN code='000002' THEN 0 WHEN code='000009' THEN 500 END,
+            CASE WHEN code='000002' THEN 'suspended' ELSE 'open' END,
+            CASE WHEN code='000009' THEN 'suspended' ELSE 'open' END
+        FROM fund_info WHERE code<>'000011';
+        REFRESH MATERIALIZED VIEW fund_snapshot;
+        INSERT INTO trade_calendar VALUES ((now() AT TIME ZONE 'Asia/Shanghai')::date,true);
+    "#).execute(&pool).await.unwrap();
+    let app = jkc_market::router(Some(pool.clone()));
+    let first = request(&app, "/1", 200).await;
+    assert_eq!(first["data"]["premium_rate"], 0.12);
+    assert_eq!(first["data"]["profit_premium_rate"], 0.1234);
+    assert!(first["data"].get("_profit_snapshot").is_none());
+    assert!(request(&app, "?size=1", 200).await["data"][0]
+        .get("profit_premium_rate")
+        .is_none());
+    let default = request(&app, "/1/profit", 200).await;
+    assert_eq!(default["data"]["available"], false);
+    let custom = request(&app, "/1/profit?commission_min=0&commission_rate=0", 200).await;
+    assert_eq!(
+        custom["data"]["breakdown"]["premium_rate"],
+        first["data"]["profit_premium_rate"]
+    );
+    assert_eq!(custom["data"]["amount"], 1.23);
+    request(&app, "/1/profit?commission_rate=0.00001", 422).await;
+    for (code, rate, key, capital, amount) in [
+        (2, -2.3456_f64, "discount_rate", 1000., 17.46),
+        (9, 3.2178, "premium_rate", 500., 11.09),
+    ] {
+        let d = request(&app, &format!("/{code}"), 200).await;
+        let p = request(&app, &format!("/{code}/profit"), 200).await;
+        assert_eq!(d["data"]["profit_premium_rate"], rate);
+        assert_eq!(p["data"]["breakdown"][key], rate.abs());
+        assert_eq!(p["data"]["capital"], capital);
+        assert_eq!(p["data"]["amount"], amount);
+    }
+    for (code, rate, reason) in [
+        (3, None, "数据不足"),
+        (4, Some(0.), "无折溢价"),
+        (5, Some(0.1234), "缺少有效申购费率"),
+        (6, Some(-5.), "缺少有效赎回费率"),
+        (7, None, "数据不足"),
+        (8, None, "数据不足"),
+        (10, Some(0.1234), "缺少有效申购费率"),
+        (11, Some(0.1234), "缺少有效申购费率"),
+    ] {
+        let d = request(&app, &format!("/{code}"), 200).await;
+        assert_eq!(
+            d["data"].get("profit_premium_rate"),
+            Some(&serde_json::json!(rate))
+        );
+        let p = request(&app, &format!("/{code}/profit"), 200).await;
+        assert_eq!(p["data"]["available"], false);
+        assert_eq!(p["data"]["reason"], reason);
+    }
+    // Exact binary ties: 100/128 and 300/128 percentage points.
+    for (price, expected) in [
+        (129, 0.7812_f64),
+        (131, 2.3438),
+        (127, -0.7812),
+        (125, -2.3438),
+    ] {
+        sqlx::query(
+            "INSERT INTO ingest_point(kind,code,day,observed,data)
+            SELECT 'qt','000012',t::date,t,jsonb_build_object('price',$1::int)
+            FROM (SELECT now() AT TIME ZONE 'Asia/Shanghai' AS t) clock
+            ON CONFLICT(kind,code,day) DO UPDATE SET data=excluded.data",
+        )
+        .bind(price)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let d = request(&app, "/12", 200).await;
+        let p = request(&app, "/12/profit", 200).await;
+        assert_eq!(d["data"]["price_source"], "qt");
+        assert_eq!(d["data"]["profit_premium_rate"], expected);
+        let key = if expected > 0. {
+            "premium_rate"
+        } else {
+            "discount_rate"
+        };
+        assert_eq!(p["data"]["breakdown"][key], expected.abs());
+    }
+    sqlx::raw_sql("UPDATE ingest_point SET observed=observed-interval '360 seconds'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired = request(&app, "/12", 200).await;
+    assert_eq!(expired["data"]["price_source"], "snapshot");
+    assert_eq!(expired["data"]["profit_premium_rate"], 0.1234);
+    assert_eq!(
+        request(&app, "/12/profit", 200).await["data"]["available"],
+        false
+    );
+    sqlx::raw_sql("ROLLBACK").execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "loopback PG, synthetic price boundaries"]
+async fn invalid_prices_are_missing_not_discounts() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect("postgresql://postgres@127.0.0.1:55432/jkc_market?sslmode=disable")
+        .await
+        .unwrap();
+    sqlx::raw_sql("BEGIN; CREATE SCHEMA market_zero; SET LOCAL search_path=market_zero;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../schema.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../ingest/schema.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("
+      INSERT INTO fund_info(code,name,market) SELECT lpad(i::text,6,'0'),'sample','SH' FROM generate_series(1,8)i;
+      INSERT INTO fund_category SELECT code,'LOF' FROM fund_info;
+      INSERT INTO fund_fee(code,purchase_status,redemption_fee_rate,purchase_fee_rate)
+        SELECT code,CASE WHEN code='000002' THEN 'suspended' ELSE 'open' END,0,0 FROM fund_info;
+      INSERT INTO fund_daily(code,trade_date,close,nav,premium_rate) VALUES
+        ('000001','2025-01-06',NULL,NULL,NULL),
+        ('000002','2025-01-06',0,1,NULL),
+        ('000003','2025-01-06',-1,1,-200),
+        ('000003','2025-01-03',1.5,1,50),
+        ('000004','2025-01-06','NaN',1,-100),
+        ('000005','2025-01-06',1,1,0),
+        ('000006','2025-01-06',0.9,1,-10),
+        ('000007','2025-01-06',1,0,99),
+        ('000008','2025-01-06',0,1,-100);
+      INSERT INTO trade_calendar VALUES ((now() AT TIME ZONE 'Asia/Shanghai')::date,true);
+      INSERT INTO ingest_point(kind,code,day,observed,data)
+        SELECT 'qt',code,t::date,t,jsonb_build_object('price',CASE WHEN code='000005' THEN 0 ELSE -1 END)
+        FROM fund_info CROSS JOIN (SELECT now() AT TIME ZONE 'Asia/Shanghai' AS t) clock;
+      REFRESH MATERIALIZED VIEW fund_snapshot;
+    ").execute(&pool).await.unwrap();
+    let app = jkc_market::router(Some(pool.clone()));
+    let visible = request(
+        &app,
+        "?filter_mode=lof&sort=premium_rate&order=asc&show_unpurchasable=true",
+        200,
+    )
+    .await;
+    assert_eq!(visible["meta"]["total"], 2);
+    assert_eq!(visible["data"][0]["code"], "000006");
+    assert_eq!(visible["data"][1]["premium_rate"], 0.);
+    assert_eq!(visible["data"][1]["price"], 1.);
+    assert_eq!(visible["data"][1]["price_source"], "snapshot");
+    assert_eq!(visible["meta"]["kpi"]["flat_count"], 1);
+    assert_eq!(visible["meta"]["kpi"]["discount_count"], 1);
+    assert_eq!(visible["meta"]["kpi"]["avg_premium_rate"], -5.);
+    let all = request(
+        &app,
+        "?show_missing_premium=true&show_unpurchasable=true&sort=premium_rate&order=desc",
+        200,
+    )
+    .await;
+    assert_eq!(all["meta"]["total"], 8);
+    assert_eq!(all["meta"]["kpi"]["valid_count"], 2);
+    assert_eq!(all["data"][0]["code"], "000005");
+    assert_eq!(all["data"][1]["code"], "000006");
+    assert!(all["data"].as_array().unwrap()[2..]
+        .iter()
+        .all(|r| r["premium_rate"].is_null()));
+    assert_eq!(
+        request(&app, "?show_missing_premium=true&premium_max=-50", 200).await["meta"]["total"],
+        0
+    );
+    for i in [1, 2, 3, 4, 8] {
+        let d = request(&app, &format!("/{i}"), 200).await;
+        for key in [
+            "close",
+            "price",
+            "premium_rate",
+            "profit_premium_rate",
+            "est_premium_rate",
+            "premium_status",
+        ] {
+            assert!(d["data"][key].is_null(), "{i} {key}");
+        }
+        assert_eq!(d["data"]["price_source"], "missing");
+        assert_eq!(
+            request(&app, &format!("/{i}/profit"), 200).await["data"]["available"],
+            false
+        );
+    }
+    let chart = request(&app, "/3/chart?days=1", 200).await;
+    assert!(chart["data"][0]["price"].is_null());
+    assert!(chart["data"][0]["premium_rate"].is_null());
+    assert_eq!(chart["data"][0]["avg_premium_3d"], 50.);
+    let raw = extra(
+        &app,
+        "/api/v1/data/fund/3?from_date=2025-01-06&to_date=2025-01-06&fields=close,premium_rate",
+        200,
+    )
+    .await;
+    assert_eq!(raw["data"].as_array().unwrap().len(), 1);
+    assert!(raw["data"][0]["close"].is_null() && raw["data"][0]["premium_rate"].is_null());
+    let injected = jkc_market::with_feed(Some(pool.clone()), || {
+        let mut feed = jkc_market::Feed::default();
+        for (i, price) in [(2, 0.), (3, -1.), (5, 0.), (6, f64::NAN)] {
+            feed.quotes.insert(
+                format!("{i:06}"),
+                jkc_market::math::Quote {
+                    price: Some(price),
+                    ..Default::default()
+                },
+            );
+        }
+        std::sync::Arc::new(feed)
+    });
+    assert_eq!(
+        request(&injected, "/5", 200).await["data"]["profit_premium_rate"],
+        0.
+    );
+    assert_eq!(
+        request(&injected, "/5/profit", 200).await["data"]["available"],
+        false
+    );
+    assert_eq!(
+        request(&injected, "/6/profit", 200).await["data"]["amount"],
+        95.
+    );
+    assert!(request(&injected, "/2", 200).await["data"]["price"].is_null());
+    assert_eq!(
+        request(&injected, "/3/profit", 200).await["data"]["available"],
         false
     );
     sqlx::raw_sql("ROLLBACK").execute(&pool).await.unwrap();

@@ -37,7 +37,7 @@ try {
  ('000001','2026-01-04',1,1.03,'2026-01-04 15:10:01+08');
  REFRESH MATERIALIZED VIEW fund_snapshot; ANALYZE fund_daily;
  `);
- const sql=file('src/list').replace('/*overlay*/',"LEFT JOIN jsonb_to_recordset($14::jsonb) rt(code text,price numeric,est_nav numeric,suspended boolean) ON rt.code=s.code").replaceAll('/*sort*/','amount DESC');
+ const sql=file('src/list').replace('/*membership*/','s.code IN (SELECT fc.code FROM fund_category fc WHERE fc.category=$7)').replace('/*overlay*/',"LEFT JOIN jsonb_to_recordset($14::jsonb) rt(code text,price numeric,est_nav numeric,suspended boolean) ON rt.code=s.code").replaceAll('/*sort*/','amount DESC');
  const args:unknown[]=[null,null,null,null,null,null,'LOF',null,[],null,100,0,null,'[]'];
  const rows=async(q:string=sql,params:unknown[]=args)=>(await db.query<{total:number,kpi:{flat_count:number}, item:{code:string,nav_date:string,rates:number[],holdings:unknown[]}}>(q,params)).rows;
  const data=[];for(let i=0;i<411;i+=100){let p=args.slice();p[11]=i;data.push(...await rows(sql,p));}
@@ -54,7 +54,7 @@ try {
  a=args.slice();a[6]='ETF';a[7]='000001';
  assert.deepEqual((await rows(sql.replace('/*detail*/',file('src/detail')),a))[0].item.holdings,[]);
  const chart=(await db.query<Record<string,{est_nav:number}>>(file('src/chart'),['000001',2])).rows;
- for(const row of chart)assert.equal(Object.values(row)[0].est_nav,1.02);
+ for(const row of chart)assert.equal(Object.values(row)[0].est_nav,null);
  const times=[];
  for(let i=0;i<7;i++){let t=performance.now();await rows();times.push(Math.round(performance.now()-t));}
  console.log('PGlite 411 x 250, 100 results + global KPI, comparison passed, ms:',times,'median',times.sort((a,b)=>a-b)[3]);

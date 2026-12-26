@@ -2,7 +2,7 @@
 import { mkdir } from "node:fs/promises";
 import { preview } from "vite";
 import { chromium } from "@playwright/test";
-const dir = "../../项目交接/预览";
+const dir = "playwright-report/preview";
 await mkdir(dir, { recursive: true });
 const rows = [
   "海外科技",
@@ -32,7 +32,7 @@ const rows = [
   ).toFixed(3);
   return {
     code: String(990001 + i),
-    name: "模拟" + name + "LOF",
+    name: "合成" + name + "LOF",
     fund_type: i < 3 ? "QDII" : "指数型-股票",
     market: i % 2 ? "SH" : "SZ",
     price,
@@ -44,6 +44,18 @@ const rows = [
       1.37, -0.81, 2.1, 0.58, -0.71, 0, 1.57, -0.25, 0.36, 1.31, -0.42, 0,
     ][i]!,
     amount: 158203408 / (i + 1.2),
+    volume: Math.round(1120000 / (i + 1)),
+    change_amount: 0.016 / (i + 1),
+    purchase_status: "open",
+    is_suspended: false,
+    avg_premium_3d: (price / nav - 1) * 100 * 0.9,
+    ...(i >= 3
+      ? {
+          est_nav: nav * 1.001,
+          est_premium_rate: (price / (nav * 1.001) - 1) * 100,
+          est_nav_time: "2026-01-05T06:55:00Z",
+        }
+      : {}),
     turnover_rate: 12.35 / (i + 0.7),
   };
 });
@@ -82,18 +94,82 @@ try {
       const url = new URL(route.request().url());
       if (url.origin !== "http://127.0.0.1:15206") return route.abort();
 
+      if (url.pathname.endsWith("/auth/capabilities"))
+        return route.fulfill({
+          json: {
+            code: 0,
+            data: {
+              mode: "identity",
+              registration: false,
+              recovery: false,
+              avatars: false,
+              management: false,
+              rules: false,
+            },
+          },
+        });
+      if (url.pathname.endsWith("/auth/me"))
+        return route.fulfill({ status: 401 });
       if (url.pathname.endsWith("/chart"))
         return route.fulfill({
           json: {
             code: 0,
-            data: rows.map((_, i) => ({
-              date: "2025-12-" + String(10 + i),
-              price: 1.28 + Math.sin(i) * 0.02 + i * 0.005,
-            })),
+            data: Array.from({ length: 30 }, (_, i) => {
+              const date = new Date(
+                Date.UTC(2025, 10, 24 + i + 2 * Math.floor(i / 5)),
+              )
+                .toISOString()
+                .slice(0, 10);
+              const price =
+                1.28 +
+                Math.sin(i * 0.56) * 0.018 +
+                i * 0.002 +
+                Math.cos(i * 1.4) * 0.006;
+              const nav = 1.23 + Math.cos(i * 0.45) * 0.013 + i * 0.001;
+              return {
+                date,
+                price,
+                nav,
+                nav_date: date,
+                est_nav:
+                  i === 12 ? null : nav + 0.012 + Math.sin(i * 0.65) * 0.008,
+                est_nav_time: i === 12 ? null : date + "T06:55:00Z",
+                on_exchange_shares: 1410 + i * 18 + Math.cos(i * 0.53) * 94,
+                premium_rate: (price / nav - 1) * 100,
+              };
+            }),
+          },
+        });
+      if (url.pathname.endsWith("/990001/profit"))
+        return route.fulfill({
+          json: {
+            code: 0,
+            data: {
+              code: "990001",
+              available: true,
+              capital: 1000,
+              amount: 57.99,
+              rate: 5.799,
+              breakdown: {
+                premium_rate: Number(rows[0]!.premium_rate.toFixed(4)),
+                purchase_fee_rate: 0.15,
+                purchase_limit: null,
+              },
+            },
           },
         });
       if (url.pathname.endsWith("/990001"))
-        return route.fulfill({ json: { code: 0, data: rows[0] } });
+        return route.fulfill({
+          json: {
+            code: 0,
+            data: {
+              ...rows[0],
+              profit_premium_rate: Number(rows[0]!.premium_rate.toFixed(4)),
+              purchase_fee_rate: 0.15,
+              redemption_fee_rate: 0.3,
+            },
+          },
+        });
       if (url.pathname.startsWith("/api/"))
         return route.fulfill({ json: { code: 0, data: rows, meta } });
       return route.continue();
@@ -112,8 +188,58 @@ try {
     await page.mouse.move(0, 0);
     await page.evaluate(() => document.fonts.ready);
     const capture = (title: string) =>
-      page.screenshot({ path: dir + "/05-v4-" + label + "-" + title + ".png" });
-    await capture("合成行情");
+      page.screenshot({
+        path: dir + "/05-v7-" + label + "-合成" + title + ".png",
+      });
+    await capture("行情");
+    if (width === 1440 || width === 390) {
+      await page.getByText("指标设置").click();
+      await page.getByText("净值对照", { exact: true }).click();
+      await page.getByLabel("预设名称").fill("净值与成交");
+      await page.getByText("另存预设").click();
+      await page.mouse.move(0, 0);
+      await capture("指标设置");
+      await page.getByText("应用指标").click();
+      await page.getByLabel("取消自选 " + rows[0]!.name).waitFor();
+      if (width === 390) await page.getByText("更多指标").first().click();
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.mouse.move(0, 0);
+      await capture("净值对照");
+      if (width === 1440) {
+        await page.locator(".name").first().click();
+        await page.getByRole("img", { name: /价格范围/ }).waitFor();
+        await capture("详情");
+        await page.getByLabel("显示估算", { exact: true }).check();
+        await page.getByRole("button", { name: "放大", exact: true }).click();
+        await page.getByRole("slider").press("ArrowLeft");
+        await page.getByRole("slider").blur();
+        await page.mouse.move(0, 0);
+        await page.waitForTimeout(220);
+        await capture("价格对照");
+        await page
+          .locator(".plotModes")
+          .getByText("折溢价", { exact: true })
+          .click();
+        await capture("折溢价");
+        await page.locator(".plotModes").getByText("场内份额").click();
+        await capture("场内份额");
+        await page.getByText("还原").click();
+        await page.getByText(/套利测算/).click();
+        await page.getByText("按确认净值测算").click();
+        await page.getByText(/预计差额/).waitFor();
+        await page.getByLabel("本金（元）").fill("5000");
+        await page.getByLabel("本金（元）").blur();
+        await page
+          .getByText(/本机测算/)
+          .first()
+          .waitFor();
+        await page
+          .getByRole("dialog")
+          .evaluate((d) => (d.scrollTop = d.scrollHeight));
+        await capture("收益测算");
+        await page.keyboard.press("Escape");
+      }
+    }
     if (width === 390) {
       await page.getByLabel("切换深色模式").click();
       await capture("深色");
@@ -127,6 +253,20 @@ try {
       await page.locator(".name").first().click();
       await page.getByRole("img", { name: /价格范围/ }).waitFor();
       await capture("详情");
+      await page.getByLabel("显示估算", { exact: true }).check();
+      await page.getByRole("button", { name: "放大", exact: true }).click();
+      await page.getByRole("slider").press("ArrowLeft");
+      await page.getByRole("slider").blur();
+      await page.mouse.move(0, 0);
+      await page.waitForTimeout(220);
+      await capture("价格对照");
+      await page
+        .locator(".plotModes")
+        .getByText("折溢价", { exact: true })
+        .click();
+      await capture("折溢价");
+      await page.locator(".plotModes").getByText("场内份额").click();
+      await capture("场内份额");
       await page.keyboard.press("Escape");
       await page.route("**/funds?**", (r) =>
         r.fulfill({ json: { code: 0, data: [], meta: { total: 0 } } }),

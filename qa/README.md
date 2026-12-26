@@ -72,3 +72,31 @@ node chain.ts $ToolsDirectory --bench
 - --bench 可选。总样本 2176，默认 LOF 可见 2174。串行轮转 5 个请求，每类先预热 3 次再取 30 次，校验状态、业务码、返回条数及目标代码。第一页和第二页各 50 条，按折溢价降序，搜索 002176，详情 000001，自选 POST 180 个代码，默认可见 179 条。p50、p95 用成功样本排序后的向上取整分位。任何失败（含预热）令验收失败。计时从浏览器发起 fetch 至读完响应体，单位毫秒，bytes 为平均解码响应体字节，body 为测试 ASCII 请求体字节。
 - UI 指标为单次自动化操作至目标可见的观测值，含首屏加载、自动同意或搜索防抖。transfer、decoded 为阶段内已完成的浏览器资源计时条目增量，单位字节，分别含浏览器估算响应头与解码正文。upstream 为回环 Rust 返回正文合计，requests 为已完成的上游次数。异步详情子请求可能跨阶段。数据不用于推断公网性能。
 - 合成结果不得替代线上可达性、真实数据核验、邮件与对象存储回执、独立身份服务权限测试或发布后回切演练。
+
+## 三个独立服务联合验收
+
+从仓库根加载 Rust 环境，在上面的 QA 目标目录内交叉构建 Linux GNU 调试版。需要 Windows、WSL Ubuntu、Chrome、Rust Linux 目标、Zig 0.14.1、经核验的本地 Windows Nginx 1.21.7，以及 @embedded-postgres/linux-x64 14.25.0-beta.19 原始离线 tgz。Nginx 与数据库工具包使用 split.ts 中的固定 SHA256 核验，不能把本地二进制或安装路径写入仓库。WSL 需提供 unshare、ip、setpriv、tar、sed、base64 和 OpenBSD nc。使用前确认 18086、18087、18088、18090 均空闲，且无其他 Nginx 进程。仅限本机隔离合成环境。下面变量分别由本地设置为离线工具目录和三个程序或归档的绝对路径。
+
+~~~powershell
+. .\crates\server\rust-env.ps1
+$env:CARGO_TARGET_DIR=Join-Path (Get-Location) 'qa\target'
+$env:CARGO_BUILD_JOBS='1'
+$env:JKC_ZIG=$ZigBinary
+$tools=Join-Path $env:CARGO_TARGET_DIR 'cross-tools'
+New-Item -ItemType Directory -Path $tools -Force | Out-Null
+$cc=Join-Path $tools 'jkc-cc.exe'
+$ar=Join-Path $tools 'jkc-ar.exe'
+rustc --edition=2021 crates/server/tools/zig.rs -o $cc
+Copy-Item -LiteralPath $cc -Destination $ar -Force
+$env:CC_x86_64_unknown_linux_gnu=$cc
+$env:AR_x86_64_unknown_linux_gnu=$ar
+$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$cc
+$env:ZIG_GLOBAL_CACHE_DIR=Join-Path $tools 'zig-cache'
+cargo build --offline --locked -j 1 -p jkc-server --target x86_64-unknown-linux-gnu --features accounts,modules
+node qa/chain.ts $ToolsDirectory --split $NginxBinary $PostgresArchive
+node qa/chain.ts $ToolsDirectory --split $NginxBinary $PostgresArchive --phone
+~~~
+
+上述命令逐个确认退出 0。--split 使用 107 条合成行情，独立于 --bench 的 2176 条基准。Chrome 仅请求本机 HTTPS workerd，Pages 将上游发给真实 Nginx，采用 ops/next-origin.conf 的临时副本，仅改紧急日志落点。三个 Windows 回环端口通过进程管道转发 HTTP 至 Linux 私有网络。转发层按合成测试约定保留方法、路径、正文和必要请求头，串行处理，不能用来评估代理性能。Linux 在私有挂载与网络命名空间内使用临时内存文件系统，只有回环可用，PG14 只开 Unix 套接字，身份与行情分库。先以调试服务创建随机合成账号并关闭该进程，再启动独立 accounts、modules、market 服务，各有独立数据库角色。这里是同一调试构建的三种运行模式，未验生产发行物或生产环境。
+
+联合场景仅在本次测试内启用 accounts 和 rules，检查账号与规则入口可见、头像管理关闭、资料更新、自选、公式版本、提醒创建与删除以及双标签退出。Pages 根据显式配置声明功能，不能代替服务就绪检查。管理、邮件、注册、头像及通知投递均不因此开通。默认受限身份、头像模拟、过期、断网、封禁与旧缓存迁移另由独立用例覆盖。

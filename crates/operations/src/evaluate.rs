@@ -36,14 +36,19 @@ impl Condition {
 /// Evaluate up to 50 active rules against today's closing snapshot.
 /// Return the pagination cursor, resetting to zero at the end of the scan.
 pub async fn evaluate_batch(pool: &PgPool, cursor: i64) -> Result<(i64, i64), sqlx::Error> {
+    run(pool, cursor, include_str!("evaluate.sql")).await
+}
+pub async fn evaluate_projection(pool: &PgPool, cursor: i64) -> Result<(i64, i64), sqlx::Error> {
+    let sql =
+        include_str!("evaluate.sql").replace("public.fund_snapshot", "jkc_ops.fund_projection");
+    run(pool, cursor, &sql).await
+}
+async fn run(pool: &PgPool, cursor: i64, sql: &str) -> Result<(i64, i64), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout='5s'")
         .execute(&mut *tx)
         .await?;
-    let result = sqlx::query_as(include_str!("evaluate.sql"))
-        .bind(cursor)
-        .fetch_one(&mut *tx)
-        .await?;
+    let result = sqlx::query_as(sql).bind(cursor).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(result)
 }

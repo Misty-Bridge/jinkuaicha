@@ -7,7 +7,10 @@ WITH prices AS (
     coalesce(b.data->>'volume',q.data->>'volume')::bigint AS volume,
     coalesce(b.data->>'amount',q.data->>'amount')::numeric AS amount,
     (q.data->>'turnover_rate')::numeric AS turnover_rate,
-    CASE WHEN b.code IS NULL THEN 'tencent' ELSE 'tencent_kline' END AS source,
+    CASE WHEN b.data ? 'replay_ref' THEN 'public_day'
+         WHEN b.code IS NULL AND q.data ? 'replay_ref' THEN 'public_qt'
+         WHEN b.code IS NULL THEN 'tencent' ELSE 'tencent_kline' END AS source,
+    CASE WHEN n.data ? 'replay_ref' THEN 'public_nav' ELSE 'lsjz' END AS nav_origin,
     n.day AS nav_date,(n.data->>'nav')::numeric AS nav, prev.close AS previous
  FROM fund_info f
  LEFT JOIN ingest_point b ON b.code=f.code AND b.kind='day' AND b.day=$1
@@ -21,13 +24,13 @@ WITH prices AS (
 INSERT INTO fund_daily AS d(code,trade_date,open,high,low,close,volume,amount,turnover_rate,
     data_source,nav_date,nav,nav_source,premium_rate,change_pct,suspension_status)
 SELECT code,$1,open,high,low,close,volume,amount,turnover_rate,source,nav_date,nav,
-    CASE WHEN nav IS NOT NULL THEN 'lsjz' END,
+    CASE WHEN nav IS NOT NULL THEN nav_origin END,
     round((close-nav)*100/nav,4),round((close-previous)*100/previous,4),CASE WHEN volume>0 THEN 'trading' ELSE 'suspended' END
 FROM prices
 ON CONFLICT(code,trade_date) DO UPDATE SET
     (open,high,low,close,volume,amount,turnover_rate,data_source,nav_date,nav,nav_source,premium_rate,change_pct,suspension_status,updated_at)=
     (excluded.open,excluded.high,excluded.low,excluded.close,excluded.volume,excluded.amount,excluded.turnover_rate,
     excluded.data_source,excluded.nav_date,excluded.nav,excluded.nav_source,excluded.premium_rate,excluded.change_pct,excluded.suspension_status,now())
-WHERE (d.open,d.high,d.low,d.close,d.volume,d.amount,d.turnover_rate,d.data_source,d.nav_date,d.nav,d.premium_rate,d.change_pct,d.suspension_status)
+WHERE (d.open,d.high,d.low,d.close,d.volume,d.amount,d.turnover_rate,d.data_source,d.nav_date,d.nav,d.nav_source,d.premium_rate,d.change_pct,d.suspension_status)
 IS DISTINCT FROM (excluded.open,excluded.high,excluded.low,excluded.close,excluded.volume,excluded.amount,
-    excluded.turnover_rate,excluded.data_source,excluded.nav_date,excluded.nav,excluded.premium_rate,excluded.change_pct,excluded.suspension_status)
+    excluded.turnover_rate,excluded.data_source,excluded.nav_date,excluded.nav,excluded.nav_source,excluded.premium_rate,excluded.change_pct,excluded.suspension_status)

@@ -22,7 +22,7 @@ async function quotes(
   }
 }
 import workerURL from "./sw.ts?worker&url";
-import { Columns, standard, labels, readColumns } from "./columns";
+import { Columns, guestPreferences, labels, readColumns } from "./columns";
 import { Card, metric, Dates } from "./cards";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -97,7 +97,7 @@ function App() {
   const [cards, layout] = useState(
     () => matchMedia("(max-width:680px)").matches,
   );
-  const [columns, configure] = useState(standard),
+  const [columns, configure] = useState(() => readColumns(guestPreferences())),
     [editing, edit] = useState(false);
   const [ready, accept] = useState(agreed),
     [board, choose] = useState(current),
@@ -141,10 +141,12 @@ function App() {
         show_missing_premium: false,
       });
       theme(false);
-      configure(standard);
+      configure(readColumns(guestPreferences()));
       edit(false);
       return;
     }
+    configure(readColumns(null));
+    edit(false);
     const c = new AbortController();
     request("settings", { auth: a.auth, signal: c.signal })
       .then((r) => {
@@ -243,7 +245,7 @@ function App() {
   const activeSort =
     closing && q.sort === "est_nav"
       ? "nav"
-      : closing && q.sort === "est_premium_rate"
+      : closing && (q.sort === "est_premium_rate" || q.sort === "aum")
         ? "premium_rate"
         : q.sort;
   useEffect(() => {
@@ -328,22 +330,57 @@ function App() {
   }
   const cols = [
     ["name", "基金名称"],
-    [premium, estimated ? "估算折溢价" : "折溢价率"],
+    [
+      premium,
+      estimated
+        ? "估算折溢价"
+        : columns.includes("other_rate")
+          ? "确认折溢价"
+          : "折溢价率",
+    ],
     ...columns.map((c) => [
-      c === "nav" ? nav : c,
-      c === "nav"
+      c === "other_nav"
         ? estimated
-          ? "估算净值"
-          : "确认净值"
-        : c === "close"
-          ? snap?.meta.data_type === "realtime"
-            ? "现价"
-            : "收盘价"
-          : labels[c],
+          ? "nav"
+          : "est_nav"
+        : c === "other_rate"
+          ? estimated
+            ? "premium_rate"
+            : "est_premium_rate"
+          : c === "nav"
+            ? nav
+            : c,
+      c === "other_nav"
+        ? estimated
+          ? "确认净值"
+          : "估算净值"
+        : c === "other_rate"
+          ? estimated
+            ? "确认折溢价"
+            : "估算折溢价"
+          : c === "nav"
+            ? estimated
+              ? "估算净值"
+              : "确认净值"
+            : c === "close"
+              ? snap?.meta.data_type === "realtime"
+                ? "现价"
+                : "收盘价"
+              : labels[c],
     ]),
   ] as [string, string][];
   const sortable = (key: string) =>
-    key !== "avg_premium_3d" && key !== "purchase_status";
+    [
+      "name",
+      "premium_rate",
+      "close",
+      "amount",
+      "turnover_rate",
+      "change_pct",
+      "nav",
+      "volume",
+      ...(closing ? [] : ["est_nav", "est_premium_rate", "aum"]),
+    ].includes(key);
   function clear() {
     expand(false);
     type("");
@@ -851,6 +888,8 @@ function App() {
         </Modal>
       ) : editing ? (
         <Columns
+          key={a.auth?.session_id ?? a.auth?.user.id ?? "guest"}
+          estimated={estimated}
           selected={columns}
           auth={a.auth}
           fail={a.fail}

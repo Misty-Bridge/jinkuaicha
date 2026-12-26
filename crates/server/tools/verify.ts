@@ -24,6 +24,7 @@ function run(program: string, ...args: string[]) {
 }
 run("cargo", "fmt", "--check", "-p", "jkc-server", "-p", "jkc-operations");
 run("cargo", "test", "--workspace", "--locked", "--all-features");
+run("cargo", "test", "--locked", "-p", "jkc-market", "--example", "public_shadow");
 run("cargo", "test", "--locked", "--manifest-path", "ops/smoke/Cargo.toml");
 run("cargo", "test", "--locked", "-p", "jkc-server", "--no-default-features");
 run("cargo", "build", "--locked", "-p", "jkc-server");

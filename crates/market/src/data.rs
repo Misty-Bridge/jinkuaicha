@@ -121,7 +121,12 @@ async fn history(m: Market, q: DailyQuery, code: Option<String>, asset: bool) ->
             ignored.push(k)
         }
     }
-    let select = fields.join(",");
+    let select = fields.iter().map(|&field|match field {
+        "open"|"high"|"low"|"close"|"nav"=>format!("CASE WHEN {field}>0 AND {field}<'Infinity'::numeric THEN {field} END AS {field}"),
+        "premium_rate" if columns.iter().any(|c|c=="close") && columns.iter().any(|c|c=="nav")=>"CASE WHEN close>0 AND close<'Infinity'::numeric AND nav>0 AND nav<'Infinity'::numeric AND abs(premium_rate)<'Infinity'::numeric THEN premium_rate END AS premium_rate".to_owned(),
+        "premium_rate"=>"NULL::numeric AS premium_rate".to_owned(),
+        _=>field.to_owned()
+    }).collect::<Vec<_>>().join(",");
     // Count using the same snapshot, including pages beyond the end.
     let sql=format!("WITH matches AS NOT MATERIALIZED (
         SELECT code,{select} FROM {table} WHERE code=ANY($1::text[]) AND trade_date BETWEEN $2 AND $3)

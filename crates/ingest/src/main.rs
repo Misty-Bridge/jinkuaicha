@@ -5,6 +5,15 @@ use tokio::time::{interval, MissedTickBehavior};
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.len() == 2 && args[0] == "--peer-replay" {
+        return match jkc_ingest::peer::replay_once(args[1].clone().into()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.len() == 2 && args[0] == "--peer-fetch" {
         return match jkc_ingest::peer::fetch_once(args[1].clone().into()).await {
             Ok(()) => ExitCode::SUCCESS,

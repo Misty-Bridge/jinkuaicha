@@ -9,6 +9,7 @@ use axum::{
 use serde_json::json;
 use sqlx::PgPool;
 use std::time::Duration;
+mod capabilities;
 mod mode;
 pub use mode::Mode;
 
@@ -33,7 +34,23 @@ pub fn mode_router(
         .route("/readyz", get(ready))
         .route("/api/v1/health", get(health))
         .with_state((mode, pool.clone()));
+    let app = if matches!(mode.name(), "identity" | "accounts" | "combined") {
+        app.route(
+            "/api/v1/auth/capabilities",
+            get(capabilities::get).with_state((mode, pool.clone())),
+        )
+    } else {
+        app
+    };
     let app = match mode {
+        #[cfg(feature = "modules")]
+        Mode::Modules => app
+            .merge(jkc_formula::router(pool.clone()))
+            .merge(jkc_operations::modules_router(pool.clone()))
+            .merge(
+                jkc_identity::configured_router(pool, jkc_identity::Registration::Closed, None)
+                    .layer(middleware::from_fn(mode::admin_directory)),
+            ),
         #[cfg(feature = "accounts")]
         Mode::Accounts => {
             app.merge(jkc_identity::router(pool).layer(middleware::from_fn(mode::personal)))

@@ -38,9 +38,11 @@ async function avatar(auth: Session, signal: AbortSignal, file?: File) {
 }
 export function Identity({
   auth,
+  avatars,
   fail,
 }: {
   auth: Session;
+  avatars: boolean;
   fail: (e: unknown, s: Session) => void;
 }) {
   const [name, set] = useState(auth.user.nickname ?? ""),
@@ -59,14 +61,14 @@ export function Identity({
         const user = profile.parse(r.data);
         if (user.id !== auth.user.id) throw new Failure(401);
         set(user.nickname);
-        if (user.has_avatar) show(await avatar(auth, c.signal));
+        if (avatars && user.has_avatar) show(await avatar(auth, c.signal));
       })
       .catch((e) => {
         if (!c.signal.aborted) error(e);
       })
       .finally(() => wait(false));
     return () => c.abort();
-  }, [auth]);
+  }, [auth, avatars]);
   useEffect(() => {
     if (!image) return;
     const src = URL.createObjectURL(image);
@@ -126,19 +128,23 @@ export function Identity({
         </label>
         <button disabled={busy}>保存昵称</button>
       </form>
-      <label>
-        头像 · PNG，最大 32 KiB，512 × 512
-        <input
-          type="file"
-          accept="image/png"
-          disabled={busy}
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void upload(file);
-            e.target.value = "";
-          }}
-        />
-      </label>
+      {avatars ? (
+        <label>
+          头像 · PNG，最大 32 KiB，512 × 512
+          <input
+            type="file"
+            accept="image/png"
+            disabled={busy}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void upload(file);
+              e.target.value = "";
+            }}
+          />
+        </label>
+      ) : (
+        <p>头像服务暂未开放。</p>
+      )}
       <p role="status">{status}</p>
     </details>
   );
@@ -226,6 +232,9 @@ export function Management({
       }}
     >
       <summary>账号管理</summary>
+      {auth.session_id && (
+        <p>当前仅开放账号目录和连接状态查询，管理写操作尚未开放。</p>
+      )}
       <button disabled={busy} onClick={monitor}>
         查询连接状态
       </button>
@@ -246,7 +255,7 @@ export function Management({
               )[p.state] ?? p.state}
             </p>
             <small>{p.id}</small>
-            {p.state !== "closed" && (
+            {!auth.session_id && p.state !== "closed" && (
               <div>
                 {(Object.keys(actions) as AdminAction[])
                   .filter((k) => {

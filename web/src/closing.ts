@@ -56,7 +56,7 @@ function reject(reason = "收盘快照校验失败，已停止展示"): never {
 
 // Rust format!("{:.4}") rounds binary ties to even. Exact half-way values
 // for four decimals occur only at odd multiples of 1/32.
-function premium(price: number | null, nav: number | null) {
+export function premium(price: number | null, nav: number | null) {
   if (price == null || nav == null) return null;
   const raw = ((price - nav) / nav) * 100;
   if (!Number.isFinite(raw)) reject();
@@ -252,13 +252,15 @@ export function page(file: Artifact, query: string, subset?: string[]): Result {
   );
   const sort = p.get("sort") ?? "premium_rate";
   const key =
-    sort === "close"
-      ? "price"
-      : sort === "est_nav"
-        ? "nav"
-        : sort === "est_premium_rate"
-          ? "premium_rate"
-          : sort;
+    sort === "aum"
+      ? "premium_rate"
+      : sort === "close"
+        ? "price"
+        : sort === "est_nav"
+          ? "nav"
+          : sort === "est_premium_rate"
+            ? "premium_rate"
+            : sort;
   const direction = p.get("order") === "asc" ? 1 : -1;
   const col = numeric.find((n) => n === key);
   filtered.sort((a, b) => {

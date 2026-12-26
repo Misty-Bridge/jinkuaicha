@@ -313,8 +313,24 @@ fn statement(q: &Params, cols: &[String], detail: bool) -> String {
     }
     include_str!("list.sql")
         .replace("/*suspension*/", &visibility)
+        .replace(
+            "/*membership*/",
+            if q.search.is_none() && matches!(q.filter_mode.as_deref(), Some("lof" | "etf")) {
+                "s.code IN (SELECT fc.code FROM fund_category fc WHERE fc.category=$7)"
+            } else {
+                "EXISTS (SELECT FROM fund_category fc WHERE fc.code=s.code AND fc.category=$7)"
+            },
+        )
         .replace("/*sort*/", &format!("{sort} {dir}"))
         .replace("/*optional*/", &optional)
+        .replace(
+            "/*sort_aum*/",
+            if sort == "aum" {
+                ",(SELECT i.aum FROM fund_info i WHERE i.code=s.code) AS aum"
+            } else {
+                ""
+            },
+        )
         .replace(
             "/*detail*/",
             if detail {
@@ -370,6 +386,9 @@ impl Sources {
     }
 
     fn joins(&self) -> String {
+        if !self.price && !self.estimate {
+            return String::new();
+        }
         let (calendar, rest) = include_str!("overlay.sql")
             .split_once("/*price*/")
             .expect("price marker");
@@ -391,7 +410,19 @@ impl Sources {
         sql
     }
 
-    fn apply(&self, sql: String) -> String {
+    fn apply(mut self, mut sql: String, sort: Option<&str>) -> String {
+        // Only estimate sorts need the slice before LIMIT. Filtering still sees
+        // live prices, suspensions and amounts in the same statement snapshot.
+        if self.estimate && !matches!(sort, Some("est_nav" | "est_premium_rate")) {
+            let late = Sources {
+                price: false,
+                estimate: true,
+            };
+            sql = sql
+                .replace("/*page_source*/", ",to_jsonb(ev) AS _est")
+                .replace("/*page_joins*/", &late.joins());
+            self.estimate = false;
+        }
         let price = if self.price {
             "qt.price"
         } else {
@@ -433,12 +464,13 @@ impl Sources {
 // Injected quotes have no atomic per-slice evidence.
 fn checked_feed(m: &Market) -> Arc<Feed> {
     let mut feed = (m.feed)();
-    if feed
-        .quotes
-        .values()
-        .any(|q| q.estimate.is_some() || q.estimate_time.is_some())
-    {
+    if feed.quotes.values().any(|q| {
+        q.estimate.is_some()
+            || q.estimate_time.is_some()
+            || q.price.is_some_and(|p| !math::valid_price(&p))
+    }) {
         for q in Arc::make_mut(&mut feed).quotes.values_mut() {
+            q.price = q.price.filter(math::valid_price);
             q.estimate = None;
             q.estimate_time = None;
         }
@@ -477,6 +509,8 @@ fn point(row: &mut Value) -> math::Quote {
     }
 }
 
+#[cfg(test)]
+mod perf;
 async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
     let page = q.page.unwrap_or(1);
     let size = q.size.unwrap_or(50);
@@ -530,7 +564,9 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
     }
     let mut sql = statement(&q, &cols, code.is_some());
     if m.database_feed {
-        sql = Sources::detect(&m, pool).await?.apply(sql);
+        sql = Sources::detect(&m, pool)
+            .await?
+            .apply(sql, q.sort.as_deref());
     } else if overlay.is_empty() {
         sql = sql
             .replace("rt.suspended", "NULL::boolean")
@@ -558,7 +594,11 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
     } else {
         query.bind(Value::Array(overlay))
     };
+    #[cfg(test)]
+    let db_start = std::time::Instant::now();
     let rows = query.fetch_all(pool).await.map_err(|_| unavailable())?;
+    #[cfg(test)]
+    let db_elapsed = db_start.elapsed().as_micros();
     let total = rows.first().map_or(0, |r| r.0);
     let mut live = false;
     let kpi = rows.first().map(|r| r.1.clone()).unwrap_or_default();
@@ -570,6 +610,9 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
             .and_then(|c| feed.quotes.get(c))
             .unwrap_or(&db_quote);
         live |= quote.price.is_some();
+        if code.is_some() {
+            profit::attach_premium(&mut row, quote.price);
+        }
         math::normalize(&mut row, quote);
         row["price_source"] = json!(if quote.price.is_some() {
             if m.database_feed {
@@ -594,6 +637,12 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
         }
         data.push(row);
     }
+    #[cfg(test)]
+    perf::record(
+        &sql,
+        db_elapsed,
+        db_start.elapsed().as_micros() - db_elapsed,
+    );
     if code.is_some() {
         return data
             .pop()

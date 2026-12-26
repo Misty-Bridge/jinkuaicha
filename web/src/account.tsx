@@ -70,7 +70,61 @@ export const terms = (
 function save(codes: string[]) {
   localStorage.setItem("lof_favorites", JSON.stringify(codes));
 }
+const capabilities = z.object({
+  mode: z.enum(["off", "identity", "accounts"]),
+  registration: z.boolean(),
+  recovery: z.boolean(),
+  avatars: z.boolean(),
+  management: z.boolean(),
+  rules: z.boolean(),
+});
+const restricted: z.infer<typeof capabilities> = {
+  mode: "identity",
+  registration: false,
+  recovery: false,
+  avatars: false,
+  management: false,
+  rules: false,
+};
 export function useAccount(ready: boolean) {
+  const [checking, setChecking] = useState(true);
+  const [access, setAccess] = useState<typeof restricted>({
+    ...restricted,
+    mode: "off",
+  });
+  useEffect(() => {
+    if (!ready) return;
+    let controller: AbortController | undefined;
+    function check() {
+      controller?.abort();
+      const c = new AbortController();
+      controller = c;
+      request("auth/capabilities", {
+        signal: AbortSignal.any([c.signal, AbortSignal.timeout(4000)]),
+      })
+        .then(({ data }) => {
+          if (!c.signal.aborted) {
+            const a = capabilities.parse(data);
+            setAccess(
+              a.mode === "accounts" ? a : { ...restricted, mode: a.mode },
+            );
+          }
+        })
+        .catch(() => {
+          if (!c.signal.aborted) setAccess(restricted);
+        })
+        .finally(() => {
+          if (!c.signal.aborted) setChecking(false);
+        });
+    }
+    check();
+    window.addEventListener("online", check);
+    return () => {
+      controller?.abort();
+      window.removeEventListener("online", check);
+    };
+  }, [ready]);
+
   const channel = useRef<BroadcastChannel | null>(null),
     generation = useRef(0);
   function announce() {
@@ -100,6 +154,10 @@ export function useAccount(ready: boolean) {
 
   useEffect(() => {
     if (!ready) return;
+    if (access.mode === "off") {
+      clear();
+      return;
+    }
     const bus =
       typeof BroadcastChannel === "function"
         ? new BroadcastChannel("jkc-account")
@@ -160,7 +218,7 @@ export function useAccount(ready: boolean) {
       window.removeEventListener("pageshow", resume);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [ready]);
+  }, [ready, access.mode]);
   useEffect(() => {
     if (!auth) return;
     const id = setTimeout(
@@ -251,6 +309,8 @@ export function useAccount(ready: boolean) {
     }
   }
   return {
+    access,
+    checking,
     announce,
     clear,
     auth,
@@ -329,12 +389,31 @@ export function Profile({
         云端自选 · {account.codes?.length ?? "—"} 只　
         {auth.session_id ? "会话有效期内可刷新恢复" : "刷新页面后需重新登录"}
       </p>
-      <Rules auth={auth} fail={account.fail} />
-      {auth.user.role === "admin" && (
+      {account.access.rules ? (
+        <Rules auth={auth} fail={account.fail} />
+      ) : (
+        <p className="muted">提醒与公式管理暂未开放。</p>
+      )}
+      {auth.user.role === "admin" && !account.access.management && (
+        <p>当前站点未开放账号管理。</p>
+      )}
+      {auth.user.role === "admin" && account.access.management && (
         <Management auth={auth} finish={finish} fail={account.fail} />
       )}
-      <Identity auth={auth} fail={account.fail} />
-      <ChangePassword auth={auth} finish={finish} />
+      {account.access.mode === "accounts" ? (
+        <>
+          <Identity
+            auth={auth}
+            avatars={account.access.avatars}
+            fail={account.fail}
+          />
+          <ChangePassword auth={auth} finish={finish} />
+        </>
+      ) : (
+        <p>
+          当前提供基础账号服务。昵称、头像、改密和自助注销暂未开放，可管理自选和显示偏好。
+        </p>
+      )}
       {prefs && (
         <form onSubmit={submit}>
           <label>
@@ -411,7 +490,9 @@ export function Profile({
       >
         退出登录
       </button>
-      {auth.user.role !== "admin" && <Closure auth={auth} finish={finish} />}
+      {account.access.mode === "accounts" && auth.user.role !== "admin" && (
+        <Closure auth={auth} finish={finish} />
+      )}
     </Modal>
   );
 }
@@ -438,6 +519,12 @@ export function Login({
     ),
     [status, set] = useState(""),
     [busy, wait] = useState(false);
+  const allowed = (m: keyof typeof modes) =>
+    m === "login"
+      ? account.access.mode !== "off"
+      : m === "register" || m === "verify"
+        ? account.access.registration
+        : account.access.recovery;
   const signing = mode === "register" || mode === "login";
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -511,68 +598,89 @@ export function Login({
   }
   return (
     <Modal title={modes[mode] + "金快查"} close={busy ? undefined : close}>
-      <form key={mode} onSubmit={submit}>
-        {mode !== "reset" && mode !== "verify" ? (
-          <label>
-            邮箱
-            <input
-              required
-              name="email"
-              type="email"
-              autoComplete="username"
-              onChange={(e) => {
-                const move = e.currentTarget.form?.elements.namedItem("move");
-                if (move instanceof HTMLInputElement) move.checked = false;
-              }}
-            />
-          </label>
-        ) : (
-          <label>
-            {mode === "verify" ? "邮箱验证码" : "重置码"}
-            <input required type="password" name="token" autoComplete="off" />
-          </label>
-        )}
-        {mode !== "recover" && (
-          <label>
-            {mode === "reset" || mode === "verify" ? "新密码" : "密码"}
-            <input
-              required
-              name="password"
-              type="password"
-              minLength={mode === "login" ? 1 : 12}
-              maxLength={128}
-              placeholder={mode === "login" ? "请输入密码" : "12 至 128 个字符"}
-              autoComplete={
-                mode === "login" ? "current-password" : "new-password"
-              }
-            />
-          </label>
-        )}
-        {mode === "login" && !!account.guest?.length && (
-          <label>
-            <input name="move" key={account.guest.join()} type="checkbox" />{" "}
-            将本机 {account.guest.length}{" "}
-            只自选移入此账号，核对成功后清除本机副本
-          </label>
-        )}
-        {mode === "recover" && (
-          <p>找回密码需要已开通的邮件服务。提交后请勿向他人透露重置码。</p>
-        )}
-        {mode === "register" && (
-          <p>
-            注册开放情况以服务端为准。邮箱验证注册时，本次密码只做长度检查，实际密码在验证时设置。
+      {account.checking ? (
+        <p role="status">正在确认账号服务…</p>
+      ) : !allowed(mode) ? (
+        <p role="status">{modes[mode]}暂未开放，可继续以游客身份查询行情。</p>
+      ) : (
+        <form key={mode} onSubmit={submit}>
+          {mode !== "reset" && mode !== "verify" ? (
+            <label>
+              邮箱
+              <input
+                required
+                name="email"
+                type="email"
+                autoComplete="username"
+                onChange={(e) => {
+                  const move = e.currentTarget.form?.elements.namedItem("move");
+                  if (move instanceof HTMLInputElement) move.checked = false;
+                }}
+              />
+            </label>
+          ) : (
+            <label>
+              {mode === "verify" ? "邮箱验证码" : "重置码"}
+              <input required type="password" name="token" autoComplete="off" />
+            </label>
+          )}
+          {mode !== "recover" && (
+            <label>
+              {mode === "reset" || mode === "verify" ? "新密码" : "密码"}
+              <input
+                required
+                name="password"
+                type="password"
+                minLength={mode === "login" ? 1 : 12}
+                maxLength={128}
+                placeholder={
+                  mode === "login" ? "请输入密码" : "12 至 128 个字符"
+                }
+                autoComplete={
+                  mode === "login" ? "current-password" : "new-password"
+                }
+              />
+            </label>
+          )}
+          {mode === "login" && !!account.guest?.length && (
+            <label>
+              <input name="move" key={account.guest.join()} type="checkbox" />{" "}
+              将本机 {account.guest.length}{" "}
+              只自选移入此账号，核对成功后清除本机副本
+            </label>
+          )}
+          {mode === "recover" && (
+            <p>找回密码需要已开通的邮件服务。提交后请勿向他人透露重置码。</p>
+          )}
+          {mode === "register" && (
+            <p>
+              注册开放情况以服务端为准。邮箱验证注册时，本次密码只做长度检查，实际密码在验证时设置。
+            </p>
+          )}
+          {mode === "register" && (
+            <label>
+              <input required type="checkbox" /> 我已阅读并同意 {terms}
+            </label>
+          )}
+          <p role="status">{status}</p>
+          <button className="primary" disabled={busy}>
+            {busy ? "处理中…" : modes[mode]}
+          </button>
+        </form>
+      )}
+      {mode === "login" &&
+        allowed(mode) &&
+        (!account.access.registration || !account.access.recovery) && (
+          <p className="muted">
+            {[
+              !account.access.registration && "注册与邮箱验证",
+              !account.access.recovery && "密码找回",
+            ]
+              .filter(Boolean)
+              .join("、")}
+            暂未开放。
           </p>
         )}
-        {mode === "register" && (
-          <label>
-            <input required type="checkbox" /> 我已阅读并同意 {terms}
-          </label>
-        )}
-        <p role="status">{status}</p>
-        <button className="primary" disabled={busy}>
-          {busy ? "处理中…" : modes[mode]}
-        </button>
-      </form>
       <div className="line">
         {(Object.keys(modes) as (keyof typeof modes)[])
           .filter((m) =>
@@ -584,6 +692,7 @@ export function Login({
                   ? m === "login" || m === "reset"
                   : m === "login",
           )
+          .filter(allowed)
           .map((m) => (
             <button
               key={m}

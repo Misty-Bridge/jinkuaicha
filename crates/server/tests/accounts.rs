@@ -62,6 +62,8 @@ async fn personal_account() {
     let changed = Uuid::new_v4().to_string();
     let addr = "account@example.invalid";
     sqlx::query("INSERT INTO jkc_identity.accounts(id,email,state,password_hash) VALUES(gen_random_uuid(),$1,'active',$2)").bind(addr).bind(bcrypt::hash(&password,4).unwrap()).execute(&mut seed).await.unwrap();
+    #[cfg(feature="modules")]
+    sqlx::query("INSERT INTO jkc_identity.accounts(id,email,state,password_hash,role) VALUES(gen_random_uuid(),'admin@example.invalid','active',$1,'admin')").bind(bcrypt::hash(&password,4).unwrap()).execute(&mut seed).await.unwrap();
     drop(seed);
     let mode = Mode::parse(Some("accounts")).unwrap();
     let pool = mode
@@ -79,6 +81,11 @@ async fn personal_account() {
     ] {
         call(&app, method, path, "", Value::Null, status).await;
     }
+    let caps = call(&app, "GET", "auth/capabilities", "", Value::Null, 200).await;
+    assert_eq!(
+        caps["data"],
+        json!({"mode":"accounts","registration":false,"recovery":false,"avatars":false,"management":false,"rules":false})
+    );
     let first = call(
         &app,
         "POST",
@@ -89,6 +96,77 @@ async fn personal_account() {
     )
     .await;
     let token = first["data"]["token"].as_str().unwrap();
+    #[cfg(feature = "modules")]
+    {
+        let m = Mode::Modules;
+        let db = m
+            .pool("postgresql://jkc_modules@localhost:55439/jkc_identity?host=/run/jkc-identity")
+            .unwrap();
+        assert!(m.ready(&db).await);
+        let tools = mode_router(Some(db.clone()), None, m).unwrap();
+        for p in [
+            "admin/users",
+            "admin/monitor",
+            "diagnostics",
+            "admin/audit-log",
+        ] {
+            call(&tools, "GET", p, token, Value::Null, 403).await;
+        }
+        for p in ["auth/me", "funds", "settings"] {
+            call(&tools, "GET", p, token, Value::Null, 404).await;
+        }
+        call(
+            &tools,
+            "POST",
+            "formulas",
+            token,
+            json!({"name":"test","expression":"close/nav-1"}),
+            200,
+        )
+        .await;
+        call(&tools,"POST","alerts",token,json!({"name":"test","fund_code":"599991","condition":{"op":"and","conditions":[{"field":"premium_rate","op":">","value":5}]}}),200).await;
+        assert_eq!(
+            jkc_operations::evaluate_projection(&db, 0).await.unwrap().1,
+            1
+        );
+        assert_eq!(
+            jkc_operations::evaluate_projection(&db, 0).await.unwrap().1,
+            0
+        );
+        let auth = call(
+            &app,
+            "POST",
+            "auth/login",
+            "",
+            json!({"email":"admin@example.invalid","password":password}),
+            200,
+        )
+        .await;
+        let admin = auth["data"]["token"].as_str().unwrap();
+        for p in [
+            "admin/users",
+            "admin/monitor",
+            "diagnostics",
+            "admin/audit-log",
+            "admin/diagnose/fund?code=599991",
+        ] {
+            call(&tools, "GET", p, admin, Value::Null, 200).await;
+        }
+        for p in ["formulas", "alerts"] {
+            let rows = call(&tools, "GET", p, admin, Value::Null, 200).await;
+            assert_eq!(rows["data"], json!([]));
+        }
+        call(
+            &tools,
+            "POST",
+            "admin/ops/mv-refresh",
+            admin,
+            Value::Null,
+            503,
+        )
+        .await;
+        db.close().await;
+    }
     call(&app, "GET", "auth/avatar", token, Value::Null, 503).await;
     call(
         &app,

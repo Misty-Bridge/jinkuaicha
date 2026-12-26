@@ -1,6 +1,23 @@
-# 金快查
+# 金快查 · JinKuaicha
 
-Rust 工作区提供 HTTP 服务、账号迁移工具和独立采集程序。网页使用 TypeScript 与 React。接口和本地检查见 [运行说明](contracts/runtime.md)。
+**LOF / ETF 基金行情与折溢价查询 · LOF and ETF Premium / Discount Tracker**
+
+按基金代码或名称查询，比较收盘价、净值与折溢价，查看历史走势和关联标的。分页、筛选与排序在服务端完成。自选可保留在本机，启用账号后可同步本人自选与偏好。估值、持仓和收盘信息依赖已接入的数据源，日期或覆盖不足时可能缺失。账号、公式与预警等能力取决于部署选项。
+
+## 项目结构
+
+|位置|用途|
+|---|---|
+|web|React 与 TypeScript 页面、Vite 开发代理、Pages 同源会话入口|
+|crates/server|Axum、Tokio 和 SQLx 服务，按角色选择身份、完整账号、只读行情或业务模块|
+|crates/market、crates/ingest|PostgreSQL 行情查询与独立采集、回放工具，见 [行情](crates/market/README.md) 和 [采集](crates/ingest/README.md)|
+|crates/identity|[身份与迁入工具](crates/identity/README.md)，邮件与头像适配器独立授权|
+|crates/formula、crates/operations|[自定义公式](crates/formula/README.md)、预警规则及受限诊断|
+|contracts、ops、qa|[HTTP 接口](contracts/api.md)、[运行配置](contracts/runtime.md)、[隔离回归](qa/README.md) 、[受限反代](ops/rc4-origin.md) 与 [模块反代](ops/next-origin.md)|
+
+## 环境与数据
+
+建议使用 Rust 1.101、Node.js 24、npm、PostgreSQL 14 或兼容版本。开发者需单独准备空白私有数据库，按运行配置选择需要的建表脚本和角色。仓库不附带行情数据或可登录账号。先进行离线构建与合成测试。完整 PG14 隔离验收还需具备挂载与网络命名空间的 Linux 构建机。
 
 ## 本机启动
 
@@ -30,7 +47,7 @@ npm --prefix web run dev
 node crates/server/tools/verify.ts
 ```
 
-默认离线运行 Rust 格式、工作区测试、服务构建、TypeScript/Vite 构建和 Pages 合成请求测试。独立浏览器检查在本机装有 Chrome 时追加 --browser。带数据库的验收另见 [QA](qa/README.md)。手动工作流只绑定带 jkc-isolated 标签的独立 Linux 自托管执行器，须预装上述工具和依赖缓存，禁止挂入业务配置或云权限。无自动触发、部署和在线业务调用。
+默认离线运行 Rust 格式、工作区测试、匿名公开行情汇总测试、独立探针、服务构建、TypeScript/Vite 构建和 Pages 合成请求测试。独立浏览器检查在本机装有 Chrome 时追加 --browser。带数据库的验收另见 [QA](qa/README.md)。手动工作流只绑定带 jkc-isolated 标签的独立 Linux 自托管执行器，须预装上述工具和依赖缓存，禁止挂入业务配置或云权限。无自动触发、部署和在线业务调用。
 
 ## Windows 和 Linux 构建
 

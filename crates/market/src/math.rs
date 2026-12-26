@@ -12,11 +12,25 @@ fn rounded(x: f64, digits: usize) -> Option<f64> {
 pub fn premium(price: Option<f64>, nav: Option<f64>) -> Option<f64> {
     ratio(price, nav, 4)
 }
+pub(crate) fn valid_price(value: &f64) -> bool {
+    value.is_finite() && *value > 0.
+}
 fn ratio(price: Option<f64>, nav: Option<f64>, digits: usize) -> Option<f64> {
-    let n = nav.filter(|n| *n > 0.)?;
-    rounded((price? - n) / n * 100., digits)
+    let n = nav.filter(valid_price)?;
+    rounded((price.filter(valid_price)? - n) / n * 100., digits)
 }
 
+/// Signed percentage as displayed, distinct from the four-place profit input.
+pub fn displayed_premium(price: Option<f64>, nav: Option<f64>) -> Option<f64> {
+    ratio(price, nav, 2)
+}
+pub fn purchase_allowed(status: Option<&str>) -> Option<bool> {
+    match status {
+        Some("open" | "restricted") => Some(true),
+        Some("suspended") => Some(false),
+        _ => None,
+    }
+}
 pub fn average_3d(newest_first: &[Option<f64>]) -> Option<f64> {
     let mut valid = newest_first.iter().take(3).flatten().peekable();
     valid.peek()?;
@@ -135,14 +149,13 @@ pub(crate) fn normalize(row: &mut Value, q: &Quote) {
             row["amount"] = json!(a)
         }
     }
-    if let Some(p) = q.price {
+    let current = q.price.filter(valid_price);
+    if let Some(p) = current {
         row["realtime_price"] = json!(p)
     }
-    let price = q.price.or(num(row, "close"));
+    let price = current.or(num(row, "close").filter(valid_price));
     row["price"] = json!(price);
-    if let Some(r) = ratio(price, num(row, "nav"), 2) {
-        row["premium_rate"] = json!(r)
-    }
+    row["premium_rate"] = json!(displayed_premium(price, num(row, "nav")));
     row["premium_status"] = json!(num(row, "premium_rate").map(|r| if r > 0. {
         "溢价"
     } else if r < 0. {
@@ -150,11 +163,7 @@ pub(crate) fn normalize(row: &mut Value, q: &Quote) {
     } else {
         "平价"
     }));
-    row["can_purchase"] = json!(match row["purchase_status"].as_str() {
-        Some("open" | "restricted") => Some(true),
-        Some("suspended") => Some(false),
-        _ => None,
-    });
+    row["can_purchase"] = json!(purchase_allowed(row["purchase_status"].as_str()));
     let est = q.estimate.filter(|e| e.meaningful());
     row["est_nav"] = json!(est.map(|e| e.nav));
     row["est_change_pct"] = json!(est.map(|e| e.change_pct));
@@ -202,7 +211,10 @@ mod tests {
         assert_eq!(rounded(2.675, 2), Some(2.67));
         assert_eq!(rounded(1.125, 2), Some(1.12));
         assert_eq!(premium(Some(1.), Some(3.)), Some(-66.6667));
-        assert_eq!(premium(Some(0.), Some(1.)), Some(-100.));
+        for bad in [0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(premium(Some(bad), Some(1.)), None);
+            assert_eq!(displayed_premium(Some(1.), Some(bad)), None);
+        }
         for nav in [None, Some(0.), Some(-1.), Some(f64::NAN)] {
             assert_eq!(premium(Some(1.), nav), None)
         }

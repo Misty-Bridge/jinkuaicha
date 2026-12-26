@@ -70,7 +70,7 @@ pub(super) async fn chart(
         return Err(bad());
     }
     let pool = m.pool.as_ref().ok_or_else(unavailable)?;
-    let data=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(a) FROM (SELECT trade_date,close,change_pct,volume,amount FROM asset_daily WHERE code=$1 ORDER BY trade_date DESC LIMIT $2) a ORDER BY trade_date")
+    let data=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(a) FROM (SELECT trade_date,CASE WHEN close>0 AND close<'Infinity'::numeric THEN close END AS close,change_pct,volume,amount FROM asset_daily WHERE code=$1 ORDER BY trade_date DESC LIMIT $2) a ORDER BY trade_date")
         .bind(code).bind(i64::from(days)).fetch_all(pool).await.map_err(|_|unavailable())?;
     Ok(success(data))
 }

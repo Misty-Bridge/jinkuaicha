@@ -46,6 +46,30 @@ fn pct(rate: i128) -> f64 {
     rate as f64 / 10000.
 }
 
+// Signed percentage in units of 0.0001 percentage points. Read the raw
+// snapshot before display rounding, even if fees make the trade unavailable.
+fn premium_units(row: &Value, current: Option<f64>) -> Option<i128> {
+    let nav = row["nav"].as_f64().filter(|x| *x > 0.);
+    let premium = if current.is_some() {
+        math::premium(current, nav)
+            .map(|p| (p * 10000.).round_ties_even() as i128)
+            .filter(|n| n.abs_diff(0) < 10_000_000_000)
+    } else {
+        row["_profit_snapshot"].as_str().and_then(|s| {
+            fixed(s.trim_start_matches('-'), 4).map(|v| if s.starts_with('-') { -v } else { v })
+        })
+    };
+    premium.filter(|_| nav.is_some() && row["close"].as_f64().is_some_and(|v| v > 0.))
+}
+
+pub(super) fn attach_premium(row: &mut Value, current: Option<f64>) {
+    let value = premium_units(row, current).map(pct);
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("_profit_snapshot");
+        fields.insert("profit_premium_rate".into(), json!(value));
+    }
+}
+
 pub(super) async fn profit(
     State(m): State<Market>,
     Path(code): Path<String>,
@@ -81,7 +105,7 @@ pub(super) async fn profit(
     };
     let sql = format!(
         "SELECT jsonb_build_object('current',{price},'name',s.name,'nav',s.nav,'close',s.close,
-        'premium',s.premium_rate::text,
+        '_profit_snapshot',s.premium_rate::text,
         'halted',coalesce({halted},(to_jsonb(s)->>'is_suspended')::boolean,to_jsonb(s)->>'suspension_status'='suspended',false),
         'status',coalesce(f.purchase_status,to_jsonb(s)->>'purchase_status'),'redeem_status',f.redeem_status,'limit',f.purchase_limit::text,
         'purchase',f.purchase_fee_rate::text,'redeem',f.redemption_fee_rate::text)
@@ -100,8 +124,7 @@ pub(super) async fn profit(
         "breakdown":{"purchase_limit":limit.map(money),"max_capital":money(max)}}),
         )
     };
-    let nav = row["nav"].as_f64().filter(|x| *x > 0.);
-    let feed = (m.feed)();
+    let feed = checked_feed(&m);
     let quote = feed.quotes.get(&code);
     if quote
         .and_then(|q| q.suspended)
@@ -111,18 +134,7 @@ pub(super) async fn profit(
         return Ok(no("停牌，暂不测算", None));
     }
     let current = quote.and_then(|q| q.price).or(row["current"].as_f64());
-    let premium = if current.is_some() {
-        math::premium(current, nav)
-            .map(|p| (p * 10000.).round_ties_even() as i128)
-            .filter(|n| n.abs_diff(0) < 10_000_000_000)
-    } else {
-        row["premium"].as_str().and_then(|s| {
-            fixed(s.trim_start_matches('-'), 4).map(|v| if s.starts_with('-') { -v } else { v })
-        })
-    };
-    let Some(pr) =
-        premium.filter(|_| nav.is_some() && row["close"].as_f64().is_some_and(|v| v > 0.))
-    else {
+    let Some(pr) = premium_units(&row, current) else {
         return Ok(no("数据不足", None));
     };
     if pr == 0 {

@@ -1,5 +1,8 @@
 WITH recent AS (
- SELECT trade_date AS date,close,nav,nav_date,premium_rate,volume,amount,change_pct,float_share,turnover_rate
+ SELECT trade_date AS date,
+ CASE WHEN close>0 AND close<'Infinity'::numeric THEN close END AS close,
+ CASE WHEN nav>0 AND nav<'Infinity'::numeric THEN nav END AS nav,nav_date,
+ CASE WHEN close>0 AND close<'Infinity'::numeric AND nav>0 AND nav<'Infinity'::numeric AND abs(premium_rate)<'Infinity'::numeric THEN premium_rate END AS premium_rate,volume,amount,change_pct,float_share,turnover_rate
  FROM fund_daily WHERE code=$1 ORDER BY trade_date DESC LIMIT ($2::int+2)
 ), series AS (
  SELECT recent.*,jsonb_agg(premium_rate) OVER (ORDER BY date ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) rates
