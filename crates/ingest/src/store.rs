@@ -15,6 +15,14 @@ pub async fn init(pool: &PgPool) -> Result<(), Error> {
             .execute(&mut *tx)
             .await?;
     }
+    // Upgrade only the guarded synthetic database. Use the same definitions as market.
+    if sqlx::query_scalar::<_,bool>("SELECT to_regclass('fund_est_verified') IS NULL AND to_regclass('fund_est_evidence') IS NULL").fetch_one(&mut *tx).await? {
+        let market=include_str!("../../market/schema.sql");
+        let start=market.find("CREATE TABLE fund_est_evidence (").ok_or_else(||Error::Protocol("missing evidence schema".into()))?;
+        let end=market[start..].find("CREATE VIEW fund_est_verified AS").ok_or_else(||Error::Protocol("missing verified view".into()))?+start;
+        let stop=market[end..].find(';').ok_or_else(||Error::Protocol("invalid verified view".into()))?+end;
+        sqlx::raw_sql(&market[start..=stop]).execute(&mut *tx).await?;
+    }
     sqlx::raw_sql(include_str!("../schema.sql"))
         .execute(&mut *tx)
         .await?;
@@ -84,11 +92,25 @@ pub(crate) async fn persist(
     }
     let mut batch = frame.collect_for(task.map(|(job, _)| job));
     let mut daily = 0;
-    let staged=sqlx::query("INSERT INTO ingest_point AS p(kind,code,day,observed,data)
-        SELECT * FROM jsonb_to_recordset($1) AS t(kind text,code text,day date,observed timestamp,data jsonb)
-        ON CONFLICT(kind,code,day) DO UPDATE SET observed=excluded.observed,data=excluded.data
-        WHERE p.observed<excluded.observed")
-        .bind(sqlx::types::Json(&batch.points)).execute(&mut *tx).await?.rows_affected();
+    let staged = sqlx::query(UPSERT_POINTS)
+        .bind(sqlx::types::Json(&batch.points))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if let Some((job, _)) = task {
+        if job != Job::Archive && batch.points.is_empty() {
+            return Err(Error::Protocol("no output".into()));
+        }
+        if staged < batch.points.len() as u64 {
+            let same:i64=sqlx::query_scalar("SELECT count(*) FROM jsonb_to_recordset($1)
+                x(kind text,code text,day date,observed timestamp,data jsonb)
+                JOIN ingest_point p USING(kind,code,day) WHERE p.observed=x.observed AND p.data=x.data")
+                .bind(sqlx::types::Json(&batch.points)).fetch_one(&mut *tx).await?;
+            if same as usize != batch.points.len() {
+                return Err(Error::Protocol("stale inputs".into()));
+            }
+        }
+    }
     let codes: Vec<_> = frame.codes.into_iter().collect();
     if batch.points.iter().any(|p| p.kind == "lsjz") && staged > 0 {
         let incoming: Vec<_> = batch
@@ -97,37 +119,7 @@ pub(crate) async fn persist(
             .filter(|p| p.kind == "lsjz")
             .map(|p| p.code.clone())
             .collect();
-        daily+=sqlx::query("INSERT INTO fund_daily AS d(code,trade_date,nav,nav_date,nav_source)
-            SELECT code,day,(data->>'nav')::numeric,day,'lsjz' FROM ingest_point
-            WHERE kind='lsjz' AND observed=$1 AND code=ANY($2)
-            ON CONFLICT(code,trade_date) DO UPDATE SET nav=excluded.nav,nav_date=excluded.nav_date,
-              nav_source='lsjz',premium_rate=round((d.close-excluded.nav)*100/excluded.nav,4),updated_at=now()
-            WHERE (d.nav,d.nav_date) IS DISTINCT FROM (excluded.nav,excluded.nav_date)")
-            .bind(now).bind(&incoming).execute(&mut *tx).await?.rows_affected();
-        daily += sqlx::query(
-            "WITH latest AS (
-            SELECT DISTINCT ON (code) code,trade_date,close FROM fund_daily
-            WHERE close IS NOT NULL AND code=ANY($1) ORDER BY code,trade_date DESC
-        ), picked AS (
-            SELECT l.*,n.day,(n.data->>'nav')::numeric AS nav FROM latest l
-            JOIN LATERAL (SELECT day,data FROM ingest_point WHERE code=l.code AND kind='lsjz'
-                AND day<=l.trade_date ORDER BY day DESC LIMIT 1) n ON true
-        ) UPDATE fund_daily d SET nav=p.nav,nav_date=p.day,nav_source='lsjz',
-            premium_rate=round((p.close-p.nav)*100/p.nav,4),updated_at=now()
-            FROM picked p WHERE d.code=p.code AND d.trade_date=p.trade_date
-            AND (d.nav_date IS NULL OR d.nav_date<=p.day)
-            AND (d.nav,d.nav_date) IS DISTINCT FROM (p.nav,p.day)",
-        )
-        .bind(&incoming)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        sqlx::query("INSERT INTO fund_fee AS f(code,purchase_status,redeem_status,fetched_at)
-            SELECT DISTINCT ON (code) code,data->>'purchase_status',data->>'redeem_status', observed AT TIME ZONE 'Asia/Shanghai'
-            FROM ingest_point WHERE kind='lsjz' AND code=ANY($1) ORDER BY code,day DESC
-            ON CONFLICT(code) DO UPDATE SET purchase_status=excluded.purchase_status,redeem_status=excluded.redeem_status,
-            fetched_at=excluded.fetched_at WHERE f.fetched_at<excluded.fetched_at")
-            .bind(&incoming).execute(&mut *tx).await?;
+        daily += sync_nav(&mut tx, &incoming, now).await?;
     }
     let yesterday = today - Duration::days(1);
     if task.is_none_or(|(job, _)| job == Job::Archive)
@@ -140,7 +132,8 @@ pub(crate) async fn persist(
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        let complete:i64=sqlx::query_scalar("SELECT count(*) FROM fund_daily WHERE trade_date=$1 AND code=ANY($2) AND close>0 AND nav>0")
+        let complete:i64=sqlx::query_scalar("SELECT count(*) FROM fund_daily d WHERE trade_date=$1 AND code=ANY($2) AND close>0 AND nav>0 AND nav_date<=trade_date
+            AND EXISTS(SELECT FROM ingest_point p WHERE p.day=d.trade_date AND p.code=d.code AND (p.kind='day' OR (p.kind='qt' AND p.observed::time>=time '15:00')))")
             .bind(yesterday).bind(&codes).fetch_one(&mut *tx).await?;
         if complete as usize != codes.len() {
             batch.failed.push("daily_save")
@@ -234,4 +227,50 @@ pub async fn fresh_quotes(
     .bind(now)
     .fetch_all(pool)
     .await
+}
+
+pub(crate) const UPSERT_POINTS:&str="INSERT INTO ingest_point AS p(kind,code,day,observed,data)
+        SELECT * FROM jsonb_to_recordset($1) AS t(kind text,code text,day date,observed timestamp,data jsonb)
+        ON CONFLICT(kind,code,day) DO UPDATE SET observed=excluded.observed,data=excluded.data
+        WHERE p.observed<excluded.observed";
+
+pub(crate) async fn sync_nav(
+    tx: &mut sqlx::PgConnection,
+    incoming: &[String],
+    now: NaiveDateTime,
+) -> Result<u64, Error> {
+    let mut daily = 0;
+    daily+=sqlx::query("INSERT INTO fund_daily AS d(code,trade_date,nav,nav_date,nav_source)
+            SELECT code,day,(data->>'nav')::numeric,day,'lsjz' FROM ingest_point
+            WHERE kind='lsjz' AND observed=$1 AND code=ANY($2)
+            ON CONFLICT(code,trade_date) DO UPDATE SET nav=excluded.nav,nav_date=excluded.nav_date,
+              nav_source='lsjz',premium_rate=round((d.close-excluded.nav)*100/excluded.nav,4),updated_at=now()
+            WHERE (d.nav,d.nav_date) IS DISTINCT FROM (excluded.nav,excluded.nav_date)")
+            .bind(now).bind(incoming).execute(&mut *tx).await?.rows_affected();
+    daily += sqlx::query(
+        "WITH latest AS (
+            SELECT DISTINCT ON (code) code,trade_date,close FROM fund_daily
+            WHERE close IS NOT NULL AND code=ANY($1) ORDER BY code,trade_date DESC
+        ), picked AS (
+            SELECT l.*,n.day,(n.data->>'nav')::numeric AS nav FROM latest l
+            JOIN LATERAL (SELECT day,data FROM ingest_point WHERE code=l.code AND kind='lsjz'
+                AND day<=l.trade_date ORDER BY day DESC LIMIT 1) n ON true
+        ) UPDATE fund_daily d SET nav=p.nav,nav_date=p.day,nav_source='lsjz',
+            premium_rate=round((p.close-p.nav)*100/p.nav,4),updated_at=now()
+            FROM picked p WHERE d.code=p.code AND d.trade_date=p.trade_date
+            AND (d.nav_date IS NULL OR d.nav_date<=p.day)
+            AND (d.nav,d.nav_date) IS DISTINCT FROM (p.nav,p.day)",
+    )
+    .bind(incoming)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query("INSERT INTO fund_fee AS f(code,purchase_status,redeem_status,fetched_at)
+            SELECT DISTINCT ON (code) code,data->>'purchase_status',data->>'redeem_status', observed AT TIME ZONE 'Asia/Shanghai'
+            FROM ingest_point WHERE kind='lsjz' AND code=ANY($1) ORDER BY code,day DESC
+            ON CONFLICT(code) DO UPDATE SET purchase_status=excluded.purchase_status,redeem_status=excluded.redeem_status,
+            fetched_at=excluded.fetched_at WHERE f.fetched_at<excluded.fetched_at")
+            .bind(incoming).execute(&mut *tx).await?;
+
+    Ok(daily)
 }

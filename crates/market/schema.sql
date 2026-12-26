@@ -147,3 +147,30 @@ CREATE TABLE asset_daily (
 ) PARTITION BY RANGE (trade_date);
 CREATE TABLE asset_daily_default PARTITION OF asset_daily DEFAULT;
 CREATE INDEX idx_asset_funds ON fund_asset_map(asset_code,weight DESC,fund_code);
+-- API reads the verified view only. No historical backfill.
+CREATE TABLE fund_est_evidence (
+    code varchar(6) NOT NULL, trade_date date NOT NULL, snapshot_time timestamptz NOT NULL,
+    source text NOT NULL CHECK (source IN ('f10_dated','official_statement')),
+    quarter text NOT NULL,
+    report_date date NOT NULL CHECK (trade_date-report_date BETWEEN 0 AND 200),
+    holdings jsonb NOT NULL CHECK (jsonb_typeof(holdings)='array' AND jsonb_array_length(holdings) BETWEEN 1 AND 10),
+    revision bigint NOT NULL CHECK (revision>0),
+    inputs jsonb NOT NULL CHECK (jsonb_typeof(inputs)='object' AND inputs<>'{}'::jsonb),
+    slice jsonb NOT NULL CHECK (jsonb_typeof(slice)='object'),
+    PRIMARY KEY(code,trade_date,snapshot_time),
+    FOREIGN KEY(code,trade_date,snapshot_time) REFERENCES fund_est_nav ON DELETE CASCADE,
+    CHECK ((snapshot_time AT TIME ZONE 'Asia/Shanghai')::date=trade_date),
+    CHECK (quarter=extract(year FROM report_date)::integer::text||'Q'||extract(quarter FROM report_date)::integer::text),
+    CHECK ((extract(month FROM report_date),extract(day FROM report_date)) IN ((3,31),(6,30),(9,30),(12,31))),
+    CHECK (((slice->>'snapshot_time')::timestamptz=snapshot_time) IS TRUE),
+    CHECK (slice ? 'created_at' AND ((slice->>'created_at') IS NULL OR isfinite((slice->>'created_at')::timestamptz)))
+);
+-- Compare instants independent of writer/reader session time zones.
+CREATE VIEW fund_est_verified AS
+SELECT a.code,a.trade_date,a.snapshot_time,a.est_nav,a.est_change_pct,
+       a.holdings_contrib,a.index_contrib,a.coverage,a.nav
+FROM fund_est_nav a JOIN fund_est_evidence p USING(code,trade_date,snapshot_time)
+WHERE p.slice-ARRAY['snapshot_time','created_at']=to_jsonb(a)-ARRAY['snapshot_time','created_at']
+  AND (p.slice->>'snapshot_time')::timestamptz=a.snapshot_time
+  AND (p.slice->>'created_at')::timestamptz IS NOT DISTINCT FROM a.created_at
+  AND a.est_nav>0 AND a.nav>0;

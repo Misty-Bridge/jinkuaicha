@@ -51,18 +51,6 @@ pub(super) async fn holdings(State(m): State<Market>, Path(code): Path<String>) 
 pub(super) async fn estimate(State(m): State<Market>, Path(code): Path<String>) -> Reply {
     let code = code6(code)?;
     let pool = m.pool.as_ref().ok_or_else(unavailable)?;
-    let feed = (m.feed)();
-    if let Some(q) = feed.quotes.get(&code) {
-        if let (Some(e), Some(time)) = (
-            q.estimate.filter(|e| e.meaningful()),
-            q.estimate_time.as_ref(),
-        ) {
-            return Ok(success(
-                json!({"code":code,"nav":e.base,"est_nav":e.nav,"est_change_pct":e.change_pct,
-                "coverage":e.coverage,"est_nav_time":time,"source":"feed"}),
-            ));
-        }
-    }
     let sources = Sources::detect(&m, pool).await?;
     if !sources.estimate {
         return Ok(success(Value::Null));

@@ -27,3 +27,10 @@ insert into asset_master(code,name,asset_type,market) values ('699991','成分�
 insert into fund_asset_map(fund_code,asset_code,report_date,weight)
 values ('000001','699991','2025-12-31',40);
 insert into asset_daily(code,trade_date,close) values ('699991','2026-01-05',12.34);
+-- Evidence for synthetic fund slices only. The raw Jan 2 row is intentionally unverified.
+insert into fund_est_evidence(code,trade_date,snapshot_time,source,quarter,report_date,holdings,revision,inputs,slice)
+select a.code,a.trade_date,a.snapshot_time,'official_statement',h.quarter,h.report_date,h.holdings,
+       1,jsonb_build_object('nav',a.nav),to_jsonb(a)
+from fund_est_nav a join fund_holdings h using(code) where a.code='000001';
+insert into fund_est_nav(code,trade_date,snapshot_time,est_nav,est_change_pct,nav)
+values ('000001','2026-01-02','2026-01-02 15:09:59+08',1.07,7,1);

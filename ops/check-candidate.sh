@@ -20,14 +20,13 @@ case "${1:-}" in
     df -Pm /opt | awk 'NR==2{ok=($4>=4096)} END{exit !ok}' || fail 'Less than 4 GiB free'
     ;;
   smoke)
+    checker="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/jkc-smoke"
+    [[ -f $checker && -x $checker && ! -L $checker ]] || fail 'Missing trusted smoke checker'
     listeners=$(ss -H -ltn 'sport = :18081' | awk '{print $4}')
     [[ $listeners == 127.0.0.1:18081 ]] || fail 'Unexpected listener'
     for endpoint in healthz readyz api/v1/health; do
-      curl -q --noproxy '*' --fail --silent --max-time 5 "http://127.0.0.1:18081/$endpoint" |
-        python3 -c 'import json,sys
-d=json.load(sys.stdin)
-ok=(d.get("code")==0 and d["data"]["database"]=="ok" and d["data"]["status"]=="ok") if sys.argv[1]=="api/v1/health" else d.get("status")=="ok"
-sys.exit(0 if ok else 1)' "$endpoint" 2>/dev/null || fail "Failed $endpoint"
+      curl -q --noproxy '*' --fail --silent --max-time 5 --write-out '\n%{http_code}\n%{content_type}' "http://127.0.0.1:18081/$endpoint" |
+        "$checker" "$endpoint" || fail "Failed $endpoint"
     done
     ;;
   *) fail 'Usage: bash check-candidate.sh preflight BINARY SHA256 | smoke' ;;

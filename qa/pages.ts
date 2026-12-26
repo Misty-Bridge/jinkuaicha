@@ -26,6 +26,7 @@ export function pages(upstream: Upstream, configured: string = expected) {
     Response,
     Headers,
     AbortSignal,
+    crypto: globalThis.crypto,
     fetch: (target: string, init: RequestInit) => {
       const u = new URL(target);
       if (u.origin !== expected || !u.pathname.startsWith("/api/v1/"))

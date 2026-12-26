@@ -9,10 +9,10 @@ WITH samples AS (
         e.snapshot_time,e.nav AS base,e.est_nav,e.est_change_pct,o.nav AS initial_nav
  FROM fund_snapshot s LEFT JOIN trade_calendar t ON t.trade_date=current_date
  LEFT JOIN ingest_point q ON q.code=s.code AND q.kind='qt' AND q.day=current_date
- LEFT JOIN LATERAL (SELECT snapshot_time,nav,est_nav,est_change_pct FROM fund_est_nav
+ LEFT JOIN LATERAL (SELECT snapshot_time,nav,est_nav,est_change_pct FROM fund_est_verified
      WHERE code=s.code AND trade_date=current_date AND snapshot_time<=now()
      ORDER BY snapshot_time DESC LIMIT 1) e ON true
- LEFT JOIN LATERAL (SELECT nav FROM fund_est_nav WHERE code=s.code AND trade_date=current_date
+ LEFT JOIN LATERAL (SELECT nav FROM fund_est_verified WHERE code=s.code AND trade_date=current_date
      ORDER BY snapshot_time LIMIT 1) o ON true
 ), eligibility AS (
  SELECT *,trading AND observed::date=current_date AND observed<=localtimestamp

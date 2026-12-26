@@ -100,9 +100,7 @@ async fn attempt(
     .await
     .map_err(|_| ())?;
     if today_open.is_none() || (archive && prev_open.is_none()) {
-        if vendor.is_some() {
-            crate::remote::slot_health(pool, &config.codes, due, "calendar_missing").await;
-        }
+        crate::remote::slot_health(pool, &config.codes, due, "calendar_missing").await;
         return Err(());
     }
     let trading = today_open.ok_or(())?;
@@ -150,12 +148,22 @@ async fn attempt(
         let path = config
             .inbox
             .join(format!("{}.json", due.format("%Y%m%d%H%M")));
-        let frame = tokio::task::spawn_blocking(move || read_json::<Frame>(path, 4 * 1024 * 1024))
+        let input = tokio::task::spawn_blocking(move || read_json::<Frame>(path, 4 * 1024 * 1024))
             .await
-            .map_err(|_| ())??;
-        if minute(frame.beijing()) != due || frame.beijing() > clock {
+            .map_err(|_| ())?
+            .ok()
+            .filter(|f| minute(f.beijing()) == due && f.beijing() <= clock);
+        let Some(frame) = input else {
+            for j in [Job::Quote, Job::Nav, Job::Bar] {
+                if crate::remote::scheduled(j, due, trading) {
+                    crate::remote::health(pool, j.name(), &config.codes, due, "input_unavailable")
+                        .await
+                        .map_err(|_| ())?;
+                }
+            }
+            crate::remote::slot_health(pool, &config.codes, due, "input_unavailable").await;
             return Err(());
-        }
+        };
         for (active, job) in [
             (trading, Job::Quote),
             (nav, Job::Nav),
@@ -170,15 +178,13 @@ async fn attempt(
             }
         }
     }
-    if vendor.is_some() {
-        crate::remote::slot_health(
-            pool,
-            &config.codes,
-            due,
-            if success { "ok" } else { "failed" },
-        )
-        .await;
-    }
+    crate::remote::slot_health(
+        pool,
+        &config.codes,
+        due,
+        if success { "ok" } else { "failed" },
+    )
+    .await;
     success.then_some(()).ok_or(())
 }
 async fn execute(
@@ -190,6 +196,9 @@ async fn execute(
     expected: bool,
 ) -> Result<(), ()> {
     let due = slot(frame.beijing());
+    crate::remote::health(pool, job.name(), &config.codes, due, "running")
+        .await
+        .map_err(|_| ())?;
     let result = execute_inner(pool, config, frame, job, day, expected).await;
     let label = if result.is_ok() { "ok" } else { "failed" };
     crate::remote::health(pool, job.name(), &config.codes, due, label)
@@ -222,6 +231,8 @@ async fn execute_inner(
 }
 
 async fn schedule(pool: &PgPool, config: &Config, vendor: Option<&crate::vendor::Vendor>) {
+    let stop = shutdown();
+    tokio::pin!(stop);
     let mut previous = None;
     loop {
         let due = slot(now());
@@ -230,22 +241,25 @@ async fn schedule(pool: &PgPool, config: &Config, vendor: Option<&crate::vendor:
             let mut ok = false;
             for n in 0..=config.retries {
                 if n > 0 {
-                    sleep(Duration::from_secs(5 * u64::from(n))).await;
+                    tokio::select! {_=&mut stop=>return,_=sleep(Duration::from_secs(5*u64::from(n)))=>()};
                 }
                 if slot(now()) != due {
                     break;
                 }
-                match timeout(
-                    Duration::from_secs(config.timeout_secs),
-                    attempt(pool, config, due, now(), vendor),
-                )
-                .await
-                {
+                let outcome = tokio::select! {
+                    biased;
+                    _=&mut stop=>{
+                        let _=timeout(Duration::from_secs(3),crate::remote::slot_health(pool,&config.codes,due,"cancelled")).await;
+                        return
+                    },
+                    outcome=timeout(Duration::from_secs(config.timeout_secs),attempt(pool, config, due, now(), vendor))=>outcome
+                };
+                match outcome {
                     Ok(Ok(())) => {
                         ok = true;
                         break;
                     }
-                    Err(_) if vendor.is_some() => {
+                    Err(_) => {
                         crate::remote::slot_health(pool, &config.codes, due, "timeout").await;
                     }
                     _ => {}
@@ -255,7 +269,7 @@ async fn schedule(pool: &PgPool, config: &Config, vendor: Option<&crate::vendor:
                 eprintln!("slot {due} failed; no further attempts this interval")
             }
         }
-        sleep(Duration::from_secs(2)).await;
+        tokio::select! {_=&mut stop=>return,_=sleep(Duration::from_secs(2))=>()};
     }
 }
 
@@ -289,8 +303,8 @@ pub async fn serve(path: PathBuf) -> Result<(), &'static str> {
         .connect_with(options)
         .await
         .map_err(|_| "worker database unavailable")?;
-    tokio::select! {_=shutdown()=>(),_=schedule(&pool,&cfg,vendor.as_ref())=>()}
-    pool.close().await;
+    schedule(&pool, &cfg, vendor.as_ref()).await;
+    let _ = timeout(Duration::from_secs(3), pool.close()).await;
     Ok(())
 }
 pub(crate) async fn shutdown() {

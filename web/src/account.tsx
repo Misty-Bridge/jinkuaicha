@@ -70,7 +70,12 @@ export const terms = (
 function save(codes: string[]) {
   localStorage.setItem("lof_favorites", JSON.stringify(codes));
 }
-export function useAccount() {
+export function useAccount(ready: boolean) {
+  const channel = useRef<BroadcastChannel | null>(null),
+    generation = useRef(0);
+  function announce() {
+    channel.current?.postMessage("changed");
+  }
   const [auth, setAuth] = useState<Session>(),
     [guest, setGuest] = useState(localCodes),
     [cloud, setCloud] = useState<string[] | null>(null);
@@ -78,6 +83,7 @@ export function useAccount() {
     [notice, say] = useState("");
   const active = useRef<Session>(undefined);
   function clear() {
+    generation.current++;
     active.current = undefined;
     setAuth(undefined);
     setCloud(null);
@@ -91,6 +97,70 @@ export function useAccount() {
     window.addEventListener("storage", sync);
     return () => window.removeEventListener("storage", sync);
   }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    const bus =
+      typeof BroadcastChannel === "function"
+        ? new BroadcastChannel("jkc-account")
+        : null;
+    channel.current = bus;
+    function suspend() {
+      clear();
+    }
+    async function restore() {
+      if (!navigator.onLine || active.current?.token) return;
+      const rev = ++generation.current;
+      try {
+        const { data } = await request("auth/me");
+        if (rev !== generation.current || !navigator.onLine) return;
+        const me = z
+          .object({ expires_at: z.string(), session_id: z.string().uuid() })
+          .parse(data);
+        const who = session.parse({ ...me, user: data });
+        if (Date.parse(who.expires_at) <= Date.now()) return clear();
+        if (
+          active.current?.session_id !== who.session_id ||
+          active.current?.user.role !== who.user.role
+        ) {
+          clear();
+          void load(who);
+        }
+      } catch (e) {
+        if (rev === generation.current && active.current?.session_id) {
+          clear();
+          say(message(e));
+        }
+      }
+    }
+    function replace() {
+      clear();
+      void restore();
+    }
+    function check() {
+      if (!document.hidden && active.current?.session_id) void restore();
+    }
+    function resume(event: PageTransitionEvent) {
+      if (event.persisted) replace();
+    }
+    const timer = setInterval(check, 60000);
+    if (bus) bus.onmessage = replace;
+    window.addEventListener("offline", suspend);
+    window.addEventListener("online", restore);
+    window.addEventListener("pageshow", resume);
+    document.addEventListener("visibilitychange", check);
+    void restore();
+    return () => {
+      generation.current++;
+      clearInterval(timer);
+      bus?.close();
+      channel.current = null;
+      window.removeEventListener("offline", suspend);
+      window.removeEventListener("online", restore);
+      window.removeEventListener("pageshow", resume);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [ready]);
   useEffect(() => {
     if (!auth) return;
     const id = setTimeout(
@@ -108,6 +178,8 @@ export function useAccount() {
     say(message(e));
   }
   async function load(who: Session, move = false) {
+    generation.current++;
+    if (!navigator.onLine) return;
     active.current = who;
     setAuth(who);
     setCloud(null);
@@ -172,12 +244,14 @@ export function useAccount() {
       );
       say("");
     } catch {
-      say("已清除本机会话，未能确认服务器撤销状态");
+      say("未确认退出，联网后请核对会话并重新退出。");
     } finally {
       clear();
+      if (auth?.session_id) announce();
     }
   }
   return {
+    announce,
     clear,
     auth,
     guest,
@@ -212,6 +286,7 @@ export function Profile({
   const auth = account.auth!;
   function finish(notice: string) {
     account.clear();
+    account.announce();
     account.say(notice);
     close();
   }
@@ -223,7 +298,10 @@ export function Profile({
     request("settings", { auth, signal: c.signal })
       .then((r) => setPrefs(settings.parse(r.data)))
       .catch((e) => {
-        if (!c.signal.aborted) set(message(e));
+        if (!c.signal.aborted) {
+          set(message(e));
+          if (e instanceof Failure && e.status === 401) account.fail(e, auth);
+        }
       });
     return () => c.abort();
   }, [auth]);
@@ -247,12 +325,16 @@ export function Profile({
   return (
     <Modal title="用户中心" close={close}>
       <p>{auth.user.email}</p>
-      <p>云端自选 · {account.codes?.length ?? "—"} 只　刷新页面后需重新登录</p>
+      <p>
+        云端自选 · {account.codes?.length ?? "—"} 只　
+        {auth.session_id ? "会话有效期内可刷新恢复" : "刷新页面后需重新登录"}
+      </p>
       <Rules auth={auth} fail={account.fail} />
       {auth.user.role === "admin" && (
         <Management auth={auth} finish={finish} fail={account.fail} />
       )}
       <Identity auth={auth} fail={account.fail} />
+      <ChangePassword auth={auth} finish={finish} />
       {prefs && (
         <form onSubmit={submit}>
           <label>
@@ -384,21 +466,32 @@ export function Login({
           .safeParse(data).success
       ) {
         change("verify");
-        set("已登记验证请求，邮件服务可能尚未开通。收到验证码后请设置密码。");
-      } else if (mode === "verify") {
+        set(
+          "已登记验证请求，未确认邮件投递。收到验证码后，请在签发后 15 分钟内设置密码。",
+        );
+      } else if (mode === "verify" && !session.safeParse(data).success) {
         z.object({ verified: z.literal(true) }).parse(data);
         change("login");
         set("验证通过，请登录");
-      } else if (signing) {
+      } else if (signing || mode === "verify") {
         const who = session.parse(data);
+        if (
+          who.token &&
+          !["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)
+        )
+          throw new Failure(502);
+        if (who.session_id) account.announce();
         void account.load(who, form.has("move"));
         close();
       } else if (mode === "recover") {
         z.object({ accepted: z.literal(true) }).parse(data);
         change("reset");
-        set("请求已登记。邮件服务可能尚未开通，收到重置码后可在此输入。");
+        set(
+          "请求已受理，不确认账号是否存在或邮件已送达。若收到重置码，请在签发后 15 分钟内使用。",
+        );
       } else {
         z.object({ reset: z.literal(true) }).parse(data);
+        account.announce();
         change("login");
         set("密码已更新，请重新登录");
       }
@@ -462,8 +555,13 @@ export function Login({
             只自选移入此账号，核对成功后清除本机副本
           </label>
         )}
+        {mode === "recover" && (
+          <p>找回密码需要已开通的邮件服务。提交后请勿向他人透露重置码。</p>
+        )}
         {mode === "register" && (
-          <p>注册需验证邮箱，收到验证码后请重新设置密码。</p>
+          <p>
+            注册开放情况以服务端为准。邮箱验证注册时，本次密码只做长度检查，实际密码在验证时设置。
+          </p>
         )}
         {mode === "register" && (
           <label>
@@ -500,5 +598,96 @@ export function Login({
           ))}
       </div>
     </Modal>
+  );
+}
+
+function ChangePassword({
+  auth,
+  finish,
+}: {
+  auth: Session;
+  finish: (s: string) => void;
+}) {
+  const [status, say] = useState(""),
+    [busy, wait] = useState(false);
+  return (
+    <details
+      onToggle={(e) => {
+        if (!e.currentTarget.open)
+          e.currentTarget.querySelector("form")?.reset();
+      }}
+    >
+      <summary>修改密码</summary>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const form = e.currentTarget,
+            fields = new FormData(form);
+          if (fields.get("password") !== fields.get("repeat")) {
+            say("新密码输入不一致");
+            return;
+          }
+          wait(true);
+          try {
+            const result = await request("auth/password", {
+              auth,
+              method: "POST",
+              body: {
+                current_password: fields.get("old"),
+                password: fields.get("password"),
+              },
+            });
+            z.object({ changed: z.literal(true) }).parse(result.data);
+            finish("密码已修改，所有会话已撤销，请重新登录");
+          } catch (e) {
+            say(
+              e instanceof Failure && e.status === 401
+                ? "原密码错误或会话已失效"
+                : e instanceof Failure && e.status === 404
+                  ? "当前服务未开通修改密码"
+                  : message(e),
+            );
+          } finally {
+            form.reset();
+            wait(false);
+          }
+        }}
+      >
+        <p>成功后需要在所有设备重新登录。</p>
+        <label>
+          原密码
+          <input
+            type="password"
+            name="old"
+            autoComplete="current-password"
+            required
+          />
+        </label>
+        <label>
+          新密码
+          <input
+            type="password"
+            name="password"
+            autoComplete="new-password"
+            minLength={12}
+            maxLength={128}
+            required
+          />
+        </label>
+        <label>
+          确认新密码
+          <input
+            type="password"
+            name="repeat"
+            autoComplete="new-password"
+            minLength={12}
+            maxLength={128}
+            required
+          />
+        </label>
+        <p role="status">{status}</p>
+        <button disabled={busy}>确认修改密码</button>
+      </form>
+    </details>
   );
 }

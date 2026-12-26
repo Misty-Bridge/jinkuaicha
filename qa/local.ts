@@ -16,7 +16,7 @@ const env = {
   TEMP: process.env.TEMP,
   TMP: process.env.TMP,
 };
-export const origin = "http://127.0.0.1:5173";
+export const origin = "https://qa.invalid";
 export const check = (ok: unknown, msg: string) => {
   if (!ok) throw Object.assign(Error(msg), { name: "QaFailure" });
 };
@@ -110,7 +110,13 @@ export async function database(run) {
       rmSync(dir, { recursive: true, maxRetries: 5, retryDelay: 200 });
   }
 }
-export async function server(url, allow, run) {
+export async function server(
+  url,
+  allow,
+  run,
+  mode = "combined",
+  localQueue = false,
+) {
   const file = resolve("target/debug/jkc-server.exe");
   check(existsSync(file), "build jkc-server first");
   const proc = spawn(file, [], {
@@ -118,8 +124,10 @@ export async function server(url, allow, run) {
     env: {
       ...env,
       JKC_BIND: host + ":0",
+      JKC_SERVICE_MODE: mode,
       JKC_ALLOWED_ORIGINS: origin,
       ...(allow && { JKC_ALLOW_REGISTRATION: "local-test" }),
+      ...(localQueue && { JKC_MAIL_QUEUE: "enabled" }),
       ...(url && { DATABASE_URL: url }),
     },
     windowsHide: true,

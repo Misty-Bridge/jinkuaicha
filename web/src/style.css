@@ -828,3 +828,20 @@ dialog button[aria-pressed="true"] {
   background: var(--tint);
   color: var(--blue);
 }
+
+.backup {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-radius: 10px;
+  margin: 0 0 12px;
+  border-left: 4px solid var(--gold);
+}
+.backup strong {
+  color: var(--gold);
+}
+.backup p {
+  font-size: 13px;
+}

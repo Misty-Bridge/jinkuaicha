@@ -27,13 +27,21 @@ pub(crate) fn scheduled(job: Job, due: NaiveDateTime, open: bool) -> bool {
 }
 
 pub(crate) async fn slot_health(pool: &PgPool, codes: &[String], due: NaiveDateTime, status: &str) {
-    if status == "timeout" {
-        let _=sqlx::query("INSERT INTO ingest_failure AS f(job,scope,slot,status)
-            SELECT job,scope,slot,'timeout' FROM ingest_health WHERE scope=$1 AND slot=$2 AND status='running'
-            ON CONFLICT(job,scope,slot) DO UPDATE SET attempts=f.attempts+1,status='timeout',updated_at=now()
-            WHERE f.resolved_at IS NULL").bind(codes).bind(due).execute(pool).await;
-        let _=sqlx::query("UPDATE ingest_health SET status='timeout',checked_at=now() WHERE scope=$1 AND slot=$2 AND status='running'")
-           .bind(codes).bind(due).execute(pool).await;
+    if matches!(status, "timeout" | "cancelled") {
+        // Dropping a pending COMMIT future has an ambiguous outcome. A committed receipt wins.
+        let interrupted=sqlx::query("WITH interrupted AS (
+          UPDATE ingest_health h SET checked_at=now(),status=CASE WHEN EXISTS(
+             SELECT FROM ingest_task t WHERE t.job=h.job AND t.slot=h.slot AND t.scope=h.scope)
+             THEN 'ok' ELSE $3 END
+          WHERE h.scope=$1 AND h.slot=$2 AND h.status='running' RETURNING job,scope,slot,status
+        ) INSERT INTO ingest_failure AS f(job,scope,slot,status)
+        SELECT job,scope,slot,status FROM interrupted WHERE status=$3
+        ON CONFLICT(job,scope,slot) DO UPDATE SET attempts=f.attempts+1,status=excluded.status,updated_at=now()
+        WHERE f.resolved_at IS NULL")
+            .bind(codes).bind(due).bind(status).execute(pool).await;
+        if interrupted.is_err() {
+            eprintln!("interruption status unavailable")
+        }
     }
     if health(pool, "slot", codes, due, status).await.is_err() {
         eprintln!("worker health unavailable")
@@ -224,15 +232,31 @@ async fn one(
             redemption_fee_rate=coalesce(excluded.redemption_fee_rate,f.redemption_fee_rate),
             purchase_limit=CASE WHEN EXISTS(SELECT FROM jsonb_array_elements($1) x WHERE x->>'code'=f.code AND x->>'has_limit'='true')
              THEN excluded.purchase_limit ELSE f.purchase_limit END",
-        Job::Holdings=>"INSERT INTO fund_holdings AS h(code,quarter,report_date,holdings)
+        Job::Holdings=>"WITH dated AS (INSERT INTO fund_holdings AS h(code,quarter,report_date,holdings)
             SELECT code,quarter,report_date,holdings FROM jsonb_to_recordset($1) r(code text,quarter text,report_date date,holdings jsonb)
             ON CONFLICT(code) DO UPDATE SET quarter=excluded.quarter,report_date=excluded.report_date,
-            holdings=excluded.holdings,updated_at=now() WHERE h.report_date IS NULL OR h.report_date<=excluded.report_date",
-        Job::Estimate=>"INSERT INTO fund_est_nav(code,trade_date,snapshot_time,est_nav,est_change_pct,holdings_contrib,index_contrib,coverage,nav)
-            SELECT r.code,$2::timestamp::date,$2::timestamp AT TIME ZONE 'Asia/Shanghai',r.est_nav,r.est_change_pct,
-            r.holdings_contrib,r.index_contrib,r.coverage,r.nav FROM jsonb_to_recordset($1)
-            r(code text,est_nav numeric,est_change_pct numeric,holdings_contrib numeric,index_contrib numeric,coverage numeric,nav numeric)
-            JOIN fund_snapshot s ON s.code=r.code AND s.nav=r.nav ON CONFLICT DO NOTHING",
+            holdings=excluded.holdings,updated_at=now() WHERE h.report_date IS NULL OR h.report_date<excluded.report_date
+                OR (h.report_date=excluded.report_date AND h.holdings=excluded.holdings AND h.quarter=excluded.quarter)
+            RETURNING code,quarter,report_date,holdings)
+            INSERT INTO ingest_holding_evidence AS e(code,source,quarter,report_date,holdings)
+            SELECT code,'f10_dated',quarter,report_date,holdings FROM dated
+            ON CONFLICT(code) DO UPDATE SET source=excluded.source,quarter=excluded.quarter,
+              report_date=excluded.report_date,holdings=excluded.holdings,revision=e.revision+1,verified_at=clock_timestamp()",
+        Job::Estimate=>"WITH basis AS MATERIALIZED (
+            SELECT r.*, e.source,e.quarter,e.report_date,e.holdings FROM jsonb_to_recordset($1)
+            r(code text,est_nav numeric,est_change_pct numeric,holdings_contrib numeric,index_contrib numeric,coverage numeric,nav numeric,revision bigint,inputs jsonb)
+            JOIN fund_snapshot s ON s.code=r.code AND s.nav=r.nav
+            JOIN ingest_holding_evidence e ON e.code=r.code AND e.revision=r.revision
+            JOIN fund_holdings h ON h.code=e.code AND h.report_date=e.report_date AND h.holdings=e.holdings AND h.quarter=e.quarter
+            FOR SHARE OF h,e
+        ), inserted AS (
+            INSERT INTO fund_est_nav(code,trade_date,snapshot_time,est_nav,est_change_pct,holdings_contrib,index_contrib,coverage,nav)
+            SELECT code,$2::timestamp::date,$2::timestamp AT TIME ZONE 'Asia/Shanghai',est_nav,est_change_pct,
+              holdings_contrib,index_contrib,coverage,nav FROM basis
+            ON CONFLICT DO NOTHING RETURNING *
+        ) INSERT INTO fund_est_evidence(code,trade_date,snapshot_time,source,quarter,report_date,holdings,revision,inputs,slice)
+          SELECT i.code,i.trade_date,i.snapshot_time,b.source,b.quarter,b.report_date,b.holdings,b.revision,b.inputs,to_jsonb(i)
+          FROM inserted i JOIN basis b ON b.code=i.code",
         _=>return Err(Fault::Invalid)
     };
     let mut q = sqlx::query(sql).bind(rows);
@@ -247,6 +271,10 @@ async fn one(
             .execute(&mut *tx)
             .await?;
     }
+    sqlx::query("UPDATE ingest_failure SET resolved_at=now() WHERE job=$1 AND scope=$2 AND slot=$3 AND resolved_at IS NULL")
+        .bind(job.name()).bind(codes).bind(due).execute(&mut *tx).await?;
+    sqlx::query("UPDATE ingest_health SET status='ok',checked_at=now() WHERE job=$1 AND scope=$2 AND slot=$3")
+        .bind(job.name()).bind(codes).bind(due).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }

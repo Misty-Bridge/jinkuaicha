@@ -335,8 +335,53 @@ async fn run() -> Result<(), ()> {
     );
     Ok(())
 }
+// Linux UAPI <linux/prctl.h>. Fixed-width long arguments, no pointers.
+#[cfg(any(target_os = "linux", test))]
+fn disable_and_check(mut call: impl FnMut(i32) -> i32) -> bool {
+    const PR_SET_DUMPABLE: i32 = 4;
+    const PR_GET_DUMPABLE: i32 = 3;
+    call(PR_SET_DUMPABLE) == 0 && call(PR_GET_DUMPABLE) == 0
+}
+#[cfg(target_os = "linux")]
+fn protect_process() -> bool {
+    use std::os::raw::{c_int, c_ulong};
+    unsafe extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+    // SAFETY: only PR_SET_DUMPABLE(0) and PR_GET_DUMPABLE. All unused
+    // variadic arguments are explicitly zeroed at native word width.
+    disable_and_check(|option| unsafe {
+        prctl(
+            option,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    })
+}
+#[cfg(not(target_os = "linux"))]
+fn protect_process() -> bool {
+    false
+}
+
+fn main() -> ExitCode {
+    // Must run before Tokio, argument/config parsing, stdin and any database I/O.
+    if !protect_process() {
+        eprintln!("Transfer refused: process dump protection unavailable.");
+        return ExitCode::FAILURE;
+    }
+    if env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("protection-check")])
+    {
+        println!("process_dumpable=0");
+        return ExitCode::SUCCESS;
+    }
+    protected_main()
+}
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+async fn protected_main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| eprintln!("Transfer interrupted")));
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
@@ -349,6 +394,34 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dump_protection_fails_closed() {
+        for (set, get, expected) in [
+            (-1, 0, false),
+            (1, 0, false),
+            (0, -1, false),
+            (0, 1, false),
+            (0, 2, false),
+            (0, 0, true),
+        ] {
+            let mut ops = Vec::new();
+            let allowed = disable_and_check(|op| {
+                ops.push(op);
+                match op {
+                    4 => set,
+                    3 => get,
+                    _ => -1,
+                }
+            });
+            assert_eq!(allowed, expected);
+            assert_eq!(ops, if set == 0 { vec![4, 3] } else { vec![4] });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_kernel_confirms_non_dumpable() {
+        assert!(protect_process());
+    }
     #[test]
     fn only_fixed_socket_can_disable_tls() {
         let opts = local();

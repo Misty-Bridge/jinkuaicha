@@ -12,7 +12,7 @@ WorkingDirectory=/opt/jkc-identity/current
 ExecStart=/opt/jkc-identity/current/jkc-server
 Environment=JKC_BIND=127.0.0.1:18081
 Environment=JKC_ALLOW_REGISTRATION=0
-Environment=JKC_ALLOWED_ORIGINS=https://jinkuaicha.com
+Environment=JKC_SERVICE_MODE=identity
 Environment="DATABASE_URL=postgresql://jkc_identity@localhost:55439/jkc_identity?host=/run/jkc-identity"
 Restart=on-failure
 RestartSec=10

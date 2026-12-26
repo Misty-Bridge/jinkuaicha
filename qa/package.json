@@ -6,6 +6,6 @@
     "pg": "^8.23.1"
   },
   "scripts": {
-    "test": "node --test pages.test.ts && node http.ts && node migration.ts && node browser.ts --origin && node browser.ts && node browser.ts --live && node browser.ts --early"
+    "test": "node --test pages.test.ts && node http.ts && node migration.ts && node browser.ts --closing && node browser.ts --origin && node browser.ts && node browser.ts --live && node browser.ts --early"
   }
 }

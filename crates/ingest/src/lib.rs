@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod maintenance;
+pub mod peer;
 mod profiles;
 mod remote;
 pub mod store;

@@ -1,3 +1,23 @@
+-- Minimal preflight can run by itself, through the first ROLLBACK.
+-- Only catalogs and privileges. No row data or connection identity.
+BEGIN READ ONLY;
+SET LOCAL statement_timeout='2s';
+SET LOCAL lock_timeout='500ms';
+SELECT current_setting('server_version_num')::int/10000 AS pg_major,
+       current_setting('transaction_read_only') AS read_only;
+WITH targets(rel) AS (VALUES
+ ('fund_snapshot'),('fund_info'),('fund_category'),('fund_daily'),('fund_fee'),('fund_holdings'),
+ ('trade_calendar'),('fund_est_nav'),('fund_asset_map'),('asset_master'),('asset_daily'),
+ ('ingest_point'),('ingest_health'),('ingest_task'))
+SELECT rel,c.relkind AS kind,
+       has_table_privilege(c.oid,'SELECT') AS readable,
+       has_table_privilege(c.oid,'INSERT,UPDATE,DELETE,TRUNCATE') AS any_dml,
+       (SELECT count(*) FROM pg_index i WHERE i.indrelid=c.oid
+         AND i.indisvalid AND i.indisunique AND i.indpred IS NULL) AS unique_indexes
+FROM targets LEFT JOIN pg_class c ON c.oid=to_regclass(rel)
+ORDER BY rel;
+ROLLBACK;
+
 -- PostgreSQL 14+. Run independently on each side as a read-only role.
 -- Reads public market relations only. No account, identifier or row-level output.
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;

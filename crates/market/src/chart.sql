@@ -9,10 +9,10 @@ SELECT to_jsonb(s) || jsonb_build_object('est_nav',e.est_nav,'est_change_pct',e.
  'base_nav',e.nav,'est_nav_time',e.snapshot_time)
 FROM series s
 LEFT JOIN LATERAL (
- SELECT nav,snapshot_time FROM fund_est_nav WHERE code=$1 AND trade_date=s.date ORDER BY snapshot_time LIMIT 1
+ SELECT nav,snapshot_time FROM fund_est_verified WHERE code=$1 AND trade_date=s.date ORDER BY snapshot_time LIMIT 1
 ) b ON true
 LEFT JOIN LATERAL (
- SELECT nav,snapshot_time,est_nav,est_change_pct FROM fund_est_nav
+ SELECT nav,snapshot_time,est_nav,est_change_pct FROM fund_est_verified
  WHERE code=$1 AND trade_date=s.date AND nav IS NOT DISTINCT FROM b.nav /*guard*/
  AND ((snapshot_time AT TIME ZONE 'Asia/Shanghai')::time <= TIME '15:10' OR snapshot_time=b.snapshot_time)
  ORDER BY snapshot_time DESC LIMIT 1

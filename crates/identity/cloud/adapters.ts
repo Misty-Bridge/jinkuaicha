@@ -1,7 +1,7 @@
 // No automatic startup, credential discovery or outbound calls on import.
 import { createRequire } from "node:module";
 import { createServer, type IncomingMessage } from "node:http";
-import { chmodSync } from "node:fs";
+import { chmodSync, lstatSync } from "node:fs";
 const load = createRequire(import.meta.url);
 const dm = load("@alicloud/dm20151123");
 const OSS = load("ali-oss");
@@ -102,14 +102,24 @@ async function body(request:IncomingMessage) {
 
 // Only a protected Unix socket. A private parent directory and restrictive umask
 // must be provisioned by the host. Do not expose this protocol via reverse proxy.
-export function listen(opts:Options) {
-  if(process.platform!=="linux" || (!opts.mail && !opts.storage)) throw Error("disabled");
-  const path="/run/jkc-private/adapter.sock";
-  const server=createServer({requestTimeout:15000,headersTimeout:5000},async(req,res)=>{
+export function requestHandler(opts:Options,valid:()=>boolean=()=>true) {
+  return async(req:IncomingMessage,res:import("node:http").ServerResponse)=>{
     try {
+      if(!valid())throw Error();
+      if(req.method==="HEAD" && ((opts.mail && req.url==="/ready/mail") || (opts.storage && req.url==="/ready/avatars"))){res.writeHead(204,{"cache-control":"no-store"}).end();return;}
       const result=await handle(opts,req.method??"",req.url??"",await body(req));
       res.writeHead(result.length?200:204,{"cache-control":"no-store","content-type":"application/octet-stream"}).end(result);
     } catch {res.writeHead(503).end();}
-  });
+  };
+}
+export function listen(opts:Options,valid:()=>boolean) {
+  if(process.platform!=="linux" || (Boolean(opts.mail)===Boolean(opts.storage)) || !valid()) throw Error("disabled");
+  const root=opts.mail?"/run/jkc-mail":"/run/jkc-private";
+  const path=root+"/adapter.sock";
+  const dir=lstatSync(root);
+  if(!dir.isDirectory() || (dir.mode & 0o027)!==0 ||
+     (dir.uid!==0 && dir.uid!==process.getuid?.()) || (process.umask() & 0o007)!==0o007)
+    throw Error("restricted directory and umask required");
+  const server=createServer({requestTimeout:15000,headersTimeout:5000},requestHandler(opts,valid));
   return server.listen(path,()=>chmodSync(path,0o660));
 }

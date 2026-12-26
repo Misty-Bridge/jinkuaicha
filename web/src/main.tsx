@@ -1,3 +1,26 @@
+import { fallback, ClosingError, type Result } from "./closing";
+import { Failure } from "./api";
+declare const __CLOSING_PIN__: string;
+async function quotes(
+  query: string,
+  signal: AbortSignal,
+  subset?: string[],
+): Promise<Result> {
+  try {
+    return await list(query, signal, subset);
+  } catch (e) {
+    if (
+      !__CLOSING_PIN__ ||
+      signal.aborted ||
+      (e instanceof Failure &&
+        e.status >= 400 &&
+        e.status < 500 &&
+        e.status !== 404)
+    )
+      throw e;
+    return fallback(query, __CLOSING_PIN__, signal, subset);
+  }
+}
 import workerURL from "./sw.ts?worker&url";
 import { Columns, standard, labels, readColumns } from "./columns";
 import { Card, metric, Dates } from "./cards";
@@ -66,10 +89,11 @@ const defaults = {
   amount_max: "",
   turnover_min: "",
   fund_type: "",
-  show_suspended: true,
+  show_suspended: false,
+  show_unpurchasable: false,
+  show_missing_premium: false,
 };
 function App() {
-  const a = useAccount();
   const [cards, layout] = useState(
     () => matchMedia("(max-width:680px)").matches,
   );
@@ -79,12 +103,13 @@ function App() {
     [board, choose] = useState(current),
     [dark, theme] = useState(false),
     [login, open] = useState(/^#\/(verify|reset)$/.test(location.hash));
+  const a = useAccount(ready);
   const [detail, show] = useState<Fund>(),
     [filters, expand] = useState(false),
-    [estimated, estimate] = useState(false);
+    [wantEstimate, estimate] = useState(false);
   const [q, set] = useState(defaults),
     [search, type] = useState("");
-  const [snapshot, save] = useState<Awaited<ReturnType<typeof list>>>(),
+  const [snapshot, save] = useState<Result & { scope?: string[] }>(),
     [busy, wait] = useState(true),
     [error, fail] = useState(""),
     [offline, disconnect] = useState(!navigator.onLine);
@@ -109,7 +134,12 @@ function App() {
   }, [dark]);
   useEffect(() => {
     if (!a.auth) {
-      update({ size: 50, show_suspended: true });
+      update({
+        size: 50,
+        show_suspended: false,
+        show_unpurchasable: false,
+        show_missing_premium: false,
+      });
       theme(false);
       configure(standard);
       edit(false);
@@ -174,9 +204,6 @@ function App() {
     const id = setTimeout(() => update({ search: normalized }), 300);
     return () => clearTimeout(id);
   }, [search, q.search]);
-  const [group, selectGroup] = useState(0);
-  const count = Math.ceil((a.codes?.length ?? 0) / 100),
-    index = Math.min(group, Math.max(count - 1, 0));
   const fav = board === "favorites";
   const params = new URLSearchParams({
     page: String(q.page),
@@ -185,11 +212,8 @@ function App() {
     order: q.order,
   });
   if (!fav) params.set("filter_mode", board);
-  else if (a.codes?.length)
-    params.set(
-      "codes",
-      a.codes.slice(index * 100, index * 100 + 100).join(","),
-    );
+  const subset = fav ? (a.codes ?? undefined) : undefined;
+  const oversized = !!subset && subset.length > 5000;
   for (const k of [
     "search",
     "fund_type",
@@ -201,10 +225,44 @@ function App() {
   ] as const)
     if (q[k]) params.set(k, q[k]);
 
-  if (!q.show_suspended) params.set("show_suspended", "false");
+  for (const key of [
+    "show_suspended",
+    "show_unpurchasable",
+    "show_missing_premium",
+  ] as const)
+    if (q[key]) params.set(key, "true");
   const query = params.toString();
-  const enabled = ready && (!fav || !!a.codes?.length);
-  const snap = enabled && snapshot?.query === query ? snapshot : undefined;
+  const enabled = ready && !oversized && (!fav || !!subset?.length);
+  const snap =
+    enabled && snapshot?.query === query && snapshot.scope === subset
+      ? snapshot
+      : undefined;
+
+  const closing = snap?.closing;
+  const estimated = wantEstimate && !closing;
+  const activeSort =
+    closing && q.sort === "est_nav"
+      ? "nav"
+      : closing && q.sort === "est_premium_rate"
+        ? "premium_rate"
+        : q.sort;
+  useEffect(() => {
+    if (!closing) return;
+    const expire = () => {
+      if (Date.now() >= closing.expires) {
+        show(undefined);
+        save(undefined);
+        fail("收盘快照已过期，正在重试在线行情");
+        refresh();
+      }
+    };
+    const timer = setTimeout(expire, Math.max(0, closing.expires - Date.now()));
+    document.addEventListener("visibilitychange", expire);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", expire);
+    };
+  }, [closing]);
   const k = snap?.meta.kpi;
   const pages = Math.max(1, Math.ceil((snap?.meta.total ?? 0) / q.size));
   useEffect(() => {
@@ -217,23 +275,35 @@ function App() {
     const c = new AbortController();
     wait(true);
     fail("");
-    list(query, c.signal)
+    quotes(query, c.signal, subset)
       .then((r) => {
         if (c.signal.aborted) return;
         if (q.page > 1 && !r.rows.length) {
           update({ page: 1 });
           return;
         }
-        save(r);
+        if (!!r.closing !== !!closing) show(undefined);
+        save({ ...r, scope: subset });
       })
       .catch((e) => {
-        if (!c.signal.aborted) fail(message(e));
+        if (c.signal.aborted) return;
+        if (e instanceof ClosingError) {
+          save(undefined);
+          show(undefined);
+          fail(e.message);
+        } else {
+          if (closing) {
+            save(undefined);
+            show(undefined);
+          }
+          fail(message(e));
+        }
       })
       .finally(() => {
         if (!c.signal.aborted) wait(false);
       });
     return () => c.abort();
-  }, [enabled, query, tick, q.page]);
+  }, [enabled, query, tick, q.page, subset]);
   function star(f: Fund) {
     const on = !!a.codes?.includes(f.code);
     return (
@@ -253,7 +323,7 @@ function App() {
   function sort(key: string) {
     update({
       sort: key,
-      order: q.sort === key && q.order === "desc" ? "asc" : "desc",
+      order: activeSort === key && q.order === "desc" ? "asc" : "desc",
     });
   }
   const cols = [
@@ -287,9 +357,17 @@ function App() {
     q.amount_min ||
     q.amount_max ||
     q.turnover_min ||
-    !q.show_suspended
+    q.show_suspended ||
+    q.show_unpurchasable ||
+    q.show_missing_premium
   );
-  const warning = offline ? "当前离线，联网后自动重试" : error;
+  const warning = oversized
+    ? "自选超过 5000 只，无法完整查询，请减少自选后重试。"
+    : closing
+      ? ""
+      : offline
+        ? "当前离线，联网后自动重试"
+        : error;
   function close() {
     open(false);
     if (/^#\/(verify|reset)$/.test(location.hash))
@@ -344,12 +422,33 @@ function App() {
           </div>
           <div className="line">
             {" "}
-            <button className="outline" disabled={busy} onClick={refresh}>
+            <button
+              className="outline"
+              title="前台每 5 分钟轮询一次，恢复联网时自动刷新"
+              disabled={busy}
+              onClick={refresh}
+            >
               <RefreshCw className={busy ? "spin" : ""} />
               刷新
             </button>
           </div>
         </div>
+        {closing && (
+          <div className="backup" role="alert">
+            <div>
+              <strong>收盘快照 · 交易日 {closing.date}</strong>
+              <p>
+                在线行情暂不可用，仅展示收盘价和确认净值。无法确认实时估值、申赎状态或历史走势。
+                {closing.excluded > 0
+                  ? "已排除 " + closing.excluded + " 条缺失或过期记录。"
+                  : ""}
+              </p>
+            </div>
+            <button disabled={busy} onClick={refresh}>
+              重试在线行情
+            </button>
+          </div>
+        )}
         {a.notice && (
           <p role="alert">
             {a.notice}
@@ -370,24 +469,6 @@ function App() {
             )}
           </p>
         )}
-        {fav && count > 1 && (
-          <label>
-            自选分组（筛选和排序仅限当前组）{" "}
-            <select
-              value={index}
-              onChange={(e) => {
-                selectGroup(+e.target.value);
-                update({ page: 1 });
-              }}
-            >
-              {Array.from({ length: count }, (_, i) => (
-                <option key={i} value={i}>
-                  第 {i + 1} 组
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
         <section aria-label="行情查询">
           <div className="tools">
             <label className="search">
@@ -406,7 +487,7 @@ function App() {
                 <button
                   key={v}
                   aria-pressed={
-                    q.sort === premium && q.order === (i ? "asc" : "desc")
+                    activeSort === premium && q.order === (i ? "asc" : "desc")
                   }
                   onClick={() =>
                     update({ sort: premium, order: i ? "asc" : "desc" })
@@ -418,6 +499,7 @@ function App() {
             </div>
             <select
               aria-label="净值口径"
+              disabled={!!closing}
               value={estimated ? "est" : "nav"}
               onChange={(e) => {
                 const est = e.target.value === "est";
@@ -451,7 +533,12 @@ function App() {
                 const values = Object.fromEntries(
                   new FormData(e.currentTarget),
                 );
-                update({ ...values, show_suspended: !!values.show_suspended });
+                update({
+                  ...values,
+                  show_suspended: !!values.show_suspended,
+                  show_unpurchasable: !!values.show_unpurchasable,
+                  show_missing_premium: !!values.show_missing_premium,
+                });
               }}
             >
               <label>
@@ -496,6 +583,22 @@ function App() {
                   defaultChecked={q.show_suspended}
                 />{" "}
                 显示停牌
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  name="show_unpurchasable"
+                  defaultChecked={q.show_unpurchasable}
+                />{" "}
+                显示暂停申购
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  name="show_missing_premium"
+                  defaultChecked={q.show_missing_premium}
+                />{" "}
+                显示缺确认折溢价
               </label>
               <button className="primary">应用</button>
               <button
@@ -559,7 +662,7 @@ function App() {
                 <>
                   <select
                     aria-label="排序指标"
-                    value={q.sort}
+                    value={activeSort}
                     onChange={(e) => update({ sort: e.target.value })}
                   >
                     {cols
@@ -571,7 +674,7 @@ function App() {
                       ))}
                     <option value="code">代码</option>
                   </select>
-                  <button onClick={() => sort(q.sort)}>
+                  <button onClick={() => sort(activeSort)}>
                     {q.order === "asc" ? <ArrowUp /> : <ArrowDown />}
                     {q.order === "asc" ? "升序" : "降序"}
                   </button>
@@ -608,7 +711,7 @@ function App() {
                       <th
                         key={key}
                         aria-sort={
-                          q.sort === key
+                          activeSort === key
                             ? q.order === "asc"
                               ? "ascending"
                               : "descending"
@@ -723,7 +826,9 @@ function App() {
             </div>
           )}
         </section>
-        <footer>数据仅供参考，不构成投资建议。{terms}</footer>
+        <footer>
+          前台每 5 分钟轮询更新。数据仅供参考，不构成投资建议。{terms}
+        </footer>
       </main>
       {!ready ? (
         <Modal title="欢迎使用金快查">
@@ -757,10 +862,48 @@ function App() {
         />
       ) : login ? (
         a.auth ? (
-          <Profile account={a} close={close} apply={apply} />
+          <Profile
+            key={a.auth.session_id ?? a.auth.user.id}
+            account={a}
+            close={close}
+            apply={apply}
+          />
         ) : (
           <Login account={a} close={close} />
         )
+      ) : detail && closing ? (
+        <Modal title={detail.name} close={() => show(undefined)}>
+          <p>
+            收盘快照 · {detail.trade_date} · {detail.code}
+          </p>
+          <dl>
+            <div>
+              <dt>收盘价</dt>
+              <dd>{metric(detail, "close", false)}</dd>
+            </div>
+            <div>
+              <dt>确认净值</dt>
+              <dd>{metric(detail, "nav", false)}</dd>
+            </div>
+            <div>
+              <dt>折溢价率</dt>
+              <dd>{pct(detail.premium_rate)}</dd>
+            </div>
+            <div>
+              <dt>成交额</dt>
+              <dd>{metric(detail, "amount", false)}</dd>
+            </div>
+          </dl>
+          <p>快照无法确认实时估值，历史走势和持仓需在线查询。</p>
+          <button
+            onClick={() => {
+              show(undefined);
+              refresh();
+            }}
+          >
+            重试在线行情
+          </button>
+        </Modal>
       ) : (
         detail && (
           <Detail
@@ -778,5 +921,7 @@ createRoot(document.getElementById("root")!).render(<App />);
 
 if (import.meta.env.PROD && "serviceWorker" in navigator)
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register(workerURL, { scope: "/" }).catch(() => {});
+    navigator.serviceWorker
+      .register(workerURL, { scope: "/", updateViaCache: "none" })
+      .catch(() => {});
   });

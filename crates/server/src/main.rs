@@ -1,5 +1,5 @@
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::{env, net::SocketAddr, process::ExitCode, time::Duration};
+use jkc_server::Mode;
+use std::{env, net::SocketAddr, process::ExitCode};
 
 fn setting(name: &str) -> Result<Option<String>, &'static str> {
     match env::var(name) {
@@ -20,25 +20,25 @@ async fn run() -> Result<(), &'static str> {
     {
         return Err("local-test requires a loopback debug server");
     }
-    let pool = match setting("DATABASE_URL")? {
-        Some(url) => {
-            if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
-                return Err("invalid DATABASE_URL");
-            }
-            let options = url
-                .parse::<PgConnectOptions>()
-                .map_err(|_| "invalid DATABASE_URL")?;
-            Some(
-                PgPoolOptions::new()
-                    .max_connections(8)
-                    .acquire_timeout(Duration::from_secs(3))
-                    .connect_lazy_with(options),
-            )
-        }
-        None => None,
-    };
-    let app =
-        jkc_server::configured_router(pool.clone(), setting("JKC_ALLOWED_ORIGINS")?.as_deref())?;
+    let mode = Mode::parse(setting("JKC_SERVICE_MODE")?.as_deref())?;
+    let registration = setting("JKC_ALLOW_REGISTRATION")?;
+    let registration_allowed = mode.accounts() && registration.as_deref() == Some("1");
+    if mode.isolated()
+        && (!addr.ip().is_loopback()
+            || (!registration_allowed && !matches!(registration.as_deref(), None | Some("0")))
+            || setting("JKC_ALERT_EVALUATION")?.as_deref() == Some("1")
+            || setting("JKC_ALLOW_MV_REFRESH")?.as_deref() == Some("1"))
+    {
+        return Err("isolated modes require loopback and disabled writes outside their scope");
+    }
+    let pool = setting("DATABASE_URL")?
+        .map(|url| mode.pool(&url))
+        .transpose()?;
+    let app = jkc_server::mode_router(
+        pool.clone(),
+        setting("JKC_ALLOWED_ORIGINS")?.as_deref(),
+        mode,
+    )?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|_| "bind failed")?;
@@ -56,7 +56,7 @@ async fn run() -> Result<(), &'static str> {
                     Ok((next, _)) => cursor = next,
                     Err(_) => eprintln!("alert evaluation unavailable"),
                 }
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
     }
@@ -85,7 +85,7 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,

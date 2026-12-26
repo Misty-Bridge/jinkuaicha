@@ -15,7 +15,7 @@ struct Input {
     as_of: NaiveDate,
     #[serde(default)]
     calendar: Vec<Session>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_listings")]
     listings: Vec<Listing>,
     #[serde(default)]
     portfolios: Vec<Portfolio>,
@@ -241,7 +241,7 @@ async fn apply(pool: &PgPool, input: &Input) -> Result<u64> {
         let rows = sqlx::types::Json(&input.calendar);
         let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM jsonb_to_recordset($1) x(trade_date date,is_trading bool)
              JOIN trade_calendar c USING(trade_date) WHERE c.is_trading IS DISTINCT FROM x.is_trading)")
-             .bind(&rows).fetch_one(&mut *tx).await.map_err(|_|DB)?;
+             .bind(rows).fetch_one(&mut *tx).await.map_err(|_|DB)?;
         if conflict {
             return Err("calendar conflicts with existing evidence");
         }
@@ -453,6 +453,70 @@ pub async fn run(mode: &str, path: PathBuf) -> Result<()> {
     pool.close().await;
     println!("committed_changes={}", result?);
     Ok(())
+}
+
+// Accept only selected public fields from a supplied page, never follow embedded links.
+fn read_listings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<Listing>, D::Error> {
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum PublicRow {
+        Normal(Listing),
+        Shenzhen {
+            sys_key: String,
+            jjlb: String,
+            jjjcurl: String,
+        },
+        Shanghai {
+            f12: String,
+            f14: String,
+        },
+    }
+    fn param<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+        s.split(['?', '&', '\'', '"'])
+            .find_map(|v| v.strip_prefix(key))
+            .filter(|s| !s.is_empty() && !s.contains('%'))
+    }
+    Vec::<PublicRow>::deserialize(d)?
+        .into_iter()
+        .map(|item| {
+            Ok(match item {
+                PublicRow::Normal(l) => l,
+                PublicRow::Shenzhen {
+                    sys_key,
+                    jjlb,
+                    jjjcurl,
+                } => {
+                    let code = param(&sys_key, "code=")
+                        .filter(|s| s.starts_with('1'))
+                        .ok_or_else(|| D::Error::custom("invalid Shenzhen identifier"))?;
+                    let name = param(&jjjcurl, "name=")
+                        .ok_or_else(|| D::Error::custom("decoded Shenzhen name required"))?;
+                    Listing {
+                        code: code.into(),
+                        name: name.into(),
+                        category: Some(jjlb.trim().into()),
+                        fund_type: None,
+                    }
+                }
+                PublicRow::Shanghai { f12, f14 } => {
+                    let category = match f12.get(..3) {
+                        Some("501" | "502" | "506") => "LOF",
+                        Some("508") => "REITs",
+                        _ => return Err(D::Error::custom("unconfirmed Shanghai segment")),
+                    };
+                    Listing {
+                        code: f12,
+                        name: f14,
+                        category: Some(category.into()),
+                        fund_type: None,
+                    }
+                }
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

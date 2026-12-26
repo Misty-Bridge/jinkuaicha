@@ -24,7 +24,7 @@ LEFT JOIN LATERAL (
  SELECT x.* FROM (
     SELECT e.nav,e.est_nav,e.est_change_pct,e.coverage,e.holdings_contrib,e.index_contrib,
            e.snapshot_time AS est_nav_time,e.trade_date
-    FROM fund_est_nav e
+    FROM fund_est_verified e
     WHERE e.code=s.code AND e.trade_date=cal.trade_date
       AND e.snapshot_time<=now() AND e.snapshot_time>now()-interval '360 seconds'
       AND (e.snapshot_time AT TIME ZONE 'Asia/Shanghai')::date=e.trade_date
@@ -32,6 +32,6 @@ LEFT JOIN LATERAL (
  ) x
  WHERE x.est_nav>0 /*guard*/ AND x.nav>0 AND x.nav=s.nav
    AND (abs(x.est_change_pct)>=1e-9 OR abs(x.est_nav-x.nav)>1e-9)
-   AND x.nav=(SELECT b.nav FROM fund_est_nav b WHERE b.code=s.code AND b.trade_date=cal.trade_date
+   AND x.nav=(SELECT b.nav FROM fund_est_verified b WHERE b.code=s.code AND b.trade_date=cal.trade_date
               ORDER BY b.snapshot_time LIMIT 1)
 ) ev ON true

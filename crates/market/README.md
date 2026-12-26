@@ -1,6 +1,6 @@
 # jkc-market
 
-只读行情服务。02 的 server 合并 router(Option<PgPool>)，无数据库时有效查询返回 503。with_feed 接受线程安全的回调，每次请求只读同一份 Feed。上游负责交易日历、缓存时效、切片来源与交易状态，默认 router 直接读取 07 的 ingest_point 与 fund_est_nav，不依赖进程内注入。with_feed 为独立替换模式，调用方应提供实际估算时间。模块不发起外部采集，不运行迁移。
+只读行情服务。server 合并 router(Option<PgPool>)，无数据库时有效查询返回 503。with_feed 接受线程安全的回调，每次请求只读同一份 Feed。上游负责交易日历、缓存时效、切片来源与交易状态，默认 router 直接读取 ingest_point 与 fund_est_verified，不依赖进程内注入。with_feed 为独立替换模式，仅接收报价，忽略未绑定切片凭据的外部估算。模块不发起外部采集，不运行迁移。
 
 ## 数据库
 
@@ -9,11 +9,11 @@ schema.sql 仅供空白隔离库建表。依据 backend-v2/migration.py 与 migr
 ## 读取口径
 
 - GET /api/v1/funds。page 从 1 开始，size 默认 50、范围 1 到 100，超限 422。search 按名称或代码 LIKE，保留旧通配符。fund_type 精确匹配，filter_mode=lof 或 etf 走多归属分类。codes 支持逗号分隔至多 100 个公开代码。watchlist 未接认证，拒绝并返回 401。
-- premium_min、premium_max、turnover_min、amount_max 和 meta.kpi 以快照为准。amount_min 取昨日和实时成交额较大者，show_suspended=false 排除停牌。排序默认 amount desc，其他字段见 lib.rs 的 SORT。空值末尾，同分代码升序。数据库先统计全部候选，再取当前页，空页仍有统计。估算排序使用注入估算和可用最新价格。普通溢价筛选和排序按四位快照，展示按确认净值重算两位。
+- premium_min、premium_max、turnover_min、amount_max 和 meta.kpi 以快照为准。amount_min 取昨日和实时成交额较大者，默认排除停牌、明确暂停申购和无确认溢价的记录。显式 show_suspended=true、show_unpurchasable=true、show_missing_premium=true 分别恢复各项。排序默认 amount desc，其他字段见 lib.rs 的 SORT。空值末尾，同分代码升序。数据库先统计全部候选，再取当前页，空页仍有统计。估算排序使用有凭据的估算和可用最新价格。普通溢价筛选和排序按四位快照，展示按确认净值重算两位。
 - /batch?codes= 至多 50 个，/rankings 首 50。/{code} 增补费用和持仓，/{code}/holdings 兼容 pct 和 weight。/{code}/chart?days=30 最近 1 到 365 行升序。/{code}/est_nav 和列表使用同一切片资格条件，缺失返回 null。没有外部资产报价时不补持仓涨跌。
-- /{code}/profit 预计收益沿用原算法，commission_rate 万分数默认 1.5，最多四位小数。commission_min 默认 5 元，max_capital 默认 1000 元，金额最多两位小数。普通十进制入参，整数分与四位费率定点计算，最终半偶舍入。缺申购费按零，缺赎回费按 1.5%。暂停申购同时识别 suspended 和中文状态。结果仅为规则测算。
+- /{code}/profit 预计收益沿用原算法，commission_rate 万分数默认 1.5，最多四位小数。commission_min 默认 5 元，max_capital 默认 1000 元，金额最多两位小数。普通十进制入参，整数分与四位费率定点计算，最终半偶舍入。缺对应方向费率时返回 available=false 和 reason，数值零仅为兼容占位。实际零费率可计算。折价方向仅看赎回限制，申购限额只用于溢价方向。暂停申购同时识别 suspended 和中文状态。结果仅为规则测算。
 - GET /api/v1/assets 支持 page、size、search、asset_type。/{code}、/{code}/chart、/{code}/funds 返回详情、按日行情、分页关联报告。
-- data_timestamp 是 UTC 响应生成时间。trade_date 为收盘日，nav_date 为实际净值日。历史估算仅使用首片基准未变且北京时间 15:10:00 以内最后一片，无窗口内记录取首片并保留真实时间。缺切片表或时间列时图表仅返回日线与空估算。仅同日正净值计算误差。估算和溢价兼容旧 Python 二进制浮点及半偶舍入，不能用 PostgreSQL round(numeric) 或 JS Math.round 直接代替。
+- data_timestamp 是 UTC 响应生成时间。trade_date 为收盘日，nav_date 为实际净值日。历史估算仅使用首片基准未变且中国标准时间 15:10:00 以内最后一片，无窗口内记录取首片并保留真实时间。缺切片表或时间列时图表仅返回日线与空估算。仅同日正净值计算误差。估算和溢价兼容旧 Python 二进制浮点及半偶舍入，不能用 PostgreSQL round(numeric) 或 JS Math.round 直接代替。
 
 ## 复验
 
@@ -29,11 +29,59 @@ npm install --prefix tests/.bench --ignore-scripts --no-audit --no-fund @electri
 node tests/bench.ts
 ~~~
 
-07 可用其独立回放测试核对 599991 的收盘价 1.1、确认净值 1、溢价 10%、100 手、11000 元及换手 2%。跨会话库不共享写权限。
+采集模块可用独立合成回放测试核对 599991 的收盘价 1.1、确认净值 1、溢价 10%、100 手、11000 元及换手 2%。
 
 ## 实时数据与通知
 
-默认 router 对照 trade_calendar 只读中国当日交易记录。价格源为 ingest_point 的 qt 行，observed 是北京时间。估算源为 fund_est_nav 的 snapshot_time（带时区），限基准等于快照及当日首片、估算有意义。两者都要求非未来、同一上海日期且未满 360 秒。价格失效退到收盘价，price_source 从 qt 变为 snapshot，price_time 为空，收盘日期见 trade_date。完全缺价显示 missing。估算过期时 est_nav、est_source 和时间为空，历史图表另遵守收盘规则。列表的 realtime_available 表示当前页至少有一条有效报价。查询依赖表不存在或缺只读权限时不把历史值冒充实时。
+默认 router 对照 trade_calendar 只读中国当日交易记录。价格源为 ingest_point 的 qt 行，observed 是中国标准时间。估算源为 fund_est_verified 的 snapshot_time（带时区），限基准等于快照及当日首片、估算有意义。两者都要求非未来、同一上海日期且未满 360 秒。价格失效退到收盘价，price_source 从 qt 变为 snapshot，price_time 为空，收盘日期见 trade_date。完全缺价显示 missing。估算过期时 est_nav、est_source 和时间为空，历史图表另遵守收盘规则。列表的 realtime_available 表示当前页至少有一条有效报价。查询依赖表不存在或缺只读权限时不把历史值冒充实时。
 
 - GET /api/v1/data/fund/{code}、/api/v1/data/asset/{code}、/api/v1/data/batch?codes=1,2 延续公开只读授权。fields 逗号分隔，返回 trade_date，非法或缺少的列列入 ignored_fields。from_date、to_date 默认为上海今天往前 60 天至今天，闭区间，逆序交换，未来截到今天。page 默认 1，limit 默认 60，最大 100，批量最多 20 个基金且总行数受分页约束。
 - GET /api/v1/stream 为公共 SSE。每路由实例最多 32 条连接，超限 429。ready 后每十秒一次 heartbeat 或 market，至多 12 帧，建议五秒后重连。所有连接共用十秒检测缓存，仅通知刷新，不承诺逐笔送达。检测快照行数、最新交易日、价格净值及成交额合计、有效报价和切片计数与时间总和，合计相消可能漏报。页面加载及重连后应重查当前页。
+
+## 只读核对
+
+单独使用现有只读连接，不传入连接串。先确认当前角色和 search_path 指向待核对的行情 schema；在旧库和新库分别执行。完整核对事务使用 REPEATABLE READ READ ONLY，锁等待 500ms、每条语句 4s，末尾 ROLLBACK。使用 psql 时加 -X -v ON_ERROR_STOP=1 -f 指向文件，失败即退出，不扩展超时或补数据。只记录计数、日期和列类型，禁止导出行、账号或私密日志。没有相关授权时只在本地临时表复验。
+
+1. 先执行 reconcile.sql。主表沿用 fund_category、fund_snapshot、fund_daily、fund_fee、fund_holdings 与 trade_calendar。检查 snapshot_rows 和 snapshot_codes 一致，再对照 category_members、api_total、legacy_page、with_rate、after_suspension、legacy_default，差分对应无快照、旧客户端首屏截断、缺溢价、停牌和明确暂停申购。旧 LOF/ETF 配置分别最多 600/2400；这两个上限只模拟旧页面，不能替代实际分类数。dual_membership 是双归属，两个板块不能直接相加。new_hide_suspended 只剔除停牌。旧版与默认新版均可能受活跃行情覆盖，前端缓存五分钟，缺同一时点时只能解释差异来源。停牌、申购字段缺失时脚本按未知保留。snapshot_diff、nav_after_close 和 premium_diff 如非零先排查对应更新顺序与精度；prior_nav 是确认净值滞后，不能直接判错。
+2. 只有 ingest_point.observed 为上海本地 timestamp、fund_est_nav.snapshot_time 为 timestamptz、ingest_health.checked_at 存在时，才执行 reconcile_worker.sql。旧报价缓存由 ingest_point 的 qt 行替代；lsjz 归位到 fund_daily.nav/nav_date，日线与归档刷新 fund_snapshot，资料、费率、持仓仍从 fund_info、fund_fee、fund_holdings 读取；估算和凭据同事务写入 fund_est_nav、fund_est_evidence，从 fund_est_verified 校验有效期和开盘基准；任务回执 ingest_task 和最近状态 ingest_health 独立于用户库。estimate_before_portfolio_guard 是按时间和基准合格的上界。默认读链路另外排除 QDII、境外标记和最新持仓映射中非沪深或市场不明的代码。旧切片图表采用同样防线；缺映射表或无读权限时仅展示日线。保护逻辑无法证明旧切片的历史持仓完整。
+3. 对比同一上海业务日同一行情批次的两个系统，休市日实时合格数应为零。日存尚未完成时记录价、净值和估算各自日期。只在许可的内部环境按相同参数查两组列表的 meta.total、meta.kpi.valid_count；不把当前页 data.length 当作总数。不以浏览器某一次看到的条数作为验收常数。
+
+## 本地收盘快照实验
+
+示例程序不挂 server，不读取连接配置，不访问供应商，不上传或注册服务。固定连接本机回环 jkc_market，未传参数默认关闭。使用独立本地目录，文件名只接受 ASCII 字母、数字、点、短横和下划线，必须以 .json 结尾，拒绝路径、软链接与覆盖。运行示例时显式指定输出文件才会写文件。
+
+~~~powershell
+. .\crates\server\rust-env.ps1
+cargo build --locked --offline -p jkc-market --example public_snapshot
+$tool = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/public_snapshot.exe'
+& $tool
+& $tool --bench
+& $tool --bench example-synthetic.json
+& $tool --verify example-synthetic.json
+~~~
+
+--export FILE.json 只读本地已准备好的行情库。--bench 只用单连接临时表并复验两份对照 SQL，合成文件的 source 为 synthetic，永远不能作为正式行情。--verify 在无数据库下可运行。输出 jkc-closing-v1，按分类生成 lof、etf 代码升序数组，允许跨组同码。只读基金代码、名称、市场、基金类型、收盘日、净值日、收盘价、净值、四位确认溢价、三日均溢、成交量额、涨跌幅、换手率、停牌及申购标识。无用户、持仓、源报文或实时估算。缺日线时保留缺项，净值日取与同一收盘行匹配的实际日期。
+
+- expected_close 为交易日历中截至生成时点最近已过上海 15 时的交易日，逐行 trade_date 和 nav_date 为实际数据日期。generated_at 是导出时刻，不重置价格有效期。
+- 缺价格、净值或相应日期为 missing；收盘日落后或净值落后超过 14 日为 stale；其余为 current。该标签只描述导出时状态。暂用最近应收盘日 15 时起 96 小时为硬上限，覆盖一般周末，长假保守停止使用。两项阈值为本地实验选择，正式采用前需确认。
+- 单组最多 10000 条，总计不超过 8 MiB，空组、无有效行、额外字段、同组重复、非升序、时间矛盾、溢价矛盾或已过期均返回失败。结构和一致性校验不提供来源认证。此实验不接前端，不包含发布或网络回退机制。
+
+## 自选集合
+
+POST /api/v1/funds/query 不接受查询串。JSON 请求体必须有 codes 数组，1 到 5000 项，每项六位数字字符串；5000 项约 45 KiB，保留 64 KiB 整包限制。客户端先从本机或认证后的 watchlist 获取列表。不要使用 GET 的 codes 参数传用户清单。此接口只查公开标的，不接受用户标识或跨账号查询。仅在单次请求中使用代码集合，排序去重并绑定 PostgreSQL 数组参数，不存表、不写应用日志，请求失败不回显输入。响应 private, no-store，server 统一 no-store，Pages 同源转发使用 no-store。运维需确保链路跟踪、访问日志、错误样本和 PostgreSQL 参数日志不收录请求体及绑定值。
+
+可选字段为 page、size、sort、order、search、fund_type、premium_min、premium_max、amount_min、amount_max、turnover_min、show_suspended、show_unpurchasable、show_missing_premium。与 GET 列表共用筛选、全局排序、KPI 和分页逻辑。页上限 100。超限或非法参数返回 422，整包超限 413，缺 JSON 媒体类型 415。空自选无需请求，超 5000 项显式提示，不能截断后显示全局统计。
+
+## PostgreSQL 14 及以上的旧模型兼容
+
+| 范围 | 字段与读法 |
+| --- | --- |
+| 分类与快照 | fund_category 与 fund_snapshot 按 code 相交。没有快照的分类成员单列计数，不由此推断退市。双归属在两个板块各计一次。 |
+| 快照字段 | is_suspended 为 boolean，suspension_status、purchase_status 为 varchar(20)，float_share 为 numeric(16,2)。可选字段通过 pg_attribute 检查。申购状态未知时保留。 |
+| 日线与费用 | nav_date 为 date，fetched_at 为 timestamptz。日线有独立 suspension_status。净值日期缺失、滞后分别记录，估算不能回填确认值。缺费率与实际零费率分别处理。 |
+| 持仓与估算 | report_date 为空时保留持仓。不能用 quarter、旧映射或抓取时间补报告日。时间字段 snapshot_time 为 timestamptz，切片需匹配独立凭据。 |
+| 采集与权限 | 静态库无法恢复旧报价缓存。ingest_point、ingest_health、ingest_task 由采集模块维护，健康汇总另需授权。另查 asset_daily 分区、默认分区和唯一索引。 |
+
+估算凭据 fund_est_evidence 只允许受控采集进程随新切片插入。保存来源、季末、持仓、版本、输入和整行副本。fund_est_verified 按三列主键和完整内容核对，时间戳按实际瞬间比较。接口角色只读该视图，缺视图或缺权限时关闭估算。首片和后续切片均来自该视图。还要求非空持仓，报告日距估算日 0 至 200 天，并排除海外风险。报告日期后补不使无证旧切片可见。旧映射日期分类只读脚本为 reconcile_mapping_dates.sql。
+
+最小预检只运行 reconcile.sql 到第一个 ROLLBACK，查看版本、只读状态、可见关系、表级 SELECT、写权限与唯一索引数。另核对列权限、索引列顺序和执行计划。只读角色应无 DML。参见 [隔离收盘演练](CLOSING.md)。

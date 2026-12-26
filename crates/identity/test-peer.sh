@@ -27,7 +27,10 @@ printf '%s\n' 'CREATE ROLE jkc_migrate LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
   echo
   echo 'REVOKE CREATE ON SCHEMA public FROM PUBLIC;'
   echo 'GRANT USAGE ON SCHEMA jkc_identity TO jkc_migrate;'
-  echo 'GRANT INSERT ON jkc_identity.accounts,jkc_identity.legacy,jkc_identity.watchlist,jkc_identity.settings TO jkc_migrate;'
+  echo 'GRANT INSERT(id,email,nickname,state,password_hash,last_login) ON jkc_identity.accounts TO jkc_migrate;'
+  echo 'GRANT INSERT(account_id,source,source_role,source_status,snapshot,confirmed,source_revision) ON jkc_identity.legacy TO jkc_migrate;'
+  echo 'GRANT INSERT(account_id,fund_code,added_at) ON jkc_identity.watchlist TO jkc_migrate;'
+  echo 'GRANT INSERT(account_id,prefs) ON jkc_identity.settings TO jkc_migrate;'
   echo 'GRANT SELECT (account_id) ON jkc_identity.watchlist,jkc_identity.settings TO jkc_migrate;'
   echo 'GRANT SELECT (id,email) ON jkc_identity.accounts TO jkc_migrate;'
   echo 'GRANT SELECT (account_id,snapshot,confirmed,source_revision) ON jkc_identity.legacy TO jkc_migrate;'

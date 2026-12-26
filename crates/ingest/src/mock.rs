@@ -32,7 +32,7 @@ pub(crate) async fn server() -> (Vendor, Arc<AtomicUsize>, tokio::task::JoinHand
     let hits = Arc::new(AtomicUsize::new(0));
     let count = hits.clone();
     let app=Router::new().fallback(move|uri:Uri,headers:HeaderMap|{
-        count.fetch_add(1,Ordering::SeqCst);
+        let request=count.fetch_add(1,Ordering::SeqCst);
         async move {
             let target=uri.path_and_query().unwrap().as_str();
             let body=match target{
@@ -44,7 +44,13 @@ pub(crate) async fn server() -> (Vendor, Arc<AtomicUsize>, tokio::task::JoinHand
                 "/appstock/app/fqkline/get?param=sh599991,day,,,10,qfq"=>r#"{"code":0,"data":{"sh599991":{"qfqday":[["2026-06-12","1","1.1","1.2","1","100"]]}}}"#,
                 "/jbgk_599991.html"=>"<table><tr><th>基金全称</th><td>模拟基金<th>基金类型</th><td>ETF</td></tr><tr><th>净资产规模</th><td>25000万元</td></tr></table>",
                 "/jjfl_599991.html"=>"申购费率<table><tr><td><strike>1.5%</strike>0.15%</td></tr></table>赎回费率<table><tr><td>0.5%</td></tr></table><table><tr><td>日累计申购限额</td><td>20万元</td></tr></table>",
-                "/FundArchivesDatas.aspx?type=jjcc&code=599991&topline=10"=>r#"var apidata={content:"2026年1季度股票投资明细<table><tr><td>1</td><td>600001</td><td>样本持仓</td><td></td><td></td><td></td><td>10%</td><td>1,200</td></tr></table><table><tr><td>不要读取</td></tr></table>",arryear:[2026]}"#,
+                "/FundArchivesDatas.aspx?type=jjcc&code=599991&topline=10"=>r#"var apidata={content:"2026年1季度股票投资明细<span>截止至：2026-03-31</span><table><tr><td>1</td><td>600001</td><td>样本持仓</td><td></td><td></td><td></td><td>10%</td><td>1,200</td></tr></table><table><tr><td>不要读取</td></tr></table>",arryear:[2026]}"#,
+                "/q=sh599994" if request==0=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                "/q=sh599995,sh599996"=>return encoding_rs::GBK.encode(&market("sh599995","20260612100000","5")).0.into_owned().into_response(),
+                _ if target.starts_with("/q=sh51") || target=="/q=sh599994"=>{
+                    let rows=target[3..].split(',').map(|s|market(s,"20260612100000","5")).collect::<String>();
+                    return encoding_rs::GBK.encode(&rows).0.into_owned().into_response()
+                }
                 _=>return StatusCode::NOT_FOUND.into_response()
             };
             body.into_response()
@@ -148,7 +154,7 @@ async fn http_to_postgres() {
         "SELECT i.aum::float8,f.purchase_fee_rate::float8,f.purchase_limit::float8,
         (h.holdings->0->>'shares')::float8,s.suspension_status,e.est_nav::float8
         FROM fund_info i JOIN fund_fee f USING(code) JOIN fund_holdings h USING(code)
-        JOIN fund_snapshot s USING(code) JOIN fund_est_nav e USING(code)",
+        JOIN fund_snapshot s USING(code) JOIN fund_est_verified e USING(code)",
     )
     .fetch_one(&pool)
     .await
@@ -187,4 +193,48 @@ fn suspension_and_invalid_responses() {
             Err(Fault::Invalid)
         );
     }
+}
+
+#[test]
+fn require_explicit_date_before_first_holdings_table() {
+    let day = "2026-07-01".parse().unwrap();
+    let parse = |header: &str| {
+        profiles::parse(
+            Job::Holdings,
+            &format!(
+                r#"var apidata={{content:"{header}<table><tr><td>1</td><td>600001</td><td>模拟</td><td></td><td></td><td></td><td>10%</td></tr></table>截止至：2026-06-30",arryear:[2026]}}"#
+            ),
+            day,
+        )
+    };
+    for header in [
+        "2026年2季度股票投资明细",
+        "2026年2季度 截止至：2026-06-01",
+        "2026年2季度 截止至：2026-03-31",
+        "2026年2季度 截止至：2026-06-30 报告日期：2026-06-01",
+        "截止至：2026-06-30",
+        "2026年2季度 公告日：2026-06-30",
+        "2026年2季度 2026年1季度 截止至：2026-06-30",
+        "2026年1季度 截止至：2026-03-01",
+        "2025年4季度",
+        "2025年3季度 截止至：2025-09-01",
+    ] {
+        assert!(parse(header).is_err(), "{header}");
+    }
+    assert_eq!(
+        parse("2026年2季度 股票投资明细 截止至：2026-06-30").unwrap()["report_date"],
+        "2026-06-30"
+    );
+    assert_eq!(
+        parse("2026年1季度 截止至：2026年03月31日").unwrap()["report_date"],
+        "2026-03-31"
+    );
+    assert_eq!(
+        parse("2025年4季度 报告期末：2025-12-31").unwrap()["report_date"],
+        "2025-12-31"
+    );
+    assert_eq!(
+        parse("2026年3季度 截止至：2026-09-30").unwrap_err(),
+        Fault::Stale
+    );
 }

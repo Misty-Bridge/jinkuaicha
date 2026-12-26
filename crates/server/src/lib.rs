@@ -9,6 +9,8 @@ use axum::{
 use serde_json::json;
 use sqlx::PgPool;
 use std::time::Duration;
+mod mode;
+pub use mode::Mode;
 
 pub fn router(pool: Option<PgPool>) -> Router {
     configured_router(pool, None).expect("empty origin list")
@@ -18,20 +20,45 @@ pub fn configured_router(
     pool: Option<PgPool>,
     origins: Option<&str>,
 ) -> Result<Router, &'static str> {
+    mode_router(pool, origins, Mode::parse(None)?)
+}
+
+pub fn mode_router(
+    pool: Option<PgPool>,
+    origins: Option<&str>,
+    mode: Mode,
+) -> Result<Router, &'static str> {
     let app = Router::new()
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/readyz", get(ready))
         .route("/api/v1/health", get(health))
-        .with_state(pool.clone())
-        .merge(jkc_identity::router(pool.clone()))
-        .merge(jkc_market::router(pool.clone()));
-    #[cfg(feature = "formula")]
-    let app = app.merge(jkc_formula::router(pool.clone()));
-    #[cfg(feature = "operations")]
-    let app = app.merge(jkc_operations::configured_router(
-        pool.clone(),
-        std::env::var("JKC_ALLOW_MV_REFRESH").as_deref() == Ok("1"),
-    ));
+        .with_state((mode, pool.clone()));
+    let app = match mode {
+        #[cfg(feature = "accounts")]
+        Mode::Accounts => {
+            app.merge(jkc_identity::router(pool).layer(middleware::from_fn(mode::personal)))
+        }
+        Mode::Identity => app.merge(
+            jkc_identity::configured_router(pool, jkc_identity::Registration::Closed, None)
+                .layer(middleware::from_fn(mode::limited)),
+        ),
+        #[cfg(feature = "market")]
+        Mode::Market => app.merge(jkc_market::router(pool)),
+        #[cfg(feature = "market")]
+        Mode::Combined => {
+            let app = app
+                .merge(jkc_identity::router(pool.clone()))
+                .merge(jkc_market::router(pool.clone()));
+            #[cfg(feature = "formula")]
+            let app = app.merge(jkc_formula::router(pool.clone()));
+            #[cfg(feature = "operations")]
+            let app = app.merge(jkc_operations::configured_router(
+                pool,
+                std::env::var("JKC_ALLOW_MV_REFRESH").as_deref() == Ok("1"),
+            ));
+            app
+        }
+    };
     let app = app
         .fallback(|| async { error(StatusCode::NOT_FOUND) })
         .method_not_allowed_fallback(|| async { error(StatusCode::METHOD_NOT_ALLOWED) })
@@ -89,32 +116,28 @@ async fn headers(req: Request, next: Next) -> Response {
     response
 }
 
-async fn connected(pool: Option<PgPool>) -> bool {
-    let Some(pool) = pool else { return false };
-    matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool)
-        )
-        .await,
-        Ok(Ok(1))
-    )
+async fn probe(mode: Mode, pool: Option<PgPool>) -> bool {
+    match pool {
+        Some(db) => mode.ready(&db).await,
+        None => false,
+    }
 }
 
-async fn ready(State(pool): State<Option<PgPool>>) -> Response {
-    if connected(pool).await {
-        Json(json!({"status":"ok"})).into_response()
+async fn ready(State((mode, pool)): State<(Mode, Option<PgPool>)>) -> Response {
+    if probe(mode, pool).await {
+        Json(json!({"status":"ok","service":mode.name()})).into_response()
     } else {
         error(StatusCode::SERVICE_UNAVAILABLE)
     }
 }
 
-async fn health(State(pool): State<Option<PgPool>>) -> Json<serde_json::Value> {
-    let db = connected(pool).await;
+async fn health(State((mode, pool)): State<(Mode, Option<PgPool>)>) -> Json<serde_json::Value> {
+    let valid = probe(mode, pool).await;
     Json(json!({"code":0,"message":"success","data":{
-        "status":if db {"ok"} else {"degraded"},
+        "status":if valid {"ok"} else {"degraded"},
+        "service":mode.name(),
         "timestamp":chrono::Utc::now(),
-        "database":if db {"ok"} else {"error"},
+        "database":if valid {"ok"} else {"error"},
         "redis":"unavailable",
         "latest_data_date":null
     }}))

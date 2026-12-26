@@ -844,3 +844,244 @@ async fn mail_limits_expiration_and_retry() {
     )
     .await;
 }
+// Real, independent PostgreSQL logins in a dedicated loopback-only fixture.
+// Use no inherited admin session or SET ROLE. Do not log statements or records.
+async fn isolated_role(db: &PgPool, grants: &str) -> PgPool {
+    let role = format!("fixture_{}", Uuid::new_v4().simple());
+    let name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert!(name.starts_with("synthetic_"));
+    let ddl=format!("CREATE ROLE {role} LOGIN NOSUPERUSER NOINHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2;
+ GRANT CONNECT ON DATABASE {name} TO {role};
+ GRANT USAGE ON SCHEMA jkc_identity TO {role}; {}",grants.replace("@role",&role));
+    sqlx::raw_sql(&ddl)
+        .execute(db)
+        .await
+        .expect("synthetic grant");
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("postgresql://{role}@127.0.0.1:55433/{name}"))
+        .await
+        .expect("synthetic role")
+}
+async fn denied(db: &PgPool, sql: &str) {
+    let result = sqlx::query(sql).execute(db).await;
+    let err = result.expect_err("unexpected authorization");
+    assert!(err
+        .as_database_error()
+        .is_some_and(|e| e.code().as_deref() == Some("42501")));
+}
+
+#[tokio::test]
+#[ignore = "dedicated loopback database; run serially"]
+async fn separate_service_and_delivery_roles() {
+    let db = empty_database().await;
+    // Same seven-table baseline as the candidate. Do not assume 0002 or administrator rights.
+    sqlx::raw_sql(include_str!("../migrations/0001_identity.sql"))
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0003_sync_mail.sql"))
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::raw_sql("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+        .execute(&db)
+        .await
+        .unwrap();
+    let login_grants="GRANT SELECT(id,email,nickname,password_hash,state,role,avatar_id),UPDATE(password_hash,last_login)
+ ON jkc_identity.accounts TO @role;
+ GRANT SELECT,INSERT,DELETE ON jkc_identity.sessions TO @role;
+ GRANT SELECT,INSERT(fund_code,account_id),DELETE ON jkc_identity.watchlist TO @role;
+ GRANT SELECT,INSERT(account_id,prefs),UPDATE(prefs) ON jkc_identity.settings TO @role;";
+    let candidate = isolated_role(&db, login_grants).await;
+    let public = configured_router(Some(candidate.clone()), Registration::Closed, None);
+    let original = addr();
+    let old_pw = random()[..9].to_owned();
+    let hash = bcrypt::hash(&old_pw, 4).unwrap();
+    let legacy: migration::LegacyUser = serde_json::from_value(json!({
+    "id":Uuid::new_v4(),"email":original,"nickname":"","role":"admin","status":"active",
+    "fund_favorites":[{"fund_code":"000001"}],"user_watchlist":[]
+    }))
+    .unwrap();
+    let mut tx = db.begin().await.unwrap();
+    migration::insert(&mut tx, &legacy, Some(&hash))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let account = api(
+        &public,
+        "POST",
+        "auth/login",
+        "",
+        json!({"email":original,"password":old_pw}),
+        200,
+    )
+    .await;
+    let t = token(&account);
+    let prefs = json!({"dark_mode":"dark","default_page":"lof","page_size":50,"show_suspended":true,"columns_config":null});
+    for _ in 0..2 {
+        api(&public, "PUT", "settings", t, prefs.clone(), 200).await;
+    }
+    assert!(api(&public, "GET", "settings", t, Value::Null, 200).await == prefs);
+    api(
+        &public,
+        "POST",
+        "watchlist",
+        t,
+        json!({"fund_code":"000002"}),
+        200,
+    )
+    .await;
+    api(&public, "DELETE", "watchlist/000002", t, Value::Null, 200).await;
+    assert_eq!(account["user"]["role"], "user");
+    assert_eq!(
+        api(&public, "GET", "watchlist", t, Value::Null, 200)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT password_hash LIKE '$argon2id$%' FROM jkc_identity.accounts WHERE id=$1"
+    )
+    .bind(legacy.id)
+    .fetch_one(&db)
+    .await
+    .unwrap());
+    let email = addr();
+    let credentials = json!({"email":email,"password":random()});
+    api(
+        &public,
+        "POST",
+        "auth/register",
+        "",
+        credentials.clone(),
+        403,
+    )
+    .await;
+    api(
+        &public,
+        "POST",
+        "auth/recover",
+        "",
+        json!({"email":original}),
+        503,
+    )
+    .await;
+    api(&public, "GET", "admin/users", t, Value::Null, 403).await;
+    api(&public, "GET", "auth/avatar", t, Value::Null, 503).await;
+    api(&public, "POST", "auth/logout", t, Value::Null, 200).await;
+    api(&public, "GET", "auth/me", t, Value::Null, 401).await;
+    let incorrect = configured_router(Some(candidate.clone()), Registration::Verify, None);
+    api(
+        &incorrect,
+        "POST",
+        "auth/register",
+        "",
+        credentials.clone(),
+        503,
+    )
+    .await;
+    let web=isolated_role(&db,&format!("{login_grants}
+ GRANT INSERT(id,email,password_hash,state) ON jkc_identity.accounts TO @role;
+ GRANT SELECT(email,digest,expires_at,requested_at),INSERT(email),UPDATE(requested_at,digest,expires_at,attempts,next_attempt),DELETE ON jkc_identity.enrollment TO @role;
+ GRANT SELECT(account_id,digest,expires_at,requested_at),INSERT(account_id),UPDATE(requested_at,digest,expires_at,attempts,next_attempt),DELETE ON jkc_identity.recovery TO @role;")).await;
+    let mail=isolated_role(&db,"GRANT SELECT(id,email,state) ON jkc_identity.accounts TO @role;
+ GRANT SELECT,UPDATE(digest,expires_at,attempts,next_attempt) ON jkc_identity.enrollment,jkc_identity.recovery TO @role;").await;
+    for client in [&candidate, &web, &mail] {
+        denied(
+            client,
+            "SELECT source_revision FROM jkc_identity.legacy LIMIT 0",
+        )
+        .await;
+        denied(
+            client,
+            "UPDATE jkc_identity.accounts SET role='admin' WHERE false",
+        )
+        .await;
+        denied(
+            client,
+            "UPDATE jkc_identity.accounts SET state='active' WHERE false",
+        )
+        .await;
+        denied(client, "CREATE TABLE jkc_identity.disallowed(i integer)").await;
+    }
+    denied(
+        &candidate,
+        "INSERT INTO jkc_identity.accounts(id) SELECT NULL::uuid WHERE false",
+    )
+    .await;
+    denied(
+        &mail,
+        "SELECT password_hash FROM jkc_identity.accounts LIMIT 0",
+    )
+    .await;
+    denied(&mail, "SELECT digest FROM jkc_identity.sessions LIMIT 0").await;
+    denied(
+        &mail,
+        "SELECT fund_code FROM jkc_identity.watchlist LIMIT 0",
+    )
+    .await;
+    denied(
+        &mail,
+        "UPDATE jkc_identity.accounts SET password_hash=NULL WHERE false",
+    )
+    .await;
+    denied(&mail, "DELETE FROM jkc_identity.recovery WHERE false").await;
+    let app = configured_router(Some(web.clone()), Registration::Verify, None);
+    let sink = Sink::default();
+    api(&app, "POST", "auth/register", "", credentials.clone(), 200).await;
+    api(&app, "POST", "auth/login", "", credentials.clone(), 401).await;
+    assert_eq!(
+        cloud::dispatch_pending(&mail, &sink, true).await.unwrap(),
+        1
+    );
+    api(
+        &app,
+        "POST",
+        "auth/verify",
+        "",
+        json!({"token":sink.take(),"password":credentials["password"]}),
+        200,
+    )
+    .await;
+    let session = api(&app, "POST", "auth/login", "", credentials.clone(), 200).await;
+    api(
+        &app,
+        "POST",
+        "auth/recover",
+        "",
+        json!({"email":email}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        cloud::dispatch_pending(&mail, &sink, false).await.unwrap(),
+        1
+    );
+    let next = random();
+    api(
+        &app,
+        "POST",
+        "auth/reset",
+        "",
+        json!({"token":sink.take(),"password":next}),
+        200,
+    )
+    .await;
+    api(&app, "GET", "auth/me", token(&session), Value::Null, 401).await;
+    api(&app, "POST", "auth/login", "", credentials, 401).await;
+    api(
+        &app,
+        "POST",
+        "auth/login",
+        "",
+        json!({"email":email,"password":next}),
+        200,
+    )
+    .await;
+}

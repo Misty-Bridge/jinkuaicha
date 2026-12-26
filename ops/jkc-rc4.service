@@ -1,0 +1,37 @@
+[Unit]
+Description=JinKuaicha synthetic identity acceptance
+After=jkc-rc4-db.service
+BindsTo=jkc-rc4-db.service
+
+[Service]
+User=jkc_rc4
+Group=jkc_rc4
+WorkingDirectory=/opt/jkc-rc4/current
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=/run/jkc-rc4:/run/jkc-identity
+ExecStart=/opt/jkc-rc4/current/jkc-server
+Environment=JKC_BIND=127.0.0.1:18084
+Environment=JKC_SERVICE_MODE=identity
+Environment=JKC_ALLOW_REGISTRATION=0
+Environment="DATABASE_URL=postgresql://jkc_identity@localhost:55439/jkc_identity?host=/run/jkc-identity"
+TimeoutStopSec=30
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+CPUQuota=25%
+CPUWeight=10
+IOWeight=10
+MemoryHigh=96M
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=32

@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { z } from "zod";
-import { base, Failure, message, request, type Session } from "./api";
+import {
+  credentialsFor,
+  base,
+  Failure,
+  message,
+  request,
+  type Session,
+} from "./api";
 const profile = z.object({
   id: z.string(),
   nickname: z.string(),
@@ -8,14 +15,14 @@ const profile = z.object({
 });
 async function avatar(auth: Session, signal: AbortSignal, file?: File) {
   const response = await fetch(base + "auth/avatar", {
-    headers: { Authorization: "Bearer " + auth.token },
+    headers: credentialsFor(auth),
     method: file ? "PUT" : "GET",
     body: file,
     signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
     redirect: "error",
     cache: "no-store",
     mode: "same-origin",
-    credentials: "omit",
+    credentials: auth.session_id ? "same-origin" : "omit",
   });
   if (!response.ok) throw new Failure(response.status);
   if (file) {
@@ -166,6 +173,32 @@ export function Management({
     [busy, wait] = useState(false),
     [status, say] = useState("");
   const [chosen, choose] = useState<{ person: Person; action: AdminAction }>();
+  const [metric, report] = useState("");
+  async function monitor() {
+    wait(true);
+    report("");
+    try {
+      const { data } = await request("admin/monitor", { auth });
+      const { database } = z
+        .object({
+          database: z.object({
+            connections: z.number().int().nonnegative(),
+            idle: z.number().int().nonnegative(),
+          }),
+        })
+        .parse(data);
+      report("数据库连接 " + database.connections + "，空闲 " + database.idle);
+    } catch (e) {
+      report(
+        e instanceof Failure && [403, 401].includes(e.status)
+          ? "当前无权查看监控"
+          : "监控暂不可用",
+      );
+      if (e instanceof Failure && e.status === 401) fail(e, auth);
+    } finally {
+      wait(false);
+    }
+  }
   async function load(stack: string[]) {
     wait(true);
     say("");
@@ -193,6 +226,10 @@ export function Management({
       }}
     >
       <summary>账号管理</summary>
+      <button disabled={busy} onClick={monitor}>
+        查询连接状态
+      </button>
+      <p role="status">{metric}</p>
       {!chosen &&
         page.map((p) => (
           <div className="rule" key={p.id}>

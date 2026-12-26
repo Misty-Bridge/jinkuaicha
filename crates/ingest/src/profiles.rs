@@ -3,7 +3,7 @@ use crate::{
     vendor::{Fault, Result},
     Job,
 };
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,19 +75,61 @@ fn holdings(raw: &str, day: NaiveDate) -> Result<Value> {
         .0
         .replace("\\\"", "\"");
     let doc = Html::parse_fragment(&fragment);
-    let heading = doc.root_element().text().collect::<String>();
-    let (year, q) = heading
+    let header = fragment.split_once("<table").ok_or(Fault::Invalid)?.0;
+    let heading = Html::parse_fragment(header)
+        .root_element()
+        .text()
+        .collect::<String>();
+
+    let periods: BTreeSet<_> = heading
         .split('年')
         .zip(heading.split('年').skip(1))
-        .find_map(|(y, r)| {
+        .filter_map(|(y, r)| {
             let yr = y.get(y.len().checked_sub(4)?..)?.parse::<i32>().ok()?;
             let quarter = r.chars().next()?.to_digit(10)?;
             (r.chars().skip(1).take(2).collect::<String>() == "季度" && (1..=4).contains(&quarter))
                 .then_some((yr, quarter))
         })
-        .ok_or(Fault::Invalid)?;
-    let date = NaiveDate::from_ymd_opt(year, q * 3, if q == 1 || q == 4 { 31 } else { 30 })
-        .ok_or(Fault::Invalid)?;
+        .collect();
+    if periods.len() != 1 {
+        return Err(Fault::Unverified);
+    }
+    let &(year, q) = periods.first().ok_or(Fault::Unverified)?;
+    // A quarter is a cross-check only. Never manufacture a date from its label.
+    let mut explicit = BTreeSet::new();
+    for marker in [
+        "截止至",
+        "截至日期",
+        "报告期末",
+        "报告日期",
+        "持仓截止日",
+        "截止日期",
+    ] {
+        for tail in heading.split(marker).skip(1) {
+            let t = tail.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：'));
+            let raw: String = t
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '年' | '月' | '日'))
+                .collect();
+            let exact = NaiveDate::parse_from_str(&raw, "%Y-%m-%d")
+                .or_else(|_| NaiveDate::parse_from_str(&raw, "%Y年%m月%d日"))
+                .map_err(|_| Fault::Unverified)?;
+            explicit.insert(exact);
+        }
+    }
+    if explicit.len() != 1 {
+        return Err(Fault::Unverified);
+    }
+    let date = *explicit.first().ok_or(Fault::Unverified)?;
+    if date.year() != year
+        || date.month() != q * 3
+        || !matches!(
+            (date.month(), date.day()),
+            (3, 31) | (6, 30) | (9, 30) | (12, 31)
+        )
+    {
+        return Err(Fault::Unverified);
+    }
     if date > day || (day - date).num_days() > 200 {
         return Err(Fault::Stale);
     }

@@ -67,3 +67,112 @@ cargo test -p jkc-ingest -- --include-ignored
 ingest_health 记录每个 job 和 scope 的最新 slot、status、checked_at。状态包括 running、ok、blocked、transport_error、stale、invalid、database_error、timeout；slot 总状态另有 calendar_missing、failed。只有 ingest_task 行表示任务已提交。工作进程意外中止或数据库不可达时健康记录可能滞后，巡检应同时检查时钟。无生产凭据、样本、URL 参数或返回体写入状态表。
 
 开发测试使用 cfg(test) 强制仅回环的 Axum 模拟服务，测试中不开放任何供应商。cargo test --locked --offline -p jkc-ingest -- --include-ignored 需要 02 的本机隔离 PG 与已缓存依赖。mock::http_to_postgres 为每次执行创建独立临时 schema，成功后只释放该 schema。
+
+## 01 单批维护手册
+
+不注册服务或计划任务。仅接收合成数据或经授权的脱敏公开格式文件，不读取环境中的生产数据库 URL。命令指向已编译的 jkc-ingest。所有文件限 UTF-8、常规非符号链接、1 MiB，示例见 batch.sample.json。
+
+1. 执行 jkc-ingest --check-batch batch.sample.json。只做内存格式、上限、标的与字段校验，不访问数据库、供应商或文件所指向的地址。只有 apply 阶段校验已有数据冲突。
+2. 推荐验收命令为 cargo test --offline --locked -p jkc-ingest --lib isolated_maintenance -- --ignored。在 02 的隔离库创建独立测试 schema，包含故意冲突、事务回滚、重复补录、旧映射、境外拒绝和失败回放。测试成功时只清理本次创建的临时 schema。
+3. 仅在已准备好 04 空库表和 07 schema.sql 的专用隔离库执行 jkc-ingest --apply-batch FILE。地址固定为 127.0.0.1:55432/jkc_ingest，SQL 事务再次核对库名、地址与端口，不支持通过参数更改。正式库和真实账号绝不能作为目标。单进程、单连接、无 SQL 并行、work_mem 4 MiB（每个排序或哈希操作）、锁等候 1 秒、语句 10 秒、批次 30 秒。整批持有事务级咨询锁 707；按日历、名单、持仓、历史顺序写入。仅影响价格或名单时刷新一次物化视图，刷新会加锁。任一项冲突或超时则该事务不提交。退出码 0 代表提交成功，committed_changes 为数据变动行数，不含视图和调度台账。
+4. Ctrl+C 或 Unix SIGTERM 可停止。未提交的事务由 SQLx 回滚，若信号与 COMMIT 同时发生，须重跑完全相同的输入核对，不能因进程被打断就推断未提交。重复补缺不多写。不要在其他验收进程正使用该库时写入不同的基金名单。
+5. jkc-ingest --recover-slot FILE 仅修复过去 24 小时内、精确匹配 ingest_failure(job,scope,slot) 的一个失败任务，不扫描供应商或批量补跑。输入为 JSON 对象，job 取 quote、nav、bar 或 archive，codes 是原有代码数组，frame 是原始时间片对象，格式见 synthetic.json 的单个元素。归档使用北京时间 08:30:00、数据数组为空。日历与原任务规则再次验证，已有成功回执则跳过。成功回执、写入和 resolved_at 同一事务。明细历史冲突或超过恢复窗口应按授权批次补缺。未触发、无记录的任务不会推断成失败。估值及 F10 的失败只记状态，不支持历史复算。
+
+### 维护输入与范围
+
+- as_of 取样本截至日。calendar 是不缺日的升序自然日序列，最多 366 天，周末不可设开市，完整年度校验开市数 200 至 260。可包含未来公告，已有日期不自动改写，禁止据工作日规则填假日。
+- listings 为标准化增量，最多 50 个沪深场内代码，指定 code、name，可选 category、fund_type。授权深市分类支持 LOF、ETF、不动产基金，沪市已有资料按名称 LOF、REIT、ETF 优先，其次代码段。已知货币基金、场外代码或冲突整批拒绝。不猜测退市，不覆盖已有精确名称和类别。fund_code_list 更新最后见到日期，fund_category 为采集范围，fund_info 提供首页名称。已有多重分类保留。未授权时不调用交易所名单接口、东财 push2 或代码段扫描。
+- portfolios 是按 fund_code、report_date 分组的完整旧持仓快照，每份最多十项，映射到 asset_master 和 fund_asset_map，weight 为百分数。映射仅作风险检查。最新映射晚于可信报告日、同季度成分或权重冲突时停止估算。映射日期不允许填补报告日。缺少海外行情时，QDII、境外市场、未支持的指数、市场与代码不符、冲突映射均停止发布，状态为 unsupported_asset 或 invalid。不以沪深指数代替境外报价。单个标的不支持会阻止该组估值发布，建议按资产市场分开名单。
+- history 为已确认日线，最多 500 条，使用元、手、百分数和实际 nav_date。只对显式开市且已归类的基金补缺；拒绝不一致的 OHLC、成交额、交易量、同日净值与未来净值。允许以实际同日净值替换日期更早的沿用值。收益率按同批与库内较新的可用前收计算，不批量重写其他日期。整个批次跨表最多 50 只基金。
+- 旧公开格式可直接作为 listings 的单项。深市只选 sys_key、jjlb、jjjcurl，提供已解码的 code、name 参数；沪市只选 f12、f14，按旧名单契约限 501/502/506 及 508 段。嵌入链接只解析字符串，不访问网络。沪市 ETF 需单独获授权的标准化清单。文件任务缺失或时点不合也会记入 ingest_failure。无自动批量追补。
+
+## PG14 peer 整轮单次发布
+
+供 01 在独立候选环境复核。此入口只接收已获授权的本地输入，不读取 HTTP 模式配置、不自动联系供应商、不启动调度或后台服务。现有 --serve 的远程数据库校验仍为 VerifyFull，没有把它改成可降级的明文连接。
+
+### 部署前提
+
+1. 仅 Linux PG14，固定私有 socket 目录 /run/jkc-identity、编号 55439，数据库 jkc_market。操作系统和 PG 登录角色必须同名 jkc_ingest。只允许 HBA 中该专库与该账号对应的 local peer，不能沿用用户应用或迁移账号。由 01 核验目录、socket 所有者与权限、HBA 匹配及拒绝路径。客户端不自行修改认证文件，不接受连接串、备用地址或 PG* 变量。管理员应在启动前清空数据库环境设置并禁止 TCP。客户端能确认 Unix 连接与同名账号，实际 peer 规则仍要在集群侧检查。
+2. 管理员独立配置专库，剥离 PUBLIC 的 CONNECT、TEMP 及 public 建表权限，仅给写入角色 CONNECT、public USAGE 及 socket 所需系统组权限。角色 NOINHERIT、无其它 PG 角色成员关系、无对象所有权、无建库建角色及管理权限，CONNECTION LIMIT 1。行情读者是另一个只读账号，库内不应有用户或旧业务表。不要给应用账号临时提权。
+3. 由审核过的 NOLOGIN、非超级用户 DDL 所有者在专库准备 04 的市场表和视图、07 的 schema.sql 与 peer.sql。最后一个脚本要求当前角色拥有 fund_snapshot 且具有在专库建 schema 的权限。PG14 由该角色持有受限刷新函数，固定视图，固定 search_path，PUBLIC 不得执行。jkc_ingest 只能维护 ingest_point、fund_daily、fund_fee、追加整轮回执、执行该刷新函数，名单和日历只读。授权 SQL 只适用于干净专库，不会自动清掉已有越权 ACL。部署前检查运行角色不能访问身份或旧库，不能拥有临时对象权限。不得在旧实例运行。
+4. 开关为 JKC_INGEST_PEER=1 且计划 enabled=true，命令 jkc-ingest --peer-once PLAN。下例禁用，仅说明文件格式。
+
+~~~json
+{
+  "enabled": false,
+  "job": "nav",
+  "slot": "2026-06-12T22:00:00",
+  "expected_count": 2176,
+  "inbox": "/srv/jkc-market/approved"
+}
+~~~
+
+slot 为上海本地时间，必须是精确的五分钟边界。用实际日历和名单生成本次计划，禁止照抄样例日期。expected_count 必须与 fund_info 和 fund_category 联查的 LOF、ETF 非货币基金去重数一致，范围 1 至 2200。计划仅限普通文件，最大 16 KiB。目录应由上游只读交付，worker 不得修改输入。按代码升序，每 50 只一组，最后一组可少于 50。命名为 YYYYMMDDHHmm-任务名-四位组号.json，组号从 0000 开始，单文件最大 1 MiB。内容为 synthetic.json 的单个时间片对象。各片的 at 带时区偏移且须在本片内，原始代码必须与名单分组逐项对应。若来源与输入口径发生变化需重新对账。
+
+| 计划 job | 文件任务名 | 旧时点及接收条件 |
+| --- | --- | --- |
+| quote | qt | 交易日每五分钟，片龄小于 300 秒，源行情年龄小于 360 秒。午休及盘后无新报价时不得伪造新时间。 |
+| nav | lsjz | 每天偶数整点，片龄小于两小时，仅取每只第一条有效确认净值。过旧或回退整轮拒绝。 |
+| bar | day | 交易日 20:30 起两小时内，已解码的 day 仅取当日行。历史修复独立审核。 |
+| archive | 无 | 自然次日 08:30 起两小时内，昨日历明确交易且有日线或当日收盘来源、可用净值才提交。无需 inbox。 |
+
+### 原子性与容量
+
+单个进程单连接，串行处理输入，先完成全量覆盖校验，再进入 REPEATABLE READ 事务，获取咨询锁 707，重新核对名单。每 50 条一次参数化写入，所有组、净值归位、必要的物化视图刷新和整轮回执 jkc_publish.rounds 一起提交。任意一组冲突导致全部回滚。实时价格直接由 ingest_point 消费，净值与归档刷新 fund_snapshot。相同 job 和 slot 一次发布，重复执行不覆盖。每条语句 20 秒、锁等待 1 秒、事务空闲 15 秒、work_mem 每操作 4 MiB、无并行查询、总预算 60 秒。PgConnection 从名单查询前持有至事务结束，elapsed_ms 含连接建立和关闭。物化视图刷新会阻塞并发读，需在目标库按实际访问量评估。Ctrl+C 或 SIGTERM 可退出。若中断点接近 COMMIT，只按专库回执核验；同一时间片材料必须保持不变。
+
+本机合成测试命令为 cargo test --offline --locked -p jkc-ingest --lib peer::tests -- --include-ignored --nocapture。PG17 测试需要 02 隔离回环库中没有同名 jkc_publish schema，测试成功后仅释放自己创建的命名空间。另已在本机 Linux 独立 PG14.25、tmpfs、仅 peer、fsync=on 实跑 release，2200 只和 2176 只各 44 组。最后一只发生时间冲突时旧快照完整、回执零，正常发布后同片重放无变化。结果与资源数字见工作根 07.md。上述为合成库测试，不包含真实供应商、网络、生产历史表及业务并发。
+
+### 不能直接开放的作业
+
+- 这里的 2176 是旧基线。实际应先核对名单、货币基金过滤、多归属、日历完整度以及供应商原始覆盖。旧版每周一 08:30 的深沪发现、退市清理及日历延伸需独立授权资料，本入口不会扫描市场。
+- 腾讯 qt 的理论分组数是 44。逐只 lsjz、日线、F10 等按现有单任务 250 毫秒间隔，2176 只仅相邻请求间隔约 544 秒，还不含网络耗时。不能把该负载塞入 60 秒发布事务，也不能据合成耗时提高并发。当前没有获准的全量输入交付与真实服务限额验收。HTTP 入口与 peer 入口严格分离，未授权时不得启用或通过其他来源替代。
+- 工作日 09:00 资料与费率、周六 08:00 持仓、09:25 至 23:00 的估值和 16:00 收盘估算归档均未在 peer 入口开放。缺境外报价、未知标的、旧报告、历史日线与估值切片不足时不得推断可靠估值。不得以新时间重放旧报价。未配置主机定时器、供应商访问、生产库、报警或线上写入。
+
+## 持仓来源和任务检查
+
+- 新库先准备 04 市场表，再由 DDL 所有者应用本目录 schema.sql。已有隔离新库也要重新应用。该脚本不自动认领旧持仓。--serve 的 holdings 任务需要读写 ingest_holding_evidence，estimate 只需读该表。不要向 peer 入口扩大授权。
+- F10 首张表前必须同时有唯一季度和明确的持仓截止日或报告日期，两者对应同一实际季末，日期不晚于当日且最多 200 天。只写同一事务核对过的 fund_holdings 与 f10_dated 凭据。旧季度换算、映射日期、公告日或程序当日都不能作为凭据。若合法页面没有精确日期，保持旧值并报错。当前未验证线上页面能否满足要求。
+- 官方原报告人工核验可由受控导入流程在同一事务写入持仓和 official_statement 凭据，含同一代码、季度、精确日期、完整前十持仓 JSON，并在变更时递增 revision。需另行保存原件和审核依据。目前没有自动导入或审批入口。不得用旧表自证。当前凭据不追认任何历史估值切片。新估算还须满足支持市场、完整报价、权重一致和净值时效等检查。unverified_holdings 表示缺少可信报告或发现更新的可疑映射。
+- 按需只读查询 ingest_watch 看最近任务及数据可见数量，ingest_freshness 看北京时间、交易日状态和近 360 秒行情与估值候选数，ingest_retention_inventory 看任务及失败记录数量和最早时间。冷启动也返回一行新鲜度。结合实际运行时段、启用任务和消费端过滤判断，收盘后零值可能正常。统计不能证明历史切片来源。没有自动抓取、报警或删除动作。
+- --serve 中断后尽力在 3 秒内标记运行中的任务，再给关闭连接池 3 秒。提交回执优先，重试成功关闭对应失败记录。数据库失联或强杀时可能留有 running，超过 90 秒的监视结果标作 stalled。恢复前核对同一任务、代码范围和时点的回执，禁止用新时刻重送旧行情。
+
+## 第七轮 · 估值切片与专库分片采集
+
+04 的 market/schema.sql 新增 fund_est_evidence 和 fund_est_verified。先准备该契约再应用本目录 schema.sql 和 peer.sql。旧库不得套用这些脚本。--serve 估值需要读 fund_est_verified、向 fund_est_evidence 写入所需的 INSERT 及对 fund_est_nav 的 INSERT/SELECT，禁止以 UPDATE 追加旧凭据。peer 入口继续不做估值。
+
+估算仅将新 INSERT RETURNING 的整行切片写入凭据，持仓来源、季度、日期、持仓 JSON、修订号与估值同事务。inputs 中 base、pairs、index_change 依次传给 jkc_market::math::estimate。weights 和 index 保存对应行情标识，observed_beijing 保存逐项观测时间，nav_date 标记基准净值日期，model 标记计算版本。复验时还需核对贡献、覆盖率、持仓及同一主键的完整 slice。凭据是受控写入记录，不是供应商签章。旧切片补持仓、补报告日均不能生成切片凭据。消费端和采集新鲜度检查统一使用 04 的 fund_est_verified。
+
+### 仅在另行获准后使用 --peer-fetch
+
+一次进程只处理一份计划。必须在既有专用 peer 环境显式开启 JKC_INGEST_ENABLED、JKC_INGEST_PEER、JKC_INGEST_HTTP 三个开关，值均为 1。无守护、无自动排期、无自建库、无任意 URL，--peer-once 仍仅读文件。输入形状如下，历史时间故意失效。
+
+    {"plan":{"enabled":true,"job":"quote","slot":"2026-06-12T10:00:00","expected_count":2176},"request_timeout_secs":5,"retries":1}
+
+部署方先核对独立库清单数量及有效日历。所有时刻为北京时间。quote 和 bar 必须开市日，nav 沿用偶数整点且日历必须有记录。每轮名单重读两次，单连接，采集期间没有发布事务。单请求 1–15 秒，串行，仅传输错误或无 Retry-After 的服务端错误可原请求重试 0–2 次，退避 5/10 秒。拒绝、重定向、Retry-After 会终止本轮并记录 blocked，后续同任务被拦下，须由运维按供应商条件复核，不得重启绕过。强杀遗留 running 也须核对。相同时点不会重发。缺席、重复、错误交易所、无效值、过期、全量名单不符都停止发布，暂存仅在内存，失败后下一合法时点重采。旧口径中有完整当日报价且成交量为零按停牌展示，缺报价不能据此推断停牌。停牌长期缺席会持续拦住整轮，需独立授权状态源后再设计豁免。
+
+| 任务 | 源与单次范围 | 允许的外部单次计划 | 从计划时点起的总预算 |
+|---|---|---|---|
+| quote | 腾讯 qt，50 只一组，组间 1 秒 | 09:30–11:30 和 13:00–15:00 每五分钟边界 | 270 秒，提交前每只严格小于 360 秒 |
+| nav | 东方财富 lsjz，逐只，间隔 250 ms | 00、02、04、06、16、18、22 整点 | 3300 秒 |
+| nav | 同上 | 08、12、20 整点 | 1500 秒，给归档、开市、日线留间隔 |
+| bar | 腾讯 fqkline，逐只，间隔 250 ms，仅当天 | 20:30 | 5100 秒，21:55 前结束 |
+
+10、14 时净值与盘中行情争用唯一连接，当前入口不接收这两个时点。08:30 归档仍用 --peer-once。先取全量，再一次事务以 50 为组写入，复核日历和名单，必要时仅刷新一次快照。发布最多 60 秒且不超过本轮剩余窗口。净值和日线请求返回时间存 received_at，逻辑时点单独用于去重。2176 只行情共 44 批，间隔至少 43 秒。净值和日线各需 2176 次，至少等待 543.75 秒。若预留 60 秒发布、无重试和其他开销，平均单次响应上限分别约为 3.80 秒、1.24 秒、0.41 秒、2.07 秒。超出即无法保证全量，不能以提并发、借下一时段、换源或省略缺失代码解决。
+
+### 只读运维和回退
+
+- ingest_failure_streak 按任务及范围计自最近成功后的失败时点，三次及以上 needs_attention。重试不重复计数，running 不计入。ingest_download_inventory 汇总最早、最新、请求、重试与采集数量。按 job、slot 查询 ingest_download 可核对状态和预期数量。collected 只是内存校验通过数，发布应核对 jkc_publish.rounds。未进入 claim 的日历、权限、名单错误须查调用方退出码。没有自动告警。
+- 老系统 job_log 若由 01 另有只读授权，可独立执行以下汇总，不能在新库创建旧表或导入原始日志。只报保留跨度与状态，不读 detail，不推断清理策略。查询失败时不放宽预算。
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout='2s';
+SET LOCAL lock_timeout='500ms';
+SELECT status, count(*) AS records, min(started_at) AS oldest,
+       max(started_at) AS newest, max(started_at)-min(started_at) AS retained_span,
+       count(*) FILTER (WHERE finished_at IS NULL) AS unfinished
+FROM job_log GROUP BY status;
+ROLLBACK;
+```
+
+- 获批灰度顺序为独立小名单专库、全量影子专库、读侧小流量。每阶段核验授权和供应商额度、完整率、时效、失败计数、连接占用及物化视图锁等待，禁止修改主库名单拼小批。不得让影子与原采集叠加超额。任何门槛未达到即停止调用，撤掉 HTTP 开关，检查最后一次回执，读侧切回之前核实的来源。取消时事务回滚，若提交返回不确定先查回执。已发布不自动反向写库。没有更改定时器、日志保留或回放窗口。

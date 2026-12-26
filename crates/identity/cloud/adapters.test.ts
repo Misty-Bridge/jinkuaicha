@@ -49,3 +49,59 @@ test("official clients accept injected temporary providers without outbound I/O"
     async getCredential(){return {accessKeyId:"",accessKeySecret:"",securityToken:""};}
   }}}));
 });
+test("official SDK request construction stops at transport",async()=>{
+  const provider={async getCredential(){
+    return {accessKeyId:randomUUID(),accessKeySecret:randomUUID(),securityToken:randomUUID()};
+  }};
+  const clients=await sdkClients({
+    mail:{sender:"sender@example.invalid",regionId:"cn-hangzhou",provider},
+    storage:{region:"oss-cn-beijing",bucket:"synthetic-bucket",provider}
+  });
+  const mail=clients.mail!.client as any;
+  const storage=clients.storage as any;
+  let calls=0;
+  mail.callApi=async(params:any,req:any)=>{
+    assert.ok(params.action==="SingleSendMail" && params.method==="POST" && params.protocol==="HTTPS");
+    assert.ok(req.body.ToAddress==="target@example.invalid" && req.body.AddressType===1);
+    assert.ok(req.body.TextBody && !req.body.BccAddress);
+    calls++;
+    return {statusCode:200,body:{}};
+  };
+  const png=Buffer.from([137,80,78,71,13,10,26,10]);
+  storage.request=async(params:any)=>{
+    assert.ok(params.object.startsWith("avatars/"));
+    if(params.method==="PUT")assert.ok(params.headers["x-oss-object-acl"]==="private");
+    else assert.ok(params.method==="GET" && params.headers.Range==="bytes=0-2097152");
+    calls++;
+    return {res:{status:200},data:png};
+  };
+  for(const kind of ["verify","reset"]){
+    const message=Buffer.from(JSON.stringify({to:"target@example.invalid",token:randomBytes(32).toString("hex"),kind}));
+    await handle(clients,"POST","/mail",message);
+  }
+  const path="/avatar/"+randomUUID()+"/"+randomUUID();
+  await handle(clients,"PUT",path,png);
+  await handle(clients,"GET",path,Buffer.alloc(0));
+  assert.equal(calls,4);
+});
+
+import {service,temporaryProvider} from "./start.ts";
+
+test("foreground adapter rejects missing/ambiguous activation and stale service grants",async()=>{
+  assert.throws(()=>service([]));
+  assert.throws(()=>service(["--enable","mail"]));
+  assert.throws(()=>service(["--enable","mail"],"avatars"));
+  assert.equal(service(["--enable","mail"],"mail"),"mail");
+  let now=Date.now();
+  const grant={service:"mail",expiresAt:new Date(now+120000).toISOString(),
+      accessKeyId:randomUUID(),accessKeySecret:randomUUID(),securityToken:randomUUID()};
+  assert.throws(()=>temporaryProvider(grant,"avatars"));
+  for(const delta of [-1,60000,3600001]){
+    assert.throws(()=>temporaryProvider({...grant,expiresAt:new Date(now+delta).toISOString()},"mail",()=>now));
+  }
+  const provider=temporaryProvider(grant,"mail",()=>now);
+  assert.ok(provider.valid());
+  now+=60001;
+  assert.ok(!provider.valid());
+  await assert.rejects(provider.getCredential());
+});

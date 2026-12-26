@@ -1,0 +1,32 @@
+[Unit]
+Description=JinKuaicha synthetic acceptance PostgreSQL 14
+After=local-fs.target
+
+[Service]
+Type=notify
+User=jkc_rc4pg
+Group=jkc_rc4pg
+RuntimeDirectory=jkc-rc4
+RuntimeDirectoryMode=0750
+ExecStart=/usr/lib/postgresql/14/bin/postgres -D /var/lib/jkc-rc4/data
+KillSignal=SIGINT
+TimeoutStopSec=60
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/jkc-rc4/data
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+CPUQuota=20%
+CPUWeight=10
+IOWeight=10
+MemoryHigh=80M
+MemoryMax=112M
+MemorySwapMax=0
+TasksMax=32

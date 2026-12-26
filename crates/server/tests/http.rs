@@ -115,6 +115,7 @@ async fn preflight_and_actual_use_exact_origin() {
 }
 
 #[tokio::test]
+#[cfg(feature = "market")]
 async fn modules_are_mounted_without_test_fixtures() {
     assert_eq!(request("GET", "/api/v1/funds", 503).await["code"], 503);
     assert_eq!(
@@ -135,6 +136,7 @@ async fn modules_are_mounted_without_test_fixtures() {
 
 #[tokio::test]
 #[ignore = "requires a private loopback jkc_server database on port 55432"]
+#[cfg(feature = "market")]
 async fn local_database_and_both_modules() {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
     let opts = PgConnectOptions::new_without_pgpass()
@@ -171,4 +173,71 @@ async fn local_database_and_both_modules() {
         }
     }
     pool.close().await;
+}
+
+#[tokio::test]
+async fn isolated_modes_exclude_other_domains() {
+    use jkc_server::{mode_router, Mode};
+    let app = mode_router(None, None, Mode::Identity).unwrap();
+    for (method, path, status) in [
+        ("GET", "/api/v1/funds", 404),
+        ("GET", "/api/v1/admin/users", 404),
+        ("POST", "/api/v1/auth/register", 404),
+        ("POST", "/api/v1/auth/close", 404),
+        ("PATCH", "/api/v1/auth/me", 404),
+        ("POST", "/api/v1/auth/recover", 404),
+        ("GET", "/api/v1/auth/avatar", 404),
+        ("GET", "/api/v1/formulas", 404),
+        ("GET", "/api/v1/alerts", 404),
+        ("GET", "/api/v1/admin/monitor", 404),
+        ("GET", "/api/v1/auth/me", 503),
+        ("POST", "/api/v1/auth/login", 503),
+        ("GET", "/api/v1/settings", 503),
+        ("GET", "/api/v1/watchlist", 503),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{method} {path}");
+    }
+    #[cfg(feature = "market")]
+    {
+        let app = mode_router(None, None, Mode::Market).unwrap();
+        for path in [
+            "auth/me",
+            "admin/monitor",
+            "admin/users",
+            "formulas",
+            "alerts",
+            "settings",
+            "watchlist",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/{path}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 404, "{path}");
+        }
+    }
+    #[cfg(not(feature = "market"))]
+    {
+        assert_eq!(Mode::parse(None).unwrap(), Mode::Identity);
+        assert!(Mode::parse(Some("combined")).is_err());
+        assert!(Mode::parse(Some("market")).is_err());
+    }
+    assert!(Mode::parse(Some("typo")).is_err());
 }

@@ -189,6 +189,18 @@ function audit() {
       )
         flag("email-review");
     }
+    if (
+      /(?:^|[^a-z])(?:[A-Z]:[\\/]+(?:Documents and Settings|Users|开发)[\\/]|file:\/\/\/(?:[a-z]:|Users\/)|\/mnt\/[a-z]\/Users\/|\\\\[^\\\s]+\\Users\\)/i.test(
+        body,
+      )
+    )
+      flag("private-path-review");
+    if (
+      /github\.com\/[\w.-]+\/[\w.-]*lof-premium-tracker\b|\b(?:DATABASE_URL|ACCESS_KEY_SECRET|SECRET_ACCESS_KEY|SESSION_SECRET)\s*[:=]\s*["'][\w+\/.=-]{20,}["']|https?:\/\/[^\s"'<>]+[?&](?:token|access_key|signature)=[a-z0-9%_-]{12,}/i.test(
+        body,
+      )
+    )
+      flag("public-source-review");
     if (name.endsWith("package-lock.json")) {
       const lock = JSON.parse(body);
       for (const [key, v] of Object.entries<{

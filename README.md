@@ -24,7 +24,7 @@ npm --prefix web run dev
 
 ## 一条命令验证
 
-在独立目录准备 Rust 1.101.0、rustfmt、Node 24、npm 和 C/C++ 工具链。首次准备依赖时执行 `cargo fetch --locked` 和 `npm --prefix web ci --ignore-scripts --no-audit --no-fund`。缓存就绪后从根目录执行以下命令。每个工作树用自己的构建输出目录，避免旧模块缓存污染新仓。
+在独立目录准备 Rust 1.101.0、rustfmt、Node 24、npm 和 C/C++ 工具链。首次准备依赖时执行 `cargo fetch --locked` 、`cargo fetch --locked --manifest-path ops/smoke/Cargo.toml` 和 `npm --prefix web ci --ignore-scripts --no-audit --no-fund`。缓存就绪后从根目录执行以下命令。每个工作树用自己的构建输出目录，避免旧模块缓存污染新仓。
 
 ```sh
 node crates/server/tools/verify.ts
@@ -34,6 +34,10 @@ node crates/server/tools/verify.ts
 
 ## Windows 和 Linux 构建
 
-Windows x64 需要 Visual Studio C++ Build Tools 与 Windows SDK。可使用自己的 Rust stable MSVC 工具链。已有本机隔离工具链时在 PowerShell 执行 `. .\crates\server\rust-env.ps1`。Linux x86_64 原生使用 Ubuntu 22.04 和 build-essential。两者从根目录执行 `cargo build --release --locked -p jkc-server -p jkc-identity --bins`。Windows 交叉构建 Linux 的命令与 ELF 校验见 [运行说明](contracts/runtime.md)。
+Windows x64 需要 Visual Studio C++ Build Tools 与 Windows SDK。可使用自己的 Rust stable MSVC 工具链。已有本机隔离工具链时在 PowerShell 执行 `. .\crates\server\rust-env.ps1`。Linux x86_64 原生使用 Ubuntu 22.04 和 build-essential。两者从根目录执行 `cargo build --release --locked -p jkc-server -p jkc-identity --bins`。脚本按普通文本导出，Linux 用 `bash crates/server/tools/verify-linux.sh <目录> identity` 调用，不依赖可执行位。Windows 交叉构建 Linux 的命令与 ELF 校验见 [运行说明](contracts/runtime.md)。
 
 默认服务包含账号和行情。独立的 `--features operations` 和 `--features formula` 需要各模块专用表与业务验收，使用示例为 `cargo run --locked -p jkc-server --features operations,formula`。开关不会自动安装数据库表或开启管理写操作。
+
+## 隔离候选
+
+生产网页只使用同源接口，经 Pages 函数处理 HttpOnly 会话。身份服务以 `cargo build --release --locked -j1 -p jkc-server --no-default-features` 单独构建，行情实例显式选择 `JKC_SERVICE_MODE=market` 并单独配置只读库。迁入程序单独执行进程保护自检，写入演练需 0003 和指定列权限。独立 Rust 探针使用 `cargo test --locked --manifest-path ops/smoke/Cargo.toml`。详见 [单站回源与回退](contracts/origin.md)、[接口](contracts/api.md)、[运行与回退](contracts/runtime.md) 和 [权限清单](ops/rc4-review.md)。

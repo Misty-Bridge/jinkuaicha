@@ -27,6 +27,7 @@ use std::sync::Arc;
 struct App {
     pool: Option<PgPool>,
     registration: Registration,
+    queue_enabled: bool,
     avatars: Option<Arc<dyn PrivateAvatars>>,
 }
 impl App {
@@ -49,7 +50,12 @@ pub fn router(pool: Option<PgPool>) -> Router {
     } else {
         None
     };
-    configured_router(pool, mode, avatars)
+    assemble(
+        pool,
+        mode,
+        avatars,
+        std::env::var("JKC_MAIL_QUEUE").as_deref() == Ok("enabled"),
+    )
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Registration {
@@ -62,6 +68,14 @@ pub fn configured_router(
     pool: Option<PgPool>,
     registration: Registration,
     avatars: Option<Arc<dyn PrivateAvatars>>,
+) -> Router {
+    assemble(pool, registration, avatars, true)
+}
+fn assemble(
+    pool: Option<PgPool>,
+    registration: Registration,
+    avatars: Option<Arc<dyn PrivateAvatars>>,
+    queue_enabled: bool,
 ) -> Router {
     Router::new()
         .route("/api/v1/auth/register", post(register))
@@ -98,6 +112,7 @@ pub fn configured_router(
         .with_state(App {
             pool,
             registration,
+            queue_enabled,
             avatars,
         })
 }
@@ -226,13 +241,18 @@ async fn register(State(app): State<App>, body: Body<Credentials>) -> Reply {
     let c = input(body)?;
     let address = email(&c.email)?;
     if app.registration == Registration::Verify {
+        if !app.queue_enabled {
+            return Err(OFFLINE);
+        }
         if !(12..=128).contains(&c.password.chars().count()) {
             return Err(BAD);
         }
         sqlx::query("INSERT INTO jkc_identity.enrollment(email) SELECT $1::text WHERE NOT EXISTS(SELECT 1 FROM jkc_identity.accounts WHERE email=$1) ON CONFLICT(email) DO UPDATE SET requested_at=now(),digest=NULL,expires_at=NULL,attempts=0,next_attempt=now()
  WHERE jkc_identity.enrollment.requested_at<now()-interval '30 minutes' OR
  (jkc_identity.enrollment.expires_at IS NOT NULL AND jkc_identity.enrollment.expires_at<now() AND jkc_identity.enrollment.requested_at<now()-interval '1 minute')").bind(address).execute(db).await?;
-        return ok(json!({"accepted":true,"verification_required":true}));
+        return ok(
+            json!({"accepted":true,"verification_required":true,"delivery":"queued_or_ignored"}),
+        );
     }
     let hash = password_job(c.password, None).await?;
     let mut tx = db.begin().await?;
@@ -296,11 +316,14 @@ struct Reset {
 
 async fn recover(State(app): State<App>, body: Body<Recovery>) -> Reply {
     let db = app.db()?;
+    if !app.queue_enabled {
+        return Err(OFFLINE);
+    }
     let address = email(&input(body)?.email)?;
     sqlx::query("INSERT INTO jkc_identity.recovery(account_id) SELECT id FROM jkc_identity.accounts WHERE email=$1 AND state<>'banned' ON CONFLICT(account_id) DO UPDATE SET requested_at=now(),digest=NULL,expires_at=NULL,attempts=0,next_attempt=now()
  WHERE jkc_identity.recovery.requested_at<now()-interval '30 minutes' OR
  (jkc_identity.recovery.expires_at IS NOT NULL AND jkc_identity.recovery.expires_at<now() AND jkc_identity.recovery.requested_at<now()-interval '1 minute')").bind(address).execute(db).await?;
-    ok(json!({"accepted":true}))
+    ok(json!({"accepted":true,"delivery":"queued_or_ignored"}))
 }
 /// Trusted verifier only. Never expose through an HTTP handler or log the result.
 pub async fn verified_recovery(db: &PgPool, id: Uuid) -> Result<String, Failure> {
@@ -322,7 +345,20 @@ async fn reset(State(app): State<App>, body: Body<Reset>) -> Reply {
     .ok_or(AUTH)?;
     let hash = password_job(req.password, None).await?;
     let mut tx = db.begin().await?;
-    sqlx::query_scalar::<_,Uuid>("UPDATE jkc_identity.accounts SET password_hash=$1,state='active' WHERE id=$2 AND state<>'banned' RETURNING id").bind(hash).bind(id).fetch_optional(&mut *tx).await?.ok_or(AUTH)?;
+    // Active accounts need no permission to change state. Any pending
+    // activation also requires an independent verifier and explicit DB rights.
+    let changed = sqlx::query(
+        "UPDATE jkc_identity.accounts SET password_hash=$1 WHERE id=$2 AND state='active'",
+    )
+    .bind(&hash)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        sqlx::query_scalar::<_,Uuid>("UPDATE jkc_identity.accounts SET password_hash=$1,state='active' WHERE id=$2 AND state='pending' RETURNING id")
+          .bind(hash).bind(id).fetch_optional(&mut *tx).await?.ok_or(AUTH)?;
+    }
     sqlx::query_scalar::<_,Uuid>("DELETE FROM jkc_identity.recovery WHERE account_id=$1 AND digest=$2 AND expires_at>clock_timestamp() RETURNING account_id").bind(id).bind(key).fetch_optional(&mut *tx).await?.ok_or(AUTH)?;
     sqlx::query("DELETE FROM jkc_identity.sessions WHERE account_id=$1")
         .bind(id)

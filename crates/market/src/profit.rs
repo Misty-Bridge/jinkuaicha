@@ -74,9 +74,16 @@ pub(super) async fn profit(
     } else {
         "NULL::numeric"
     };
+    let halted = if sources.price {
+        "qt.suspended"
+    } else {
+        "NULL::boolean"
+    };
     let sql = format!(
         "SELECT jsonb_build_object('current',{price},'name',s.name,'nav',s.nav,'close',s.close,
-        'premium',s.premium_rate::text,'status',f.purchase_status,'limit',f.purchase_limit::text,
+        'premium',s.premium_rate::text,
+        'halted',coalesce({halted},(to_jsonb(s)->>'is_suspended')::boolean,to_jsonb(s)->>'suspension_status'='suspended',false),
+        'status',coalesce(f.purchase_status,to_jsonb(s)->>'purchase_status'),'redeem_status',f.redeem_status,'limit',f.purchase_limit::text,
         'purchase',f.purchase_fee_rate::text,'redeem',f.redemption_fee_rate::text)
         FROM fund_snapshot s {joins} LEFT JOIN fund_fee f ON f.code=s.code WHERE s.code=$1",
     );
@@ -88,17 +95,22 @@ pub(super) async fn profit(
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "fund not found"))?;
     let no = |reason: &str, limit: Option<i128>| {
         success(
-            json!({"code":code,"name":row["name"],"rate":0,"amount":0,"capital":0,
+            json!({"code":code,"available":false,"name":row["name"],"rate":0,"amount":0,"capital":0,
         "direction":if reason=="暂停申购"{reason}else{"不建议交易"},"reason":reason,
         "breakdown":{"purchase_limit":limit.map(money),"max_capital":money(max)}}),
         )
     };
     let nav = row["nav"].as_f64().filter(|x| *x > 0.);
-    let current = (m.feed)()
-        .quotes
-        .get(&code)
-        .and_then(|q| q.price)
-        .or(row["current"].as_f64());
+    let feed = (m.feed)();
+    let quote = feed.quotes.get(&code);
+    if quote
+        .and_then(|q| q.suspended)
+        .or(row["halted"].as_bool())
+        .unwrap_or(false)
+    {
+        return Ok(no("停牌，暂不测算", None));
+    }
+    let current = quote.and_then(|q| q.price).or(row["current"].as_f64());
     let premium = if current.is_some() {
         math::premium(current, nav)
             .map(|p| (p * 10000.).round_ties_even() as i128)
@@ -113,36 +125,48 @@ pub(super) async fn profit(
     else {
         return Ok(no("数据不足", None));
     };
-    if matches!(row["status"].as_str(), Some("暂停申购" | "suspended")) {
-        return Ok(no("暂停申购", Some(0)));
+    if pr == 0 {
+        return Ok(no("无折溢价", None));
     }
-    let limit = row["limit"]
-        .as_str()
-        .and_then(|s| fixed(s, 2))
-        .filter(|n| *n > 0);
-    let capital = max.min(limit.unwrap_or(max));
     let positive = pr > 0;
-    let (fee_key, default_fee, fee_name, side, direction, loss) = if positive {
+    let limit = if positive {
+        let amount = row["limit"].as_str().and_then(|s| fixed(s, 2));
+        if matches!(row["status"].as_str(), Some("暂停申购" | "suspended")) || amount == Some(0)
+        {
+            return Ok(no("暂停申购", Some(0)));
+        }
+        amount
+    } else {
+        if matches!(
+            row["redeem_status"].as_str(),
+            Some("暂停赎回" | "suspended")
+        ) {
+            return Ok(no("暂停赎回", None));
+        }
+        None
+    };
+    let capital = max.min(limit.unwrap_or(max));
+    let (fee_key, fee_name, side, direction, loss, missing) = if positive {
         (
             "purchase",
-            "0",
             "purchase_fee",
             "sell_commission",
             "溢价套利",
             "交易成本高于溢价收益",
+            "缺少有效申购费率",
         )
     } else {
         (
             "redeem",
-            "1.5",
             "redemption_fee",
             "buy_commission",
             "折价套利",
             "交易成本高于折价收益",
+            "缺少有效赎回费率",
         )
     };
-    let Some(fee) = fixed(row[fee_key].as_str().unwrap_or(default_fee), 4) else {
-        return Ok(no("数据不足", limit));
+    let Some(fee) = row[fee_key].as_str().and_then(|s| fixed(s, 4)) else {
+        return Ok(no(missing, limit));
     };
     const SCALE: i128 = 100_000_000;
     let raw = capital * commission;
@@ -164,7 +188,7 @@ pub(super) async fn profit(
     breakdown[format!("{side}_rate")] = json!(pct(half_even(actual, capital * 100)));
     breakdown[format!("{side}_amount")] = json!(money(half_even(actual, SCALE)));
     Ok(success(
-        json!({"code":code,"name":row["name"],"direction":direction,"capital":money(capital),
+        json!({"code":code,"available":true,"name":row["name"],"direction":direction,"capital":money(capital),
         "rate":pct(half_even(net,capital*100)),"amount":money(half_even(net,SCALE)),"breakdown":breakdown}),
     ))
 }

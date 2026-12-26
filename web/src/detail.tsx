@@ -8,6 +8,7 @@ const detail = fund.extend({
   purchase_fee_rate: n,
   redemption_fee_rate: n,
   redeem_status: z.string().nullish(),
+  report_date: z.string().nullish(),
   holding_quarter: z.string().nullish(),
   holdings: z
     .array(
@@ -158,7 +159,7 @@ function Profit({
   f: z.infer<typeof detail>;
   estimated: boolean;
 }) {
-  const [cap, setCap] = useState("10000"),
+  const [cap, setCap] = useState("1000"),
     [rate, setRate] = useState("1.5"),
     [min, setMin] = useState("5");
 
@@ -168,29 +169,26 @@ function Profit({
     wait(true);
     save("");
     try {
-      const query = new URLSearchParams({
-        max_capital: cap,
-        commission_rate: rate,
-        commission_min: min,
-      });
-      const { data } = await request("funds/" + f.code + "/profit?" + query);
+      const { data } = await request("funds/" + f.code + "/profit");
       const metric = z
         .object({
           code: z.literal(f.code),
           capital: z.number(),
           amount: z.number(),
           rate: z.number(),
-          reason: z.string().optional(),
+          available: z.boolean(),
+          reason: z.string().nullish(),
         })
         .parse(data);
       save(
-        metric.reason ??
-          "本金 " +
-            money(metric.capital) +
-            " · 预计差额 " +
-            money(metric.amount) +
-            " · " +
-            pct(metric.rate),
+        !metric.available
+          ? metric.reason || "当前条件不支持测算"
+          : "本金 " +
+              money(metric.capital) +
+              " · 预计差额 " +
+              money(metric.amount) +
+              " · " +
+              pct(metric.rate),
       );
     } catch (e) {
       save(message(e));
@@ -204,8 +202,10 @@ function Profit({
   const base = buy ? Math.min(+cap, f.purchase_limit ?? Infinity) : +cap;
   const unavailable =
     f.is_suspended ||
-    (buy && (f.can_purchase === false || base === 0)) ||
-    (!buy && f.redeem_status?.includes("暂停"));
+    (buy && (f.can_purchase === false || base <= 0)) ||
+    /暂停|关闭|禁止|suspend|closed/i.test(
+      (buy ? f.purchase_status : f.redeem_status) ?? "",
+    );
   const valid =
     cap &&
     rate &&
@@ -215,6 +215,8 @@ function Profit({
     +min >= 0 &&
     premium != null &&
     fee != null &&
+    fee >= 0 &&
+    premium !== 0 &&
     Number.isFinite(base);
   return (
     <details>
@@ -252,7 +254,11 @@ function Profit({
           </label>
         </fieldset>
       </div>
-      {!estimated && !unavailable ? (
+      {!estimated &&
+      !unavailable &&
+      +cap === 1000 &&
+      +rate === 1.5 &&
+      +min === 5 ? (
         <>
           <button
             className="primary"
@@ -263,7 +269,7 @@ function Profit({
           </button>
           <p role="status">{result}</p>
           <small>
-            服务端按快照或可用行情测算，缺申购费按 0%，缺赎回费按 1.5%。
+            默认参数按服务端可用行情测算，自定义输入仅在本机计算。停牌、交易受限或缺少对应费率时不测算。
           </small>
         </>
       ) : (
@@ -271,7 +277,7 @@ function Profit({
           {unavailable
             ? "交易受限，暂不测算"
             : valid
-              ? "预计差额 " +
+              ? "本机近似测算 · 预计差额 " +
                 money(
                   (base * (Math.abs(premium) - fee)) / 100 -
                     Math.max(+min, (base * +rate) / 10000),
@@ -307,7 +313,11 @@ export function Detail({
         if (item.code !== row.code) throw new Error();
         if (c.signal.aborted) return;
         set(item);
-        if (item.est_nav == null)
+        if (
+          item.est_nav == null &&
+          item.report_date &&
+          !/QDII/i.test(item.fund_type ?? "")
+        )
           request("funds/" + row.code + "/est_nav", { signal: c.signal })
             .then((r) => {
               const slice = z
@@ -353,6 +363,7 @@ export function Detail({
           三日均溢价: pct(f.avg_premium_3d),
           估算净值: decimal(f.est_nav, 4),
           估算时点: time(f.est_nav_time),
+          持仓报告日: info?.report_date ?? "未知，仅供参考",
           估算折溢价: pct(f.est_premium_rate),
           成交额: money(f.amount),
           申购: f.purchase_status ?? (f.can_purchase === false ? "暂停" : null),

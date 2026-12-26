@@ -2,26 +2,30 @@ use crate::{
     quote, valid,
     vendor::{Fault, Result, Vendor},
 };
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(sqlx::FromRow)]
 struct Basis {
+    revision: Option<i64>,
     code: String,
     name: String,
     fund_type: Option<String>,
     mapped: Option<Value>,
     mapped_date: Option<NaiveDate>,
     nav: f64,
+    nav_date: NaiveDate,
     index_code: Option<String>,
     report_date: Option<NaiveDate>,
     holdings: Option<Value>,
 }
 struct Portfolio {
+    revision: i64,
     code: String,
     nav: f64,
+    nav_date: NaiveDate,
     weights: Vec<(String, f64)>,
     index: Option<String>,
 }
@@ -32,9 +36,14 @@ pub(crate) async fn collect(
     codes: &[String],
     at: NaiveDateTime,
 ) -> Result<Value> {
-    let basis=sqlx::query_as::<_,Basis>("SELECT s.code,s.nav::float8,i.name,i.fund_type,i.index_code,h.report_date,h.holdings,
-            legacy.mapped_date, legacy.mapped
+    if codes.is_empty() {
+        return Err(Fault::Invalid);
+    }
+    let basis=sqlx::query_as::<_,Basis>("SELECT s.code,s.nav::float8,d.nav_date,i.name,i.fund_type,i.index_code,h.report_date,h.holdings,
+            proof.revision, legacy.mapped_date, legacy.mapped
         FROM fund_snapshot s JOIN fund_info i USING(code) LEFT JOIN fund_holdings h USING(code)
+        LEFT JOIN ingest_holding_evidence proof ON proof.code=h.code AND proof.quarter=h.quarter
+           AND proof.report_date=h.report_date AND proof.holdings=h.holdings
         JOIN fund_daily d ON d.code=s.code AND d.trade_date=s.trade_date
         LEFT JOIN LATERAL (
           SELECT m.report_date mapped_date,jsonb_agg(jsonb_build_object('code',m.asset_code,'pct',m.weight,'market',a.market)
@@ -44,7 +53,7 @@ pub(crate) async fn collect(
           GROUP BY m.report_date
         ) legacy ON true
         WHERE s.code=ANY($1) AND s.nav>0 AND d.nav_date BETWEEN $2::date-14 AND $2::date
-        AND coalesce((SELECT nav FROM fund_est_nav WHERE code=s.code AND trade_date=$2 ORDER BY snapshot_time LIMIT 1),s.nav)=s.nav")
+        AND coalesce((SELECT nav FROM fund_est_verified WHERE code=s.code AND trade_date=$2 ORDER BY snapshot_time LIMIT 1),s.nav)=s.nav")
         .bind(codes).bind(at.date()).fetch_all(pool).await?;
     if basis.len() != codes.len() {
         return Err(Fault::Stale);
@@ -53,7 +62,7 @@ pub(crate) async fn collect(
     let mut funds = Vec::new();
     let indices: BTreeMap<String, String> =
         serde_json::from_str(include_str!("indices.json")).map_err(|_| Fault::Invalid)?;
-    for mut b in basis {
+    for b in basis {
         let identity = format!(
             "{} {} {}",
             b.name,
@@ -70,6 +79,8 @@ pub(crate) async fn collect(
             "纳指",
             "港股",
             "恒生",
+            "恒指",
+            "中概",
             "香港",
             "美国",
             "美股",
@@ -88,6 +99,17 @@ pub(crate) async fn collect(
         {
             return Err(Fault::Unsupported);
         }
+        let revision = b.revision.ok_or(Fault::Unverified)?;
+        let date = b.report_date.ok_or(Fault::Unverified)?;
+        let source = b
+            .holdings
+            .as_ref()
+            .and_then(Value::as_array)
+            .filter(|v| !v.is_empty())
+            .ok_or(Fault::Unverified)?;
+        if !(0..=200).contains(&(at.date() - date).num_days()) {
+            return Err(Fault::Stale);
+        }
         if let Some(mapped) = b.mapped {
             // Any overseas leg blocks valuation even when absent from the F10 table.
             let rows = mapped.as_array().ok_or(Fault::Invalid)?;
@@ -96,42 +118,32 @@ pub(crate) async fn collect(
                 let market = r["market"].as_str().ok_or(Fault::Unsupported)?;
                 domestic(code, market)?;
             }
-            if b.mapped_date >= b.report_date {
-                if b.mapped_date == b.report_date {
-                    if let Some(source) = b
-                        .holdings
-                        .as_ref()
-                        .and_then(Value::as_array)
-                        .filter(|v| !v.is_empty())
-                    {
-                        if source.len() != rows.len()
-                            || !source.iter().all(|a| {
-                                rows.iter().any(|r| {
-                                    a["code"] == r["code"] && a["pct"].as_f64() == r["pct"].as_f64()
-                                })
-                            })
-                        {
-                            return Err(Fault::Invalid);
-                        }
-                    }
-                }
-                b.holdings = Some(mapped);
-                b.report_date = b.mapped_date;
+            // Legacy dates may be quarter-start-month dates or a fabricated default.
+            // They never grant eligibility or replace the independently dated positions.
+            let mapped_day = b.mapped_date.ok_or(Fault::Invalid)?;
+            if mapped_day > date {
+                return Err(Fault::Unverified);
+            }
+            if mapped_day.year() == date.year()
+                && mapped_day.quarter() == date.quarter()
+                && (rows.len() != source.len()
+                    || !source.iter().all(|p| {
+                        rows.iter().any(|r| {
+                            let code = r["code"].as_str().unwrap_or_default();
+                            let bare = code
+                                .strip_prefix("sh")
+                                .or_else(|| code.strip_prefix("sz"))
+                                .unwrap_or(code);
+                            p["code"] == bare && p["pct"].as_f64() == r["pct"].as_f64()
+                        })
+                    }))
+            {
+                return Err(Fault::Invalid);
             }
         }
         let mut weights = vec![];
-        if let Some(rows) = b
-            .holdings
-            .as_ref()
-            .and_then(Value::as_array)
-            .filter(|r| !r.is_empty())
         {
-            if !b
-                .report_date
-                .is_some_and(|d| (0..=200).contains(&(at.date() - d).num_days()))
-            {
-                return Err(Fault::Stale);
-            }
+            let rows = source;
             if rows.len() > 10 {
                 return Err(Fault::Unsupported);
             }
@@ -172,14 +184,17 @@ pub(crate) async fn collect(
             return Err(Fault::Invalid);
         }
         funds.push(Portfolio {
+            revision,
             code: b.code,
             nav: b.nav,
+            nav_date: b.nav_date,
             weights,
             index,
         });
     }
     let names: Vec<_> = symbols.into_iter().collect();
     let mut changes = BTreeMap::new();
+    let mut observed = BTreeMap::new();
     let lines = vendor.quotes(&names).await?;
     #[cfg(not(test))]
     let at = crate::worker::now();
@@ -192,6 +207,9 @@ pub(crate) async fn collect(
         let q = quote(&line, at).ok_or(Fault::Invalid)?;
         if (at - q.observed).num_seconds() >= 360 {
             return Err(Fault::Stale);
+        }
+        if observed.insert(sym.to_owned(), q.observed).is_some() {
+            return Err(Fault::Invalid);
         }
         changes.insert(
             sym.to_owned(),
@@ -208,7 +226,7 @@ pub(crate) async fn collect(
             .iter()
             .map(|(s, w)| (*w, changes.get(s).copied()))
             .collect();
-        let index = fund.index.and_then(|s| changes.get(&s).copied());
+        let index = fund.index.as_ref().and_then(|s| changes.get(s).copied());
         let e = jkc_market::math::estimate(fund.nav, &pairs, index)
             .filter(|e| e.meaningful() && e.nav > 0.)
             .ok_or(Fault::Invalid)?;
@@ -216,7 +234,16 @@ pub(crate) async fn collect(
             .iter()
             .map(|(w, p)| w * p.unwrap_or_default() / 100.)
             .sum();
-        out.push(json!({"code":fund.code,"nav":e.base,"est_nav":e.nav,"est_change_pct":e.change_pct,
+        let times: BTreeMap<_, _> = fund
+            .weights
+            .iter()
+            .map(|(s, _)| s)
+            .chain(fund.index.iter())
+            .map(|s| (s, observed[s]))
+            .collect();
+        let inputs = json!({"model":"jkc_market.estimate.v1","base":fund.nav,"nav_date":fund.nav_date,"weights":fund.weights,
+             "pairs":pairs,"index":fund.index,"index_change":index,"observed_beijing":times});
+        out.push(json!({"inputs":inputs,"revision":fund.revision,"code":fund.code,"nav":e.base,"est_nav":e.nav,"est_change_pct":e.change_pct,
             "coverage":e.coverage,"holdings_contrib":hc,"index_contrib":(100.-e.coverage)*index.unwrap_or_default()/100.}));
     }
     Ok(Value::Array(out))

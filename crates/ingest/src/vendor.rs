@@ -17,6 +17,7 @@ const MAX: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fault {
+    Unverified,
     Unsupported,
     Blocked,
     Transport,
@@ -27,6 +28,7 @@ pub(crate) enum Fault {
 impl Fault {
     pub fn tag(self) -> &'static str {
         match self {
+            Self::Unverified => "unverified_holdings",
             Self::Unsupported => "unsupported_asset",
             Self::Blocked => "blocked",
             Self::Transport => "transport_error",

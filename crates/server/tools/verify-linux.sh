@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "${1:?supply a release directory}"
-for bin in jkc-server jkc-transfer; do
+case "${2:-both}" in
+  both) bins=(jkc-server jkc-transfer) ;;
+  identity) bins=(jkc-server jkc-smoke) ;;
+  market) bins=(jkc-server) ;;
+  transfer) bins=(jkc-transfer) ;;
+  *) exit 2 ;;
+esac
+for bin in "${bins[@]}"; do
   test -x "$bin"
   readelf -h "$bin" | grep -E 'Class:|Machine:'
   readelf -h "$bin" | grep -q 'X86-64'
@@ -15,6 +22,14 @@ for bin in jkc-server jkc-transfer; do
   fi
   sha256sum "$bin"
 done
+if [[ ${2:-both} == transfer ]]; then
+  env -i ./jkc-transfer protection-check
+  exit
+fi
+if [[ ${2:-both} == identity ]]; then
+  printf '%s\n200\napplication/json' '{"status":"ok"}' | ./jkc-smoke readyz
+  if printf '%s\n200\napplication/json' '{"code":0,"data":{"status":"degraded","database":"error"}}' | ./jkc-smoke api/v1/health; then exit 1; fi
+fi
 # Launch only freshly built, trusted artifacts in a clean environment.
 tmp=$(mktemp)
 pid=
@@ -23,7 +38,11 @@ cleanup() {
   rm -f -- "$tmp"
 }
 trap cleanup EXIT
-env -i JKC_BIND=127.0.0.1:0 JKC_ALLOWED_ORIGINS=https://app.example.org ./jkc-server 2>"$tmp" &
+mode=()
+case "${2:-both}" in
+  market|identity) mode=("JKC_SERVICE_MODE=$2") ;;
+esac
+env -i "${mode[@]}" JKC_BIND=127.0.0.1:0 JKC_ALLOWED_ORIGINS=https://app.example.org ./jkc-server 2>"$tmp" &
 pid=$!
 for attempt in {1..60}; do
   if grep -q 'listening on' "$tmp"; then break; fi

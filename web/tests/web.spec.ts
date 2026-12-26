@@ -27,8 +27,13 @@ async function setup(page: Page, role = "user") {
       path = url.pathname.slice(8);
     const send = (data: unknown, meta?: unknown) =>
       route.fulfill({ json: { code: 0, data, meta } });
-    if (path === "funds") {
+    if (path === "funds" || path === "funds/query") {
       query = url.searchParams;
+      if (path === "funds/query") {
+        expect(url.search).toBe("");
+        expect(req.method()).toBe("POST");
+        query = new URLSearchParams(req.postDataJSON());
+      }
       if (fault === "html")
         return route.fulfill({
           status: 200,
@@ -40,17 +45,19 @@ async function setup(page: Page, role = "user") {
       return send(
         empty
           ? []
-          : [
-              fund,
-              {
-                ...fund,
-                code: "000002",
-                name: "合成跨境基金",
-                premium_rate: null,
-                est_premium_rate: null,
-                fund_type: "QDII",
-              },
-            ],
+          : path === "funds/query"
+            ? [fund]
+            : [
+                fund,
+                {
+                  ...fund,
+                  code: "000002",
+                  name: "合成跨境基金",
+                  premium_rate: null,
+                  est_premium_rate: null,
+                  fund_type: "QDII",
+                },
+              ],
         {
           total: empty ? 0 : 125,
           latest_trading_date: fund.trade_date,
@@ -272,6 +279,20 @@ test("弱网旧响应不覆盖新板块，静态协议可读", async ({ page }) 
   for (const name of ["privacy", "agreement"]) {
     await page.goto("/pages/" + name + ".html");
     await expect(page.getByRole("link", { name: /返回首页/ })).toBeVisible();
+    await expect(page.locator("body")).toContainText("请勿在帖内提交个人信息");
+    await expect(page.locator("body")).toContainText(
+      "涉及账号的事项须另行核实身份",
+    );
+    if (process.env.JKC_PUBLIC_FEEDBACK_URL === undefined)
+      await expect(
+        page.getByRole("link", { name: "打开公开反馈渠道" }),
+      ).toHaveAttribute(
+        "href",
+        "https://github.com/Misty-Bridge/jinkuaicha/issues",
+      );
+    await expect(page.locator("body")).toContainText(
+      /公开反馈渠道尚未开放|打开公开反馈渠道/,
+    );
     await axe(page);
   }
 });
@@ -370,7 +391,7 @@ test("PWA 只缓存静态资源，离线刷新可打开页面", async ({ browser
     await expect
       .poll(() =>
         page.evaluate(async () => {
-          const cache = await caches.open("jkc-web-static-v1");
+          const cache = await caches.open("jkc-web-static-v2");
           return (await cache.keys()).map((r) => new URL(r.url).pathname);
         }),
       )
@@ -383,7 +404,7 @@ test("PWA 只缓存静态资源，离线刷新可打开页面", async ({ browser
       );
     expect(
       await page.evaluate(async () => {
-        const cache = await caches.open("jkc-web-static-v1");
+        const cache = await caches.open("jkc-web-static-v2");
         return (await cache.keys()).some((r) => r.url.includes("/api/"));
       }),
     ).toBe(false);
@@ -511,4 +532,239 @@ test("首屏空搜索不会重置立即翻到的第二页", async ({ page }) => 
   await page.clock.fastForward(500);
   await expect(page.getByLabel("上一页")).toBeEnabled();
   expect(t.query().get("page")).toBe("2");
+});
+
+test("180 只自选按完整集合查询，不写请求地址或响应缓存", async ({ page }) => {
+  const codes = Array.from({ length: 180 }, (_, i) =>
+    String(i + 1).padStart(6, "0"),
+  );
+  await page.addInitScript(
+    (c) => localStorage.setItem("lof_favorites", JSON.stringify(c)),
+    codes,
+  );
+  await setup(page);
+  let count = 0;
+  await page.route("**/funds/query", (r) => {
+    const req = r.request(),
+      p = req.postDataJSON();
+    expect(req.method()).toBe("POST");
+    expect(new URL(req.url()).search).toBe("");
+    expect(req.headers().authorization).toBeUndefined();
+    expect(JSON.stringify(p.codes) === JSON.stringify(codes)).toBe(true);
+    expect(typeof p.size).toBe("number");
+    expect(typeof p.page).toBe("number");
+    const matches = codes.filter((c) => c.includes(p.search ?? ""));
+    if (p.order === "desc") matches.reverse();
+    count++;
+    return r.fulfill({
+      json: {
+        code: 0,
+        meta: {
+          total: matches.length,
+          kpi: {
+            premium_count: matches.length,
+            discount_count: 0,
+            flat_count: 0,
+            avg_premium_rate: 1,
+          },
+        },
+        data: matches
+          .slice((p.page - 1) * p.size, p.page * p.size)
+          .map((code) => ({ ...fund, code, name: "自选测试" + code })),
+      },
+    });
+  });
+  await page.getByRole("link", { name: "我的自选" }).click();
+  await expect(page.locator(".summary b")).toHaveText("180");
+  await expect(page.locator(".name").first()).toContainText("000180");
+  await page.getByText("折价优先").click();
+  await expect(page.locator(".name").first()).toContainText("000001");
+  await page.getByText("末页").click();
+  await expect(page.locator(".name")).toHaveCount(30);
+  await expect(page.locator(".name").first()).toContainText("000151");
+  await page.getByLabel("搜索基金").fill("000176");
+  await expect(page.locator(".name")).toHaveCount(1);
+  await expect(page.locator(".name").first()).toContainText("000176");
+  expect(count).toBeGreaterThanOrEqual(4);
+  expect(
+    await page.evaluate(async () => {
+      for (const name of await caches.keys())
+        if (
+          (await (await caches.open(name)).keys()).some((r) =>
+            r.url.includes("/api/"),
+          )
+        )
+          return true;
+      return false;
+    }),
+  ).toBe(false);
+});
+
+test("三个可选筛选、未提供费率与自定义测算隐私", async ({ page }) => {
+  const t = await setup(page);
+  const keys = ["show_suspended", "show_unpurchasable", "show_missing_premium"];
+  for (const key of keys) expect(t.query().has(key)).toBe(false);
+  await page.getByText("筛选", { exact: true }).click();
+  for (const key of keys) await page.locator('[name="' + key + '"]').check();
+  await page.getByRole("button", { name: "应用" }).click();
+  for (const key of keys)
+    await expect.poll(() => t.query().get(key)).toBe("true");
+  let calls = 0;
+  await page.route("**/funds/000001/profit**", async (r) => {
+    calls++;
+    expect(new URL(r.request().url()).search).toBe("");
+    await r.fulfill({
+      json: {
+        code: 0,
+        data: {
+          code: fund.code,
+          available: false,
+          rate: 0,
+          amount: 0,
+          capital: 0,
+          reason: "缺少申购费率",
+        },
+      },
+    });
+  });
+  await page.getByText(fund.name).click();
+  await page.getByText(/套利测算/).click();
+  await page.getByRole("button", { name: "按确认净值测算" }).click();
+  await expect(page.getByText("缺少申购费率", { exact: true })).toBeVisible();
+  await expect(page.getByText(/预计差额/)).toHaveCount(0);
+  await page.getByLabel("本金（元）").fill("12345");
+  await expect(page.getByText(/缺少折溢价、费率或有效输入/)).toBeVisible();
+  expect(calls).toBe(1);
+});
+
+// A local, same-scope legacy network-first worker and its cache namespace.
+test("从旧版根作用域升级，保留无关缓存，首次切换后即可断网再联网", async ({
+  browser,
+}) => {
+  const { createServer } = await import("node:http");
+  const { readFileSync } = await import("node:fs");
+  const legacy = `self.addEventListener("install",e=>e.waitUntil(self.skipWaiting()));
+ self.addEventListener("activate",e=>e.waitUntil(self.clients.claim()));
+ self.addEventListener("fetch",e=>{
+ if(e.request.mode==="navigate")e.respondWith((async()=>{
+ const cache=await caches.open("jkc-pwa-v1");
+ try{const res=await fetch(e.request);await cache.put("/",res.clone());return res}
+ catch{return cache.match("/")}
+ })())});`;
+  let modern = false,
+    requests = 0;
+  const server = createServer((req, res) => {
+    const path = new URL(req.url!, "http://localhost").pathname;
+    if (path.startsWith("/api/")) {
+      requests++;
+      res
+        .writeHead(200, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        })
+        .end(JSON.stringify({ code: 0, data: [], meta: { total: 0 } }));
+      return;
+    }
+    if (path === "/sw.js") {
+      res
+        .writeHead(200, {
+          "content-type": "application/javascript",
+          "cache-control": "no-cache",
+        })
+        .end(modern ? readFileSync("dist/sw.js") : legacy);
+      return;
+    }
+    if (!modern && path === "/") {
+      res
+        .writeHead(200, { "content-type": "text/html;charset=utf-8" })
+        .end(
+          '<p>合成旧版首页</p><script>navigator.serviceWorker.register("/sw.js",{scope:"/",updateViaCache:"none"})</script>',
+        );
+      return;
+    }
+    if (path === "/" || /^\/assets\/[\w.-]+$/.test(path)) {
+      res
+        .writeHead(200, {
+          "content-type":
+            path === "/"
+              ? "text/html;charset=utf-8"
+              : path.endsWith(".css")
+                ? "text/css"
+                : "application/javascript",
+        })
+        .end(readFileSync("dist" + (path === "/" ? "/index.html" : path)));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const context = await browser.newContext({ serviceWorkers: "allow" });
+  try {
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw Error();
+    const root = "http://127.0.0.1:" + addr.port + "/";
+    const page = await context.newPage();
+    await page.goto(root);
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.ready;
+      await caches.open("keep-other-app");
+      await caches.open("jkc-web-static-v1");
+      localStorage.setItem("lof_favorites", "[]");
+      sessionStorage.setItem("jkc_next_agreed", "yes");
+    });
+    await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+    await page.reload();
+    await context.setOffline(true);
+    await page.reload();
+    await expect(page.getByText("合成旧版首页")).toBeVisible();
+    modern = true;
+    await context.setOffline(false);
+    await page.reload();
+    await expect(
+      page.getByRole("heading", { name: /折溢价监控/ }),
+    ).toBeVisible();
+    await page.evaluate(async () => {
+      await (await navigator.serviceWorker.ready).update();
+    });
+    await expect
+      .poll(() => page.evaluate(async () => (await caches.keys()).sort()))
+      .toEqual(["jkc-web-static-v2", "keep-other-app"]);
+    await context.setOffline(true);
+    await page.reload();
+    await expect(page.getByRole("alert")).toContainText("离线");
+    const count = requests;
+    await context.setOffline(false);
+    await expect.poll(() => requests).toBeGreaterThan(count);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(
+      await page.evaluate(async () => {
+        const keys = await (await caches.open("jkc-web-static-v2")).keys();
+        return keys.some((k) => k.url.includes("/api/"));
+      }),
+    ).toBe(false);
+  } finally {
+    await context.close();
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+});
+test("反馈地址默认新仓，只接受不含账号和参数的公开 HTTPS 链接", async () => {
+  const { feedbackLink } = await import("../vite.config");
+  expect(feedbackLink("")).toContain("尚未开放");
+  expect(feedbackLink()).toContain(
+    "https://github.com/Misty-Bridge/jinkuaicha/issues",
+  );
+  expect(() => feedbackLink("https://github.com/other/other/issues")).toThrow();
+  expect(feedbackLink("https://feedback.example.org/contact")).toContain(
+    'rel="noreferrer noopener"',
+  );
+  for (const value of [
+    "javascript:void(0)",
+    "http://example.org/",
+    "https://github.com/",
+    "https://localhost/",
+    "https://example.org/?personal=1",
+    "https://demo@example.org/",
+  ])
+    expect(() => feedbackLink(value)).toThrow();
 });

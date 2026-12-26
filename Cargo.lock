@@ -1142,6 +1142,7 @@ name = "jkc-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bcrypt",
  "chrono",
  "jkc-formula",
  "jkc-identity",
@@ -1153,6 +1154,7 @@ dependencies = [
  "tower",
  "tower-http",
  "url",
+ "uuid",
 ]
 
 [[package]]

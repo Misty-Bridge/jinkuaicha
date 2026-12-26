@@ -6,7 +6,8 @@ mod supplement;
 use axum::{
     extract::{rejection::QueryRejection, Path, Query, State},
     http::StatusCode,
-    routing::get,
+    response::IntoResponse,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{NaiveDate, Utc};
@@ -15,7 +16,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::{collections::HashMap, sync::Arc};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Feed {
     /// Only publish validated, fresh quotes. Empty is the closing snapshot.
     pub quotes: HashMap<String, math::Quote>,
@@ -53,6 +54,10 @@ fn routes(
         .route("/api/v1/assets/{code}/funds", get(assets::funds))
         .route("/api/v1/assets/{code}/chart", get(assets::chart))
         .route("/api/v1/funds", get(list))
+        .route(
+            "/api/v1/funds/query",
+            post(selection).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/v1/funds/batch", get(batch))
         .route("/api/v1/funds/rankings", get(rankings))
         .route("/api/v1/funds/{code}", get(detail))
@@ -70,7 +75,11 @@ fn routes(
 
 #[derive(Deserialize, Default)]
 struct Params {
+    #[serde(skip)]
+    selection: Option<Vec<String>>,
     show_suspended: Option<bool>,
+    show_unpurchasable: Option<bool>,
+    show_missing_premium: Option<bool>,
     codes: Option<String>,
     page: Option<u32>,
     size: Option<u32>,
@@ -107,6 +116,81 @@ fn code6(code: String) -> Result<String, Failure> {
     Ok(format!("{code:0>6}"))
 }
 
+// The client supplies only public instruments already in its selection. No
+// account lookup, server-side selection storage, cursor or request logging.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    codes: Vec<String>,
+    page: Option<u32>,
+    size: Option<u32>,
+    sort: Option<String>,
+    order: Option<String>,
+    search: Option<String>,
+    fund_type: Option<String>,
+    premium_min: Option<f64>,
+    premium_max: Option<f64>,
+    amount_min: Option<f64>,
+    amount_max: Option<f64>,
+    turnover_min: Option<f64>,
+    show_suspended: Option<bool>,
+    show_unpurchasable: Option<bool>,
+    show_missing_premium: Option<bool>,
+}
+async fn selection(
+    State(m): State<Market>,
+    uri: axum::http::Uri,
+    input: Result<Json<Selection>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let result = async {
+        if uri.query().is_some() {
+            return Err(bad());
+        }
+        let Json(mut s) = input.map_err(|e| match e.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => {
+                fail(StatusCode::PAYLOAD_TOO_LARGE, "request too large")
+            }
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON required")
+            }
+            _ => bad(),
+        })?;
+        if !(1..=5000).contains(&s.codes.len())
+            || s.codes
+                .iter()
+                .any(|k| k.len() != 6 || !k.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(bad());
+        }
+        s.codes.sort_unstable();
+        s.codes.dedup();
+        let params = Params {
+            selection: Some(s.codes),
+            page: s.page,
+            size: s.size,
+            sort: s.sort,
+            order: s.order,
+            search: s.search,
+            fund_type: s.fund_type,
+            premium_min: s.premium_min,
+            premium_max: s.premium_max,
+            amount_min: s.amount_min,
+            amount_max: s.amount_max,
+            turnover_min: s.turnover_min,
+            show_suspended: s.show_suspended,
+            show_unpurchasable: s.show_unpurchasable,
+            show_missing_premium: s.show_missing_premium,
+            ..Default::default()
+        };
+        fetch(m, params, None).await
+    }
+    .await;
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        result,
+    )
+}
+
 async fn list(State(m): State<Market>, q: Result<Query<Params>, QueryRejection>) -> Reply {
     fetch(m, q.map_err(|_| bad())?.0, None).await
 }
@@ -137,6 +221,9 @@ async fn batch(State(m): State<Market>, q: Result<Query<Batch>, QueryRejection>)
         m,
         Params {
             codes: Some(input),
+            show_suspended: Some(true),
+            show_unpurchasable: Some(true),
+            show_missing_premium: Some(true),
             ..Default::default()
         },
         None,
@@ -201,7 +288,7 @@ fn statement(q: &Params, cols: &[String], detail: bool) -> String {
         .filter(|k| available(k))
         .map(|k| format!("s.{k},"))
         .collect::<String>();
-    let suspension = if q.show_suspended == Some(false) {
+    let mut visibility = if !detail && !q.show_suspended.unwrap_or(false) {
         let flag = if available("is_suspended") {
             "s.is_suspended"
         } else {
@@ -216,8 +303,16 @@ fn statement(q: &Params, cols: &[String], detail: bool) -> String {
     } else {
         String::new()
     };
+    // Old homepage removed null premium, halted and explicitly blocked rows
+    // before counting. Unknown status and a genuine zero rate remain visible.
+    if !detail && !q.show_unpurchasable.unwrap_or(false) && available("purchase_status") {
+        visibility.push_str(" s.purchase_status IS DISTINCT FROM 'suspended' AND");
+    }
+    if !detail && !q.show_missing_premium.unwrap_or(false) {
+        visibility.push_str(" (s.premium_rate IS NOT NULL OR (s.nav>0 AND coalesce(rt.price,s.close) IS NOT NULL)) AND");
+    }
     include_str!("list.sql")
-        .replace("/*suspension*/", &suspension)
+        .replace("/*suspension*/", &visibility)
         .replace("/*sort*/", &format!("{sort} {dir}"))
         .replace("/*optional*/", &optional)
         .replace(
@@ -241,7 +336,10 @@ struct Sources {
 const LEGACY_GUARD: &str = r#"
  AND EXISTS (
    SELECT FROM fund_info fi WHERE fi.code=__CODE__
-   AND upper(concat_ws(' ',fi.name,fi.fund_type,fi.index_code)) !~
+   AND EXISTS (SELECT FROM fund_holdings h WHERE h.code=fi.code
+       AND h.report_date BETWEEN (__DAY__)-200 AND (__DAY__)
+       AND jsonb_typeof(h.holdings)='array' AND h.holdings<>'[]'::jsonb)
+   AND upper(concat_ws(' ',fi.name,fi.fund_type,to_jsonb(fi)->>'index_code')) !~
        '(QDII|海外|全球|美股|纳斯达克|标普|港股|恒生|恒指|香港|中概|日经|日本|越南|印度|德国|法国|欧洲|东南亚)'
    AND NOT EXISTS (
       SELECT FROM fund_asset_map fm LEFT JOIN asset_master a ON a.code=fm.asset_code
@@ -253,9 +351,9 @@ const LEGACY_GUARD: &str = r#"
    )
  )
 "#;
-const CAN_ESTIMATE:&str="EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('fund_est_nav')
+const CAN_ESTIMATE:&str="EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('fund_est_verified')
     AND has_table_privilege(attrelid,'SELECT') AND attname='snapshot_time' AND attnum>0 AND NOT attisdropped)
-    AND NOT EXISTS (SELECT FROM unnest(ARRAY['fund_info','fund_asset_map','asset_master']) t(rel)
+    AND NOT EXISTS (SELECT FROM unnest(ARRAY['fund_info','fund_holdings','fund_asset_map','asset_master']) t(rel)
         WHERE NOT coalesce(has_table_privilege(to_regclass(rel),'SELECT'),false))";
 
 impl Sources {
@@ -282,7 +380,12 @@ impl Sources {
         }
         if self.estimate {
             sql.push_str(
-                &estimate.replace("/*guard*/", &LEGACY_GUARD.replace("__CODE__", "s.code")),
+                &estimate.replace(
+                    "/*guard*/",
+                    &LEGACY_GUARD
+                        .replace("__CODE__", "s.code")
+                        .replace("__DAY__", "x.trade_date"),
+                ),
             )
         }
         sql
@@ -327,6 +430,22 @@ impl Sources {
     }
 }
 
+// Injected quotes have no atomic per-slice evidence.
+fn checked_feed(m: &Market) -> Arc<Feed> {
+    let mut feed = (m.feed)();
+    if feed
+        .quotes
+        .values()
+        .any(|q| q.estimate.is_some() || q.estimate_time.is_some())
+    {
+        for q in Arc::make_mut(&mut feed).quotes.values_mut() {
+            q.estimate = None;
+            q.estimate_time = None;
+        }
+    }
+    feed
+}
+
 fn point(row: &mut Value) -> math::Quote {
     let qt = row
         .as_object_mut()
@@ -358,7 +477,7 @@ fn point(row: &mut Value) -> math::Quote {
     }
 }
 
-async fn fetch(m: Market, q: Params, code: Option<String>) -> Reply {
+async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
     let page = q.page.unwrap_or(1);
     let size = q.size.unwrap_or(50);
     if page == 0
@@ -376,6 +495,10 @@ async fn fetch(m: Market, q: Params, code: Option<String>) -> Reply {
     {
         return Err(bad());
     }
+    let subset = match q.selection.take() {
+        Some(keys) => Some(keys),
+        None => q.codes.as_deref().map(|s| codes(s, 100)).transpose()?,
+    };
     let pool = m.pool.as_ref().ok_or_else(unavailable)?;
     let category = match q.filter_mode.as_deref() {
         Some("lof") => Some("LOF"),
@@ -383,8 +506,7 @@ async fn fetch(m: Market, q: Params, code: Option<String>) -> Reply {
         Some("watchlist") => return Err(fail(StatusCode::UNAUTHORIZED, "authentication required")),
         _ => None,
     };
-    let subset = q.codes.as_deref().map(|s| codes(s, 100)).transpose()?;
-    let feed = (m.feed)();
+    let feed = checked_feed(&m);
     let eligible: Vec<&str> = feed
         .quotes
         .iter()
@@ -393,7 +515,8 @@ async fn fetch(m: Market, q: Params, code: Option<String>) -> Reply {
         .collect();
     let cols=sqlx::query_scalar::<_,String>("SELECT attname::text FROM pg_attribute WHERE attrelid='fund_snapshot'::regclass AND attnum>0 AND NOT attisdropped").fetch_all(pool).await.map_err(|_|unavailable())?;
     let mut overlay = Vec::new();
-    if q.show_suspended == Some(false)
+    if !q.show_suspended.unwrap_or(false)
+        || !q.show_missing_premium.unwrap_or(false)
         || matches!(q.sort.as_deref(), Some("est_nav" | "est_premium_rate"))
     {
         for (code, v) in &feed.quotes {
@@ -505,7 +628,12 @@ async fn chart(
         .await
         .map_err(|_| unavailable())?;
     let sql = if has_slices {
-        include_str!("chart.sql").replace("/*guard*/", &LEGACY_GUARD.replace("__CODE__", "$1"))
+        include_str!("chart.sql").replace(
+            "/*guard*/",
+            &LEGACY_GUARD
+                .replace("__CODE__", "$1")
+                .replace("__DAY__", "s.date"),
+        )
     } else {
         // Legacy daily-only schema. Never invent a snapshot time.
         let (series, _) = include_str!("chart.sql")

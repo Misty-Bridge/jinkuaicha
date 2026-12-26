@@ -58,6 +58,45 @@ try {
     );
     await expect(page.locator(".summary b")).toHaveText("103");
     await expect(page.locator(".kpi")).toContainText("溢价 53");
+
+    let invalidRequest = false;
+    page.on("request", (req) => {
+      const u = new URL(req.url());
+      if (
+        u.searchParams.has("codes") ||
+        (u.pathname.endsWith("/funds/query") &&
+          (u.search !== "" || req.method() !== "POST"))
+      )
+        invalidRequest = true;
+    });
+    await page.evaluate(() => {
+      localStorage.setItem(
+        "lof_favorites",
+        JSON.stringify(
+          Array.from({ length: 180 }, (_, i) => String(i + 1).padStart(6, "0")),
+        ),
+      );
+      window.dispatchEvent(new Event("storage"));
+    });
+    await page.getByRole("link", { name: "我的自选" }).click();
+    await expect(page.locator(".summary b")).toHaveText("180");
+    await expect(page.locator(".kpi")).toContainText("溢价 130");
+    await expect(page.locator(".name").first()).toContainText("000180");
+    await click("折价优先");
+    await expect(page.locator(".name").first()).toContainText("000001");
+    await click("末页");
+    await expect(page.locator(".name")).toHaveCount(30);
+    await expect(page.locator(".name").first()).toContainText("000151");
+    await page.getByLabel("搜索基金").fill("000178");
+    await expect(page.locator(".summary b")).toHaveText("1");
+    await expect(page.locator(".name").first()).toContainText("000178");
+    expect(invalidRequest).toBe(false);
+    await page.evaluate(() => {
+      localStorage.removeItem("lof_favorites");
+      window.dispatchEvent(new Event("storage"));
+    });
+    await page.getByRole("link", { name: "LOF 基金" }).click();
+    await expect(page.locator(".summary b")).toHaveText("103");
     await click("末页");
     await expect(page.locator(".market tbody tr, article.fund")).toHaveCount(3);
     await page.getByLabel("搜索基金").fill("000091");

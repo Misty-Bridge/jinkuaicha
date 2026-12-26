@@ -27,17 +27,25 @@ export const fund = z.object({
   can_purchase: z.boolean().nullish(),
 });
 export type Fund = z.infer<typeof fund>;
-export const session = z.object({
-  token: z.string().min(1),
-  expires_at: z.string().datetime({ offset: true }),
-  user: z.object({
-    id: z.string(),
-    email: z.string(),
-    nickname: str,
-    role: z.string().optional(),
-  }),
-});
+export const session = z
+  .object({
+    token: z.string().min(1).optional(),
+    session_id: z.string().uuid().optional(),
+    expires_at: z.string().datetime({ offset: true }),
+    user: z.object({
+      id: z.string(),
+      email: z.string(),
+      nickname: str,
+      role: z.string().optional(),
+    }),
+  })
+  .refine((s) => !!s.token !== !!s.session_id);
 export type Session = z.infer<typeof session>;
+export function credentialsFor(auth: Session): Record<string, string> {
+  return auth.session_id
+    ? { "X-JKC-Session": auth.session_id }
+    : { Authorization: "Bearer " + auth.token };
+}
 export class Failure extends Error {
   constructor(public status: number) {
     super(
@@ -105,12 +113,13 @@ export async function request(
     method,
     cache: "no-store",
     mode: "same-origin",
-    credentials: "omit",
+    credentials:
+      auth?.session_id || path.startsWith("auth/") ? "same-origin" : "omit",
     redirect: "error",
     headers: {
       Accept: "application/json",
       ...(body && { "Content-Type": "application/json" }),
-      ...(auth && { Authorization: "Bearer " + auth.token }),
+      ...(auth && credentialsFor(auth)),
     },
     body: body && JSON.stringify(body),
     signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
@@ -128,10 +137,42 @@ export async function request(
   return data;
 }
 export type Board = "lof" | "etf" | "favorites";
-export async function list(query: string, signal: AbortSignal) {
-  const { data, meta } = await request("funds?" + query, { signal });
+export async function list(
+  query: string,
+  signal: AbortSignal,
+  subset?: string[],
+) {
+  const params = new URLSearchParams(query);
+  const body: Record<string, unknown> = {};
+  if (subset) {
+    if (!subset.length || subset.length > 5000) throw new Failure(422);
+    body.codes = subset;
+    for (const [key, value] of params)
+      body[key] = [
+        "show_suspended",
+        "show_unpurchasable",
+        "show_missing_premium",
+      ].includes(key)
+        ? value === "true"
+        : [
+              "page",
+              "size",
+              "amount_min",
+              "amount_max",
+              "turnover_min",
+              "premium_max",
+              "premium_min",
+            ].includes(key)
+          ? Number(value)
+          : value;
+  }
+  const { data, meta } = subset
+    ? await request("funds/query", { method: "POST", body, signal })
+    : await request("funds?" + query, { signal });
   const rows = fund.array().parse(data);
   if (!meta || rows.length > meta.total || rows.length > 100)
+    throw new Failure(502);
+  if (subset && rows.some((r) => !subset.includes(r.code)))
     throw new Failure(502);
   return {
     rows,
