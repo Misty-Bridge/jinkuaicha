@@ -4,125 +4,194 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>隐私政策 - 金快查</title>
+    <meta name="theme-color" content="#102637" />
+    <link rel="icon" href="/brand.png" />
     <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        color-scheme: light dark;
+        --paper: #fff;
+        --bg: #eff3f6;
+        --ink: #152d45;
+        --hint: #475f78;
+        --link: #155b88;
+        --tint: #edf5f8;
+        --border: #dae4f0;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --paper: #142330;
+          --bg: #0b1420;
+          --ink: #ecf2ff;
+          --hint: #b2c4da;
+          --link: #91c2ff;
+          --tint: #213957;
+          --border: #34485e;
+        }
+      }
       body {
-        font: 16px/1.85 system-ui;
-        color: #183250;
+        margin: 0;
+        color: var(--ink);
+        background: var(--bg);
+        font:
+          16px/1.85 "Segoe UI",
+          "PingFang SC",
+          "Microsoft YaHei",
+          sans-serif;
         overflow-wrap: anywhere;
       }
       a {
-        color: #135ac0;
+        color: var(--link);
+        text-underline-offset: 4px;
       }
-    </style>
-    <style>
-      body {
-        background: #f5f7fa;
+      a:focus-visible {
+        outline: 3px solid currentColor;
+        outline-offset: 3px;
       }
-      .agreement-container {
-        max-width: 900px;
-        margin: 40px auto;
-        padding: 0 20px;
-      }
-      .agreement-header {
-        background: linear-gradient(135deg, #165798 0%, #19406f 100%);
+      header {
+        background: #102637;
+        border-bottom: 3px solid #eeb657;
         color: white;
-        padding: 30px;
-        border-radius: 12px;
-        margin-bottom: 30px;
-        text-align: center;
       }
-      .agreement-header h1 {
-        font-size: 2rem;
-        margin-bottom: 10px;
+      header div,
+      main {
+        width: min(900px, 94%);
+        margin: auto;
       }
-      .agreement-header .date {
-        opacity: 1;
-        font-size: 0.9rem;
-        margin-top: 5px;
+      header div {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 62px;
+        font-size: 20px;
+        font-weight: 650;
       }
-      .agreement-content {
-        background: white;
-        border-radius: 12px;
-        padding: 40px;
-        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
-      }
-      .agreement-content h2 {
-        color: #195da9;
-        font-size: 1.15rem;
-        margin: 30px 0 12px 0;
-        padding-top: 20px;
-        border-top: 1px solid #e1e8ed;
-      }
-      .agreement-content h2:first-of-type {
-        border-top: none;
-        padding-top: 0;
-        margin-top: 0;
-      }
-      .agreement-content h3 {
-        color: #2c3e50;
-        font-size: 0.95rem;
-        margin: 15px 0 8px 0;
-      }
-      .agreement-content p {
-        color: #555;
-        line-height: 1.9;
-        margin: 8px 0;
-      }
-      .agreement-content .intro {
-        color: #444;
-        font-size: 0.95rem;
-        line-height: 1.9;
-        margin: 12px 0;
-      }
-      .agreement-content ul {
-        margin: 8px 0;
-        padding-left: 24px;
-      }
-      .agreement-content li {
-        color: #555;
-        line-height: 1.9;
-        margin: 6px 0;
+      header img {
+        border-radius: 9px;
       }
       .back-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        background: #195da9;
-        color: white;
-        padding: 10px 20px;
-        border-radius: 8px;
+        margin-left: auto;
+        color: #fff;
+        font-size: 14px;
+        font-weight: 500;
+        padding: 8px;
         text-decoration: none;
-        margin-bottom: 20px;
-        transition: background 0.2s;
       }
       .back-btn:hover {
-        background: #13487f;
+        text-decoration: underline;
       }
-      @media (max-width: 768px) {
-        .agreement-container {
-          margin: 20px auto;
-          padding: 0 12px;
+      main {
+        padding: 24px 0 44px;
+      }
+      .agreement-header {
+        padding: 0 4px 18px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 26px;
+        line-height: 1.45;
+      }
+      .date {
+        color: var(--hint);
+        font-size: 14px;
+        margin-top: 4px;
+      }
+      .agreement-content {
+        padding: 30px clamp(20px, 5vw, 54px);
+        background: var(--paper);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+      }
+      .intro {
+        color: var(--ink);
+        padding: 12px 18px;
+        background: var(--tint);
+        border-left: 3px solid var(--link);
+      }
+      h2 {
+        font-size: 19px;
+        line-height: 1.55;
+        margin: 28px 0 8px;
+        padding-top: 20px;
+        border-top: 1px solid var(--border);
+      }
+      h2:first-of-type {
+        border: 0;
+        padding-top: 0;
+      }
+      p + p {
+        margin-top: 12px;
+      }
+      @media (max-width: 540px) {
+        body {
+          font-size: 15px;
         }
-        .agreement-header {
-          padding: 20px;
-          border-radius: 8px;
+        header div {
+          min-height: 54px;
         }
-        .agreement-header h1 {
-          font-size: 1.5rem;
+        h1 {
+          font-size: 22px;
+        }
+        h2 {
+          font-size: 17px;
+          margin-top: 20px;
         }
         .agreement-content {
-          padding: 20px;
-          border-radius: 8px;
+          padding: 18px 15px;
         }
-        .agreement-content h2 {
-          font-size: 1rem;
+        .intro {
+          padding: 10px 12px;
+        }
+        main {
+          padding-top: 18px;
+        }
+      }
+      @media print {
+        header {
+          display: none;
+        }
+        :root {
+          color-scheme: light;
+          --ink: black;
+          --bg: white;
+          --paper: white;
+          --link: black;
+          --hint: #333;
+        }
+        main {
+          width: 100%;
+          padding: 0;
+        }
+        .agreement-content {
+          padding: 0;
+          border: 0;
+        }
+        h2 {
+          break-after: avoid;
+        }
+        body {
+          font-size: 11pt;
         }
       }
     </style>
   </head>
   <body>
-    <div class="agreement-container">
-      <a href="/index.html" class="back-btn">← 返回首页</a>
+    <header>
+      <div>
+        <img src="/brand.png" width="32" height="32" alt="" />金快查<a
+          href="/index.html"
+          class="back-btn"
+          >← 返回首页</a
+        >
+      </div>
+    </header>
+    <main class="agreement-container">
       <div class="agreement-header">
         <h1>金快查 隐私政策</h1>
 
@@ -137,6 +206,9 @@
         <h2>一、浏览行情与本机自选</h2>
         <p>
           查询时，浏览器向行情接口提交搜索词、基金代码、筛选条件、页码和排序方式。打开自选页时，浏览器会将本机或已登录账号的自选代码放在同源请求体中，用于整体筛选、排序和分页。请勿在搜索框输入个人资料。
+        </p>
+        <p>
+          浏览公开行情时，网页可能提前请求第二页，并在当前页面的内存中短暂复用公开列表结果，以减少翻页等待。搜索和自选查询不使用这项预取或复用。需要重新获取行情时，可点击“刷新”。
         </p>
         <p>
           为支持离线打开，浏览器可缓存网页、样式和图标等静态文件，离线缓存不保存行情接口和个人资料响应。若项目方开启收盘后备，在线行情请求失败时，浏览器还可单独保存校验通过的公开收盘文件。文件不含账号、自选或偏好，过期不再展示。游客自定义列顺序和预设名称、本机自选保存在当前网站的浏览器本地存储中，同一设备上使用相同浏览器配置的人也可能看到。协议确认记录保存在当前标签页的会话存储中。您可以取消星标，或清除网站数据。清除本机记录不会删除服务器上的账户与云端自选。
@@ -197,6 +269,6 @@
         </p>
         <p><a href="/pages/agreement.html">查看用户协议</a></p>
       </div>
-    </div>
+    </main>
   </body>
 </html>

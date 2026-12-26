@@ -85,7 +85,7 @@ async fn serial_publication() {
         .unwrap();
     sqlx::raw_sql("CREATE TABLE rounds(job text,slot timestamp,expected_count int,PRIMARY KEY(job,slot));
         CREATE FUNCTION refresh_snapshot() RETURNS void LANGUAGE plpgsql AS
-        'BEGIN REFRESH MATERIALIZED VIEW fund_snapshot; END';
+        'BEGIN REFRESH MATERIALIZED VIEW CONCURRENTLY fund_snapshot; END';
         INSERT INTO trade_calendar VALUES('2026-06-12',true);
         INSERT INTO fund_info(code,name,market,fund_type) SELECT n::text,'sample','SH','ETF' FROM generate_series(510000,512199) n;
         INSERT INTO fund_category SELECT code,'ETF' FROM fund_info;

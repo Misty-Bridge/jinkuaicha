@@ -31,7 +31,7 @@ WITH checked AS NOT MATERIALIZED (
  SELECT s.* /*page_source*/ FROM page s /*page_joins*/
 ), totals AS (
  SELECT count(*) AS total, jsonb_build_object(
-         'premium_count',count(*) FILTER (WHERE premium_rate>0),
+         /*calendar*/ 'premium_count',count(*) FILTER (WHERE premium_rate>0),
          'discount_count',count(*) FILTER (WHERE premium_rate<0),
          'flat_count',count(*) FILTER (WHERE premium_rate=0),
          'valid_count',count(premium_rate),

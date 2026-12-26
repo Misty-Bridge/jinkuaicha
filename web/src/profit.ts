@@ -17,6 +17,15 @@ function fixed(value: string, digits: number) {
   if (frac.length > digits || BigInt(whole) >= 100000000000000n) return null;
   return BigInt(whole + frac.padEnd(digits, "0"));
 }
+export function costErrors(c: Costs) {
+  return {
+    capital: !fixed(c.capital, 2) ? "本金须大于零，最多两位小数" : "",
+    commission:
+      fixed(c.commission, 4) === null ? "佣金率须为非负数，最多四位小数" : "",
+    minimum:
+      fixed(c.minimum, 2) === null ? "最低佣金须为非负数，最多两位小数" : "",
+  };
+}
 export function halfEven(value: bigint, denominator: bigint): bigint {
   if (value < 0n) return -halfEven(-value, denominator);
   const q = value / denominator,
@@ -62,13 +71,13 @@ export function computeProfit(b: ProfitBasis, c: Costs): ProfitResult {
     rate: Number(rate) / 10000,
   };
 }
+const yuanFormat = new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
 export function quoteResult(r: ProfitResult) {
   if (!r.available) return r.reason;
-  const yuan = (v: number) =>
-    v.toLocaleString("zh-CN", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    }) + "元";
+  const yuan = (v: number) => yuanFormat.format(v) + "元";
   return (
     "本金 " +
     yuan(r.capital) +

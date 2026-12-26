@@ -190,7 +190,7 @@ async function download(pin: string, signal: AbortSignal) {
   signal.throwIfAborted();
   // Store only the verified public bytes. Never persist query parameters,
   // caller-specific filters, API envelopes, cookies or upstream headers.
-  if (!response.headers.get("cache-control")?.includes("no-store"))
+  if (!/no-store|private/i.test(response.headers.get("cache-control") ?? ""))
     await globalThis.caches
       ?.open(cacheName)
       .then((cache) =>

@@ -1,4 +1,3 @@
-import { Rules } from "./rules";
 import {
   useEffect,
   useRef,
@@ -6,7 +5,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
-import { Identity, Management, Closure } from "./profile";
+
 import { X } from "lucide-react";
 import { z } from "zod";
 import {
@@ -32,8 +31,17 @@ export function Modal({
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const el = ref.current!;
+    const opener = document.activeElement;
     el.showModal();
-    return () => el.close();
+    return () => {
+      el.close();
+      if (
+        opener instanceof HTMLElement &&
+        opener.isConnected &&
+        !document.querySelector("dialog[open]")
+      )
+        opener.focus({ preventScroll: true });
+    };
   }, []);
   return (
     <dialog
@@ -135,12 +143,14 @@ export function useAccount(ready: boolean) {
     [cloud, setCloud] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false),
     [notice, say] = useState("");
+  const [syncStatus, syncStatusText] = useState("");
   const active = useRef<Session>(undefined);
   function clear() {
     generation.current++;
     active.current = undefined;
     setAuth(undefined);
     setCloud(null);
+    syncStatusText("");
     setGuest(localCodes());
     setBusy(false);
   }
@@ -164,14 +174,25 @@ export function useAccount(ready: boolean) {
         : null;
     channel.current = bus;
     function suspend() {
+      pending?.abort();
+      pending = undefined;
       clear();
     }
+    let pending: AbortController | undefined;
     async function restore() {
-      if (!navigator.onLine || active.current?.token) return;
+      if (!navigator.onLine || active.current?.token || pending) return;
+      const controller = (pending = new AbortController());
       const rev = ++generation.current;
       try {
-        const { data } = await request("auth/me");
-        if (rev !== generation.current || !navigator.onLine) return;
+        const { data } = await request("auth/me", {
+          signal: controller.signal,
+        });
+        if (
+          controller.signal.aborted ||
+          rev !== generation.current ||
+          !navigator.onLine
+        )
+          return;
         const me = z
           .object({ expires_at: z.string(), session_id: z.string().uuid() })
           .parse(data);
@@ -185,13 +206,21 @@ export function useAccount(ready: boolean) {
           void load(who);
         }
       } catch (e) {
-        if (rev === generation.current && active.current?.session_id) {
+        if (
+          !controller.signal.aborted &&
+          rev === generation.current &&
+          active.current?.session_id
+        ) {
           clear();
           say(message(e));
         }
+      } finally {
+        if (pending === controller) pending = undefined;
       }
     }
     function replace() {
+      pending?.abort();
+      pending = undefined;
       clear();
       void restore();
     }
@@ -210,6 +239,7 @@ export function useAccount(ready: boolean) {
     void restore();
     return () => {
       generation.current++;
+      pending?.abort();
       clearInterval(timer);
       bus?.close();
       channel.current = null;
@@ -236,35 +266,70 @@ export function useAccount(ready: boolean) {
     say(message(e));
   }
   async function load(who: Session, move = false) {
-    generation.current++;
     if (!navigator.onLine) return;
+    const first = active.current !== who;
+    if (!first && busy) return;
+    if (first) generation.current++;
     active.current = who;
     setAuth(who);
-    setCloud(null);
+    if (first) setCloud(null);
     setBusy(true);
     say("");
+    syncStatusText("正在读取云端自选…");
     try {
       let values = await watchlist(who);
       if (active.current !== who) return;
-      if (move && guest) {
-        for (const value of guest) {
+      if (move && guest?.length) {
+        const remote = new Set(values);
+        const missing = guest.filter((code) => !remote.has(code));
+        // At most two writes in flight. Drain each pair before reporting a partial failure.
+        for (let offset = 0; offset < missing.length; offset += 2) {
           if (active.current !== who) return;
-          if (!values.includes(value)) await changeWatch(who, value, false);
+          syncStatusText(
+            `正在移入自选，已提交 ${offset} / ${missing.length} 只`,
+          );
+          const results = await Promise.allSettled(
+            missing
+              .slice(offset, offset + 2)
+              .map((code) => changeWatch(who, code, false)),
+          );
+          const failed =
+            results.find(
+              (r) =>
+                r.status === "rejected" &&
+                r.reason instanceof Failure &&
+                r.reason.status === 401,
+            ) ?? results.find((r) => r.status === "rejected");
+          if (failed?.status === "rejected") throw failed.reason;
         }
+        if (active.current !== who) return;
+        syncStatusText("正在核对云端自选…");
         values = await watchlist(who);
         if (active.current !== who) return;
         const current = localCodes();
-        if (!current || guest.some((c) => !values.includes(c)))
+        const confirmed = new Set(values),
+          original = new Set(guest);
+        if (!current || guest.some((c) => !confirmed.has(c)))
           throw new Failure(502);
-        const keep = current.filter((c) => !guest.includes(c));
+        const keep = current.filter((c) => !original.has(c));
         save(keep);
         setGuest(keep);
-      }
+        syncStatusText(
+          `已核对 ${guest.length} 只本机自选，新增 ${missing.length} 只。`,
+        );
+      } else syncStatusText(first ? "" : "已同步云端自选");
       setCloud(values);
     } catch (e) {
+      if (active.current !== who) return;
       fail(e, who);
-      if (move && active.current === who)
-        say("未能完成移入，本机副本已保留，请重新同步并核对云端自选。");
+      if (active.current === who) {
+        const detail = move
+          ? "本机副本已保留。请在用户中心重新移入，已同步的自选会自动跳过。"
+          : "请重新同步云端自选。";
+        syncStatusText(message(e) + detail);
+        say(message(e) + detail);
+        if (move) setCloud(null);
+      }
     } finally {
       if (active.current === who) setBusy(false);
     }
@@ -275,6 +340,7 @@ export function useAccount(ready: boolean) {
     const remove = codes.includes(value),
       next = remove ? codes.filter((c) => c !== value) : [...codes, value];
     say("");
+    syncStatusText("");
     if (!auth) {
       try {
         save(next);
@@ -315,6 +381,7 @@ export function useAccount(ready: boolean) {
     clear,
     auth,
     guest,
+    syncStatus,
     codes,
     notice,
     say,
@@ -334,6 +401,69 @@ export const settings = z.object({
 });
 export type Settings = z.infer<typeof settings>;
 type Account = ReturnType<typeof useAccount>;
+const loadProfile = () => import("./profile");
+const loadRules = () => import("./rules");
+function usePanel<T>(enabled: boolean, loader: () => Promise<T>) {
+  const [panel, setPanel] = useState<T>(),
+    [failed, setFailed] = useState(false),
+    [attempt, retry] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let stopped = false;
+    setFailed(false);
+    loader()
+      .then((value) => {
+        if (!stopped) setPanel(value);
+      })
+      .catch(() => {
+        if (!stopped) setFailed(true);
+      });
+    return () => {
+      stopped = true;
+    };
+  }, [enabled, loader, attempt]);
+  return { panel, failed, retry: () => retry((n) => n + 1) };
+}
+function Sync({ account }: { account: Account }) {
+  const [confirm, ask] = useState(false);
+  const auth = account.auth!;
+  return (
+    <section aria-label="自选同步">
+      <div className="line">
+        <strong>云端自选 · {account.codes?.length ?? "—"} 只</strong>
+        <button disabled={account.busy} onClick={() => void account.load(auth)}>
+          重新同步
+        </button>
+      </div>
+      {!!account.guest?.length &&
+        (confirm ? (
+          <>
+            <p>
+              将本机 {account.guest.length} 只自选移入 {auth.user.email}
+              。核对成功后清除这些本机副本。
+            </p>
+            <div className="line">
+              <button
+                disabled={account.busy}
+                onClick={() => {
+                  ask(false);
+                  void account.load(auth, true);
+                }}
+              >
+                确认移入
+              </button>
+              <button onClick={() => ask(false)}>取消</button>
+            </div>
+          </>
+        ) : (
+          <button disabled={account.busy} onClick={() => ask(true)}>
+            移入本机自选（{account.guest.length}）
+          </button>
+        ))}
+      <p role="status">{account.syncStatus}</p>
+    </section>
+  );
+}
 export function Profile({
   account,
   close,
@@ -344,6 +474,8 @@ export function Profile({
   apply: (s: Settings) => void;
 }) {
   const auth = account.auth!;
+  const extra = usePanel(account.access.mode === "accounts", loadProfile);
+  const rules = usePanel(account.access.rules, loadRules);
   function finish(notice: string) {
     account.clear();
     account.announce();
@@ -352,11 +484,18 @@ export function Profile({
   }
   const [prefs, setPrefs] = useState<Settings>(),
     [status, set] = useState(""),
+    [attempt, retry] = useState(0),
     [busy, wait] = useState(false);
   useEffect(() => {
     const c = new AbortController();
+    set("正在加载偏好…");
     request("settings", { auth, signal: c.signal })
-      .then((r) => setPrefs(settings.parse(r.data)))
+      .then((r) => {
+        if (!c.signal.aborted) {
+          setPrefs(settings.parse(r.data));
+          set("");
+        }
+      })
       .catch((e) => {
         if (!c.signal.aborted) {
           set(message(e));
@@ -364,15 +503,17 @@ export function Profile({
         }
       });
     return () => c.abort();
-  }, [auth]);
+  }, [auth, attempt]);
   async function submit(e: FormEvent) {
     e.preventDefault();
+    if (busy || !prefs) return;
     wait(true);
-    set("");
+    set("正在保存偏好…");
     try {
       const saved = settings.parse(
         (await request("settings", { method: "PUT", auth, body: prefs })).data,
       );
+      setPrefs(saved);
       apply(saved);
       set("偏好已保存");
     } catch (e) {
@@ -385,28 +526,46 @@ export function Profile({
   return (
     <Modal title="用户中心" close={close}>
       <p>{auth.user.email}</p>
-      <p>
-        云端自选 · {account.codes?.length ?? "—"} 只　
+      <Sync key={account.guest?.join()} account={account} />
+      <p className="muted">
         {auth.session_id ? "会话有效期内可刷新恢复" : "刷新页面后需重新登录"}
       </p>
       {account.access.rules ? (
-        <Rules auth={auth} fail={account.fail} />
+        rules.panel ? (
+          <rules.panel.Rules auth={auth} fail={account.fail} />
+        ) : rules.failed ? (
+          <button onClick={rules.retry}>重新加载提醒与公式</button>
+        ) : (
+          <p role="status">正在加载提醒与公式…</p>
+        )
       ) : (
         <p className="muted">提醒与公式管理暂未开放。</p>
       )}
       {auth.user.role === "admin" && !account.access.management && (
         <p>当前站点未开放账号管理。</p>
       )}
-      {auth.user.role === "admin" && account.access.management && (
-        <Management auth={auth} finish={finish} fail={account.fail} />
-      )}
-      {account.access.mode === "accounts" ? (
-        <>
-          <Identity
+      {auth.user.role === "admin" &&
+        account.access.management &&
+        extra.panel && (
+          <extra.panel.Management
             auth={auth}
-            avatars={account.access.avatars}
+            finish={finish}
             fail={account.fail}
           />
+        )}
+      {account.access.mode === "accounts" ? (
+        <>
+          {extra.panel ? (
+            <extra.panel.Identity
+              auth={auth}
+              avatars={account.access.avatars}
+              fail={account.fail}
+            />
+          ) : extra.failed ? (
+            <button onClick={extra.retry}>重新加载个人资料</button>
+          ) : (
+            <p role="status">正在加载个人资料…</p>
+          )}
           <ChangePassword auth={auth} finish={finish} />
         </>
       ) : (
@@ -415,10 +574,17 @@ export function Profile({
         </p>
       )}
       {prefs && (
-        <form onSubmit={submit}>
+        <form
+          aria-label="显示偏好"
+          aria-busy={busy}
+          onSubmit={submit}
+          onChange={() => set("")}
+        >
+          <h3>显示偏好</h3>
           <label>
             登录后默认板块
             <select
+              disabled={busy}
               value={prefs.default_page}
               onChange={(e) =>
                 setPrefs({ ...prefs, default_page: e.target.value })
@@ -435,6 +601,7 @@ export function Profile({
           <label>
             每页显示
             <select
+              disabled={busy}
               value={prefs.page_size}
               onChange={(e) =>
                 setPrefs({ ...prefs, page_size: +e.target.value })
@@ -448,21 +615,26 @@ export function Profile({
             </select>
           </label>
           <label>
-            <input
-              type="checkbox"
-              checked={prefs.dark_mode === "dark"}
-              onChange={() =>
+            显示模式
+            <select
+              disabled={busy}
+              value={prefs.dark_mode}
+              onChange={(e) =>
                 setPrefs({
                   ...prefs,
-                  dark_mode: prefs.dark_mode === "dark" ? "light" : "dark",
+                  dark_mode: e.target.value as Settings["dark_mode"],
                 })
               }
-            />{" "}
-            深色模式
+            >
+              <option value="auto">跟随系统</option>
+              <option value="light">浅色模式</option>
+              <option value="dark">深色模式</option>
+            </select>
           </label>
           <label>
             <input
               type="checkbox"
+              disabled={busy}
               checked={prefs.show_suspended}
               onChange={() =>
                 setPrefs({ ...prefs, show_suspended: !prefs.show_suspended })
@@ -476,6 +648,9 @@ export function Profile({
         </form>
       )}
       <p role="status">{status}</p>
+      {!prefs && status && status !== "正在加载偏好…" && (
+        <button onClick={() => retry((n) => n + 1)}>重新加载偏好</button>
+      )}
       <p>
         <a href="/pages/privacy.html" target="_blank" rel="noopener">
           管理个人资料与申请注销
@@ -490,9 +665,9 @@ export function Profile({
       >
         退出登录
       </button>
-      {account.access.mode === "accounts" && auth.user.role !== "admin" && (
-        <Closure auth={auth} finish={finish} />
-      )}
+      {account.access.mode === "accounts" &&
+        auth.user.role !== "admin" &&
+        extra.panel && <extra.panel.Closure auth={auth} finish={finish} />}
     </Modal>
   );
 }
@@ -525,14 +700,31 @@ export function Login({
       : m === "register" || m === "verify"
         ? account.access.registration
         : account.access.recovery;
+  const emailDraft = useRef("");
+  const formRef = useRef<HTMLFormElement>(null);
+  const [visible, showPassword] = useState(false);
+  useEffect(() => {
+    showPassword(false);
+    const field = formRef.current?.querySelector<HTMLInputElement>("input");
+    if (field && !matchMedia("(pointer: coarse)").matches) field.focus();
+  }, [mode, account.checking]);
   const signing = mode === "register" || mode === "login";
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    wait(true);
-    set("");
-    const form = new FormData(e.currentTarget),
+    if (busy || !allowed(mode)) return;
+    const node = e.currentTarget;
+    const form = new FormData(node),
       email = String(form.get("email")).trim(),
-      password = form.get("password");
+      password = String(form.get("password") ?? "");
+    if (form.has("email")) emailDraft.current = email;
+    if (mode !== "login" && mode !== "recover" && [...password].length < 12) {
+      set("密码至少需要 12 个字符");
+      node.querySelector<HTMLInputElement>("[name=password]")?.focus();
+      return;
+    }
+    wait(true);
+    showPassword(false);
+    set("");
     try {
       const { data } = await request("auth/" + mode, {
         method: "POST",
@@ -540,7 +732,7 @@ export function Login({
           mode === "recover"
             ? { email }
             : mode === "reset" || mode === "verify"
-              ? { token: form.get("token"), password }
+              ? { token: String(form.get("token")).trim(), password }
               : { email, password },
       });
       if (
@@ -583,6 +775,12 @@ export function Login({
         set("密码已更新，请重新登录");
       }
     } catch (e) {
+      if (e instanceof Failure && e.status === 401) {
+        const field = node.querySelector<HTMLInputElement>(
+          mode === "login" ? "[name=password]" : "[name=token]",
+        );
+        field?.select();
+      }
       set(
         e instanceof Failure && e.status === 401
           ? mode === "login"
@@ -603,16 +801,22 @@ export function Login({
       ) : !allowed(mode) ? (
         <p role="status">{modes[mode]}暂未开放，可继续以游客身份查询行情。</p>
       ) : (
-        <form key={mode} onSubmit={submit}>
+        <form key={mode} ref={formRef} aria-busy={busy} onSubmit={submit}>
           {mode !== "reset" && mode !== "verify" ? (
             <label>
               邮箱
               <input
                 required
                 name="email"
+                readOnly={busy}
+                defaultValue={emailDraft.current}
+                spellCheck={false}
+                autoCapitalize="none"
+                inputMode="email"
                 type="email"
                 autoComplete="username"
                 onChange={(e) => {
+                  emailDraft.current = e.currentTarget.value;
                   const move = e.currentTarget.form?.elements.namedItem("move");
                   if (move instanceof HTMLInputElement) move.checked = false;
                 }}
@@ -621,7 +825,17 @@ export function Login({
           ) : (
             <label>
               {mode === "verify" ? "邮箱验证码" : "重置码"}
-              <input required type="password" name="token" autoComplete="off" />
+              <input
+                required
+                type="password"
+                name="token"
+                readOnly={busy}
+                autoCapitalize="none"
+                autoComplete="one-time-code"
+                spellCheck={false}
+                pattern={String.raw`.*\S.*`}
+                title="请粘贴邮件中的验证码"
+              />
             </label>
           )}
           {mode !== "recover" && (
@@ -630,7 +844,11 @@ export function Login({
               <input
                 required
                 name="password"
-                type="password"
+                type={visible ? "text" : "password"}
+                readOnly={busy}
+                autoCapitalize="none"
+                spellCheck={false}
+                enterKeyHint="go"
                 minLength={mode === "login" ? 1 : 12}
                 maxLength={128}
                 placeholder={
@@ -642,9 +860,24 @@ export function Login({
               />
             </label>
           )}
+          {mode !== "recover" && (
+            <button
+              type="button"
+              disabled={busy}
+              aria-pressed={visible}
+              onClick={() => showPassword(!visible)}
+            >
+              {visible ? "隐藏密码" : "显示密码"}
+            </button>
+          )}
           {mode === "login" && !!account.guest?.length && (
             <label>
-              <input name="move" key={account.guest.join()} type="checkbox" />{" "}
+              <input
+                disabled={busy}
+                name="move"
+                key={account.guest.join()}
+                type="checkbox"
+              />{" "}
               将本机 {account.guest.length}{" "}
               只自选移入此账号，核对成功后清除本机副本
             </label>
@@ -662,7 +895,9 @@ export function Login({
               <input required type="checkbox" /> 我已阅读并同意 {terms}
             </label>
           )}
-          <p role="status">{status}</p>
+          <p role="status" aria-atomic="true">
+            {status}
+          </p>
           <button className="primary" disabled={busy}>
             {busy ? "处理中…" : modes[mode]}
           </button>
@@ -690,7 +925,8 @@ export function Login({
                 ? m === "login" || m === "verify"
                 : mode === "recover"
                   ? m === "login" || m === "reset"
-                  : m === "login",
+                  : m === "login" ||
+                    (mode === "verify" ? m === "register" : m === "recover"),
           )
           .filter(allowed)
           .map((m) => (
@@ -702,7 +938,11 @@ export function Login({
                 change(m);
               }}
             >
-              {modes[m]}
+              {mode === "verify" && m === "register"
+                ? "重新申请验证码"
+                : mode === "reset" && m === "recover"
+                  ? "重新申请重置码"
+                  : modes[m]}
             </button>
           ))}
       </div>
@@ -732,11 +972,14 @@ function ChangePassword({
           e.preventDefault();
           const form = e.currentTarget,
             fields = new FormData(form);
+          if (busy) return;
           if (fields.get("password") !== fields.get("repeat")) {
+            form.querySelector<HTMLInputElement>("[name=repeat]")?.select();
             say("新密码输入不一致");
             return;
           }
           wait(true);
+          say("正在修改密码…");
           try {
             const result = await request("auth/password", {
               auth,
@@ -762,12 +1005,13 @@ function ChangePassword({
           }
         }}
       >
-        <p>成功后需要在所有设备重新登录。</p>
+        <p>新密码须为 12 至 128 个字符。成功后需要在所有设备重新登录。</p>
         <label>
           原密码
           <input
             type="password"
             name="old"
+            readOnly={busy}
             autoComplete="current-password"
             required
           />
@@ -777,6 +1021,7 @@ function ChangePassword({
           <input
             type="password"
             name="password"
+            readOnly={busy}
             autoComplete="new-password"
             minLength={12}
             maxLength={128}
@@ -788,6 +1033,7 @@ function ChangePassword({
           <input
             type="password"
             name="repeat"
+            readOnly={busy}
             autoComplete="new-password"
             minLength={12}
             maxLength={128}

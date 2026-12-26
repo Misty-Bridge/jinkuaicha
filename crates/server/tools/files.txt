@@ -83,6 +83,7 @@ crates/market/src/math.rs
 crates/market/src/overlay.sql
 crates/market/src/perf.rs
 crates/market/src/profit.rs
+crates/market/src/queue.rs
 crates/market/src/supplement.rs
 crates/market/tests/api.rs
 crates/market/tests/bench.ts
@@ -198,6 +199,7 @@ web/src/rules.tsx
 web/src/style.css
 web/src/sw.ts
 web/tests/closing.spec.ts
+web/tests/performance.spec.ts
 web/tests/proxy.spec.ts
 web/tests/rc6.spec.ts
 web/tests/web.spec.ts

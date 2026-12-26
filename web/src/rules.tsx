@@ -1,7 +1,7 @@
-import { useState, useEffect, type FormEvent } from "react";
+import { useState, useEffect, useRef, type FormEvent } from "react";
 import { z } from "zod";
-import { Failure, message, request, type Session } from "./api";
-import { time } from "./detail";
+import { Failure, message, request, time, type Session } from "./api";
+
 const kinds = {
   alerts: "行情提醒",
   formulas: "公式管理",
@@ -43,11 +43,12 @@ export function Rules(props: Props) {
   const [tab, set] = useState<Kind>();
   return (
     <>
-      <div className="line">
+      <div className="line" role="group" aria-label="提醒与公式">
         {(Object.keys(kinds) as Kind[]).map((k) => (
           <button
             key={k}
             aria-pressed={tab === k}
+            aria-expanded={tab === k}
             onClick={() => set(tab === k ? undefined : k)}
           >
             {kinds[k]}
@@ -66,6 +67,17 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
     [busy, wait] = useState(false),
     [tick, reload] = useState(0);
   const [groups, setGroups] = useState<Rule[]>();
+  const [notice, notify] = useState("");
+  const [fieldError, invalid] = useState("");
+  const editor = useRef<HTMLFormElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const confirm = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (target) editor.current?.querySelector("input")?.focus();
+  }, [target]);
+  useEffect(() => {
+    if (pending) confirm.current?.focus();
+  }, [pending]);
   const alert = kind === "alerts",
     formula = kind === "formulas";
   function report(e: unknown) {
@@ -73,7 +85,7 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
       e instanceof Failure && [404, 503].includes(e.status)
         ? kinds[kind] + "暂不可用"
         : e instanceof Failure && e.status === 409
-          ? "内容已更新，请重新加载后编辑"
+          ? "名称重复或内容已更新，请核对名称或重新加载后编辑"
           : message(e),
     );
     if (e instanceof Failure && e.status === 401) fail(e, auth);
@@ -82,17 +94,13 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
     const c = new AbortController();
     wait(true);
     say("");
-    if (formula)
-      request("formulas/groups", { auth, signal: c.signal })
-        .then((r) => {
-          if (!c.signal.aborted) setGroups(row.array().parse(r.data));
-        })
-        .catch((e) => {
-          if (!c.signal.aborted) report(e);
-        });
-    request(kind, { auth, signal: c.signal })
-      .then((r) => {
-        if (!c.signal.aborted) list(row.array().parse(r.data));
+    const read = async (path: string) =>
+      row.array().parse((await request(path, { auth, signal: c.signal })).data);
+    Promise.all([read(kind), formula ? read("formulas/groups") : undefined])
+      .then(([rows, allGroups]) => {
+        if (c.signal.aborted) return;
+        list(rows);
+        setGroups(allGroups);
       })
       .catch((e) => {
         if (!c.signal.aborted) report(e);
@@ -107,16 +115,25 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
     method: "POST" | "PUT" | "DELETE",
     body?: object,
   ) {
+    if (busy) return;
     wait(true);
     say("");
+    notify("");
     try {
       const { data } = await request(path, { auth, body, method });
       if (method === "DELETE")
         z.object({ deleted: z.literal(true) }).parse(data);
       else row.parse(data);
-      edit(undefined);
+      if (method === "DELETE") notify("已删除" + (pending?.name ?? ""));
+      else if (path.endsWith("/toggle")) notify("提醒状态已更新");
+      else {
+        notify(method === "POST" ? "新增成功" : "更改已保存");
+        editor.current?.reset();
+        edit(undefined);
+        invalid("");
+      }
       remove(undefined);
-      list(undefined);
+      heading.current?.focus();
       reload((t) => t + 1);
     } catch (e) {
       report(e);
@@ -125,9 +142,20 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
   }
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const f = new FormData(e.currentTarget);
+    if (busy) return;
+    const form = e.currentTarget;
+    function reject(field: string, text: string) {
+      invalid(text);
+      form.querySelector<HTMLInputElement>(`[name="${field}"]`)?.focus();
+    }
+    const f = new FormData(form);
     const name = String(f.get("name")).trim();
-    if (!name) return say("请填写名称");
+    if (!name) return reject("name", "请填写名称，不能只输入空格");
+    const expression = String(f.get("expression") ?? "").trim();
+    if (formula && !expression) return reject("expression", "请输入公式表达式");
+    if (alert && !Number.isFinite(Number(f.get("value"))))
+      return reject("value", "请输入有效阈值");
+    invalid("");
     const body = alert
       ? {
           name,
@@ -147,7 +175,7 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
           name,
           description: f.get("description"),
           ...(formula && {
-            expression: f.get("expression"),
+            expression,
             ...(groups && {
               group_id: f.get("group") ? Number(f.get("group")) : null,
             }),
@@ -163,13 +191,20 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
   }
   return (
     <div className="rules">
-      <h3>{kinds[kind]}</h3>
-      <p role="status">{error || (busy ? "处理中…" : "")}</p>
+      <h3 tabIndex={-1} ref={heading}>
+        {kinds[kind]}
+      </h3>
+      <p role="status" aria-atomic="true">
+        {busy ? "处理中…" : error || notice}
+      </p>
       {error && (
         <button
           disabled={busy}
           onClick={() => {
             edit(undefined);
+            remove(undefined);
+            notify("");
+            invalid("");
             reload((t) => t + 1);
           }}
         >
@@ -182,8 +217,28 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
             <small>提醒以服务端记录为准，保存规则不代表邮件已开通。</small>
           )}
           {!items.length && <p>暂无记录</p>}
+          {!!items.length && (
+            <button
+              disabled={busy}
+              onClick={() => {
+                edit(undefined);
+                invalid("");
+                remove(undefined);
+                requestAnimationFrame(() =>
+                  editor.current?.querySelector("input")?.focus(),
+                );
+              }}
+            >
+              跳至新增表单
+            </button>
+          )}
           {items.map((item) => (
-            <div className="rule" key={item.id}>
+            <div
+              className="rule"
+              key={item.id}
+              role="group"
+              aria-label={item.name}
+            >
               <b>{item.name}</b>
               {alert ? (
                 <>
@@ -203,7 +258,7 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                     <small>上次触发 {time(item.last_triggered_at)}</small>
                   )}
                   <button
-                    disabled={busy}
+                    disabled={busy || !!target || !!pending}
                     onClick={() =>
                       void change(kind + "/" + item.id + "/toggle", "PUT", {
                         is_active: !item.is_active,
@@ -223,8 +278,15 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                   )}
                   <small>{item.description}</small>
                   <button
-                    disabled={busy || (formula && item.version == null)}
-                    onClick={() => edit(item)}
+                    disabled={
+                      busy || !!pending || (formula && item.version == null)
+                    }
+                    onClick={() => {
+                      invalid("");
+                      notify("");
+                      edit(item);
+                      editor.current?.querySelector("input")?.focus();
+                    }}
                   >
                     编辑
                   </button>
@@ -232,27 +294,64 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
               )}
               {pending === item ? (
                 <>
+                  <p>确定删除“{item.name}”吗？删除后无法恢复。</p>
                   <button
                     disabled={busy}
                     onClick={() => void change(kind + "/" + item.id, "DELETE")}
                   >
                     确认删除
                   </button>
-                  <button onClick={() => remove(undefined)}>取消</button>
+                  <button
+                    ref={confirm}
+                    disabled={busy}
+                    onClick={() => remove(undefined)}
+                  >
+                    取消
+                  </button>
                 </>
               ) : (
-                <button disabled={busy} onClick={() => remove(item)}>
+                <button
+                  disabled={busy || !!target || !!pending}
+                  onClick={() => remove(item)}
+                >
                   删除
                 </button>
               )}
             </div>
           ))}
-          <form key={target?.id ?? "new"} onSubmit={submit}>
+          <form
+            ref={editor}
+            aria-busy={busy}
+            key={target?.id ?? "new"}
+            onSubmit={submit}
+            onInput={() => invalid("")}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Escape" &&
+                target &&
+                !busy &&
+                !e.nativeEvent.isComposing
+              ) {
+                e.preventDefault();
+                e.stopPropagation();
+                edit(undefined);
+                invalid("");
+                heading.current?.focus();
+              }
+            }}
+          >
+            <h4>
+              {target
+                ? "编辑 · " + target.name
+                : "新增" + (alert ? "提醒" : formula ? "公式" : "分组")}
+            </h4>
             <label>
               名称
               <input
                 required
                 name="name"
+                readOnly={busy}
+                enterKeyHint="next"
                 maxLength={80}
                 defaultValue={target?.name}
               />
@@ -263,6 +362,9 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                   基金代码
                   <input
                     name="code"
+                    readOnly={busy}
+                    maxLength={6}
+                    title="请输入六位数字，留空表示全部基金"
                     inputMode="numeric"
                     pattern="[0-9]{6}"
                     placeholder="六位代码，留空为全部"
@@ -270,7 +372,7 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                 </label>
                 <label>
                   指标
-                  <select name="field">
+                  <select name="field" disabled={busy}>
                     {Object.entries(fields).map(([k, v]) => (
                       <option key={k} value={k}>
                         {v}
@@ -280,7 +382,7 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                 </label>
                 <label>
                   条件
-                  <select name="op">
+                  <select name="op" disabled={busy}>
                     {[">", "<", ">=", "<="].map((op) => (
                       <option key={op}>{op}</option>
                     ))}
@@ -288,7 +390,18 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                 </label>
                 <label>
                   阈值
-                  <input name="value" type="number" step="any" required />
+                  <input
+                    name="value"
+                    readOnly={busy}
+                    inputMode="decimal"
+                    type="number"
+                    step="any"
+                    required
+                    aria-describedby="threshold-hint"
+                  />
+                  <small id="threshold-hint">
+                    百分比指标请直接填数值，如 2 表示 2%。
+                  </small>
                 </label>
               </>
             ) : (
@@ -296,7 +409,11 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                 {formula && groups && (
                   <label>
                     所属分组
-                    <select name="group" defaultValue={target?.group_id ?? ""}>
+                    <select
+                      disabled={busy}
+                      name="group"
+                      defaultValue={target?.group_id ?? ""}
+                    >
                       <option value="">不分组</option>
                       {groups.map((g) => (
                         <option value={g.id} key={g.id}>
@@ -307,7 +424,7 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                   </label>
                 )}
                 {formula && (
-                  <small>
+                  <small id="formula-help">
                     最多 10 条。可使用 close、nav、premium_rate 等字段，例如
                     close - nav。
                   </small>
@@ -317,6 +434,10 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                     表达式
                     <input
                       name="expression"
+                      spellCheck={false}
+                      readOnly={busy}
+                      autoCapitalize="none"
+                      aria-describedby="formula-help"
                       required
                       defaultValue={target?.expression}
                     />
@@ -326,18 +447,28 @@ function Manager({ auth, fail, kind }: Props & { kind: Kind }) {
                   说明
                   <input
                     name="description"
+                    readOnly={busy}
                     defaultValue={target?.description ?? ""}
                   />
                 </label>
               </>
             )}
-            <button disabled={busy} className="primary">
+            <p role="status">{fieldError || error}</p>
+            <button disabled={busy || !!pending} className="primary">
               {target
                 ? "保存更改"
                 : "新增" + (alert ? "提醒" : formula ? "公式" : "分组")}
             </button>
             {target && (
-              <button type="button" onClick={() => edit(undefined)}>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  edit(undefined);
+                  invalid("");
+                  heading.current?.focus();
+                }}
+              >
                 取消编辑
               </button>
             )}

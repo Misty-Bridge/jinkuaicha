@@ -369,6 +369,7 @@ test("窄屏卡片、指标设置、空态和服务异常", async ({ page }) => 
     await page.getByText(fund.name).click();
     await fits();
     await page.keyboard.press("Escape");
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
     await page.getByText("用户中心").click();
     await fits();
     await page.keyboard.press("Escape");
@@ -914,4 +915,38 @@ test("日线按范围请求、过期响应、空表、HTML 错误与重试", asy
   await chart.getByText("重新获取日线").click();
   await expect(chart.getByRole("img")).toBeVisible();
   expect(ranges).toEqual(["30", "90", "180", "365", "365"]);
+});
+
+test("详情资源加载时 Escape 可关闭，迟到的资源不会重开弹窗", async ({
+  page,
+}) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const asset = /\/assets\/detail-[\w-]+\.js$/;
+  await page.route(asset, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  try {
+    await setup(page);
+    const ready = page.waitForResponse(asset);
+    await page.getByText(fund.name).click();
+    await expect(page.getByRole("dialog", { name: "加载详情" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+    await page.getByText("用户中心").click();
+    release();
+    await (await ready).finished();
+    await expect(page.locator("dialog[open]")).toHaveCount(1);
+    await expect(page.getByLabel("邮箱", { exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByText(fund.name).click();
+    await expect(page.getByRole("dialog", { name: fund.name })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+  } finally {
+    release();
+  }
 });

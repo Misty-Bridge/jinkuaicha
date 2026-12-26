@@ -144,7 +144,7 @@ export async function request(
   return data;
 }
 export type Board = "lof" | "etf" | "favorites";
-export async function list(
+async function fetchPage(
   query: string,
   signal: AbortSignal,
   subset?: string[],
@@ -254,3 +254,103 @@ export function tone(n?: number | null) {
 }
 export const cross = (f: Fund) =>
   f.fund_type === "QDII" || f.fund_type === "指数型-海外股票";
+export function time(value?: string | null) {
+  if (!value) return "时点未知";
+  if (!/(Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value)))
+    return value.replace("T", " ");
+  return new Date(value).toLocaleString("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    hour12: false,
+  });
+}
+
+type Page = Awaited<ReturnType<typeof fetchPage>>;
+type Flight = {
+  controller: AbortController;
+  result: Promise<Page>;
+  readers: number;
+};
+const pending = new Map<string, Flight>();
+const recent = new Map<string, { page: Page; expires: number }>();
+
+export function invalidatePages() {
+  recent.clear();
+  for (const f of pending.values()) f.controller.abort();
+  pending.clear();
+}
+
+// Only anonymous board GETs share a flight. Searches and private subsets
+// remain bound to the caller and never enter the page cache.
+export async function list(
+  query: string,
+  signal: AbortSignal,
+  subset?: string[],
+) {
+  signal.throwIfAborted();
+  const params = new URLSearchParams(query);
+  if (
+    subset ||
+    params.has("search") ||
+    !["lof", "etf"].includes(params.get("filter_mode") ?? "")
+  )
+    return fetchPage(query, signal, subset);
+  const now = Date.now();
+  for (const [key, item] of recent) if (item.expires <= now) recent.delete(key);
+  const cached = recent.get(query);
+  if (cached && navigator.onLine) return cached.page;
+  let flight = pending.get(query);
+  if (!flight) {
+    const controller = new AbortController();
+    const result = fetchPage(query, controller.signal)
+      .then((page) => {
+        controller.signal.throwIfAborted();
+        if (
+          navigator.onLine &&
+          page.rows.length &&
+          page.rows.length <= Number(params.get("size"))
+        ) {
+          for (const [key, entry] of recent) {
+            if (
+              entry.page.meta.latest_trading_date !==
+                page.meta.latest_trading_date ||
+              entry.page.meta.data_timestamp !== page.meta.data_timestamp
+            )
+              recent.delete(key);
+          }
+          const first = recent.keys().next();
+          if (recent.size >= 6 && !first.done) recent.delete(first.value);
+          recent.set(query, { page, expires: Date.now() + 12000 });
+        }
+        return page;
+      })
+      .finally(() => {
+        if (pending.get(query)?.controller === controller)
+          pending.delete(query);
+      });
+    flight = { controller, result, readers: 0 };
+    pending.set(query, flight);
+  }
+  const shared = flight;
+  shared.readers++;
+  let released = false;
+  function release() {
+    if (released) return;
+    released = true;
+    signal.removeEventListener("abort", release);
+    if (--shared.readers === 0)
+      queueMicrotask(() => {
+        if (!shared.readers && pending.get(query) === shared) {
+          pending.delete(query);
+          shared.controller.abort();
+        }
+      });
+  }
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    const value = await shared.result;
+    signal.throwIfAborted();
+    return value;
+  } finally {
+    release();
+  }
+}

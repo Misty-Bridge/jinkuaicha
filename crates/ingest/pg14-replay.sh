@@ -98,6 +98,12 @@ assert sql("SELECT sum(pending_close) FROM jkc_publish.replay_coverage")=='530'
 assert sql("SELECT count(*) FROM fund_snapshot WHERE close IS NOT NULL AND NOT is_suspended AND premium_rate IS NOT NULL AND purchase_status='open'")=='1924'
 print('synthetic baseline: 2099 selected, 530 pending, 1 explicit delisting, 1924 visible')
 assert sql("SELECT NOT has_table_privilege('jkc_ingest','trade_calendar','UPDATE') AND NOT has_table_privilege('jkc_ingest','jkc_publish.replay_slots','INSERT') AND NOT has_table_privilege('jkc_ingest','fund_holdings','SELECT')")=='t'
+# Verify locks retained by the actual owner function before COMMIT.
+sql("BEGIN; SET LOCAL ROLE jkc_ingest; SELECT jkc_publish.refresh_snapshot()")
+assert sql("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND relation='public.fund_snapshot'::regclass AND granted AND mode='ExclusiveLock'")=='1'
+assert sql("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND relation='public.fund_snapshot'::regclass AND granted AND mode='AccessExclusiveLock'")=='0'
+sql("ROLLBACK")
+print('concurrent refresh lock verified')
 codes=[str(i) for i in range(501000,501412)]+[str(i) for i in range(510000,511687)]
 def qt(code):
  f=['']*39
@@ -170,6 +176,27 @@ cp /run/data/202606121000-qt-0000.json "$first"
 check 0
 n=0
 for job in quote bar nav archive; do
+ # Break the concurrent-refresh prerequisite in the disposable fixture only.
+ # A failed refresh must roll back the NAV writes and both receipts.
+ if [[ "$job" == nav ]]; then
+   pg python3 - <<'PY'
+exec(open('/run/setup/db.py').read())
+h=conn('jkc_market_replay')
+sql("SET ROLE jkc_ddl; DROP INDEX public.idx_snapshot_code")
+pq.PQfinish(h)
+PY
+   reject nav1
+   check 2
+   pg python3 - <<'PY'
+exec(open('/run/setup/db.py').read())
+h=conn('jkc_market_replay')
+assert sql("SELECT count(*) FROM fund_daily WHERE trade_date='2026-06-12'")=='0'
+assert sql("SELECT count(*) FROM fund_fee WHERE fetched_at='2026-06-12 22:02+08'")=='0'
+sql("SET ROLE jkc_ddl; CREATE UNIQUE INDEX idx_snapshot_code ON public.fund_snapshot(code)")
+print('missing-index rollback verified')
+pq.PQfinish(h)
+PY
+ fi
  if [[ "$job" == archive ]]; then
    reject archive1
    check 3

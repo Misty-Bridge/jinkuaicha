@@ -43,7 +43,8 @@ async function complete(cache: Cache, r: Response | undefined) {
 const load = (path: string) =>
   fetch(path, {
     credentials: "omit",
-    cache: "no-store",
+    // Reuse immutable Vite hashes already fetched by the current navigation.
+    cache: path.startsWith("/assets/") ? "force-cache" : "no-store",
     redirect: "error",
     signal: AbortSignal.timeout(12000),
   });

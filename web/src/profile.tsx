@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   credentialsFor,
@@ -49,26 +49,45 @@ export function Identity({
     [image, show] = useState<Blob>(),
     [url, link] = useState(""),
     [status, say] = useState(""),
-    [busy, wait] = useState(true);
+    [busy, wait] = useState(true),
+    [retry, setRetry] = useState(false),
+    [attempt, reload] = useState(0);
+  const operation = useRef<AbortController | null>(null);
+  const saved = useRef(auth.user.nickname ?? "");
   function error(e: unknown) {
     say(message(e));
     if (e instanceof Failure && e.status === 401) fail(e, auth);
   }
   useEffect(() => {
     const c = new AbortController();
+    operation.current = c;
+    setRetry(false);
+    wait(true);
+    say("正在读取个人资料…");
     request("auth/me", { auth, signal: c.signal })
       .then(async (r) => {
         const user = profile.parse(r.data);
         if (user.id !== auth.user.id) throw new Failure(401);
+        if (c.signal.aborted) return;
+        saved.current = user.nickname;
         set(user.nickname);
-        if (avatars && user.has_avatar) show(await avatar(auth, c.signal));
+        if (avatars && user.has_avatar) {
+          const png = await avatar(auth, c.signal);
+          if (!c.signal.aborted) show(png);
+        }
+        if (!c.signal.aborted) say("");
       })
       .catch((e) => {
-        if (!c.signal.aborted) error(e);
+        if (!c.signal.aborted) {
+          error(e);
+          setRetry(true);
+        }
       })
-      .finally(() => wait(false));
+      .finally(() => {
+        if (!c.signal.aborted) wait(false);
+      });
     return () => c.abort();
-  }, [auth, avatars]);
+  }, [auth, avatars, attempt]);
   useEffect(() => {
     if (!image) return;
     const src = URL.createObjectURL(image);
@@ -76,19 +95,38 @@ export function Identity({
     return () => URL.revokeObjectURL(src);
   }, [image]);
   async function upload(file: File) {
-    if (file.size > 32768 || file.type !== "image/png") {
+    if (busy) return;
+    if (!file.size || file.size > 32768 || file.type !== "image/png") {
       say("请选择不超过 32 KiB 的 PNG 图片");
       return;
     }
+    const signal = operation.current?.signal;
+    if (!signal || signal.aborted) return;
     wait(true);
+    say("正在检查头像…");
     try {
-      await avatar(auth, new AbortController().signal, file);
+      const bitmap = await createImageBitmap(file).catch(() => undefined);
+      if (!bitmap) {
+        say("图片无法读取，请重新选择 PNG 文件");
+        return;
+      }
+      const valid = bitmap.width <= 512 && bitmap.height <= 512;
+      bitmap.close();
+      if (!valid) {
+        say("头像宽高不能超过 512 像素");
+        return;
+      }
+      if (signal.aborted) return;
+      say("正在上传头像…");
+      await avatar(auth, signal, file);
+      if (signal.aborted) return;
+      setRetry(false);
       show(file);
       say("头像已更新");
     } catch (e) {
-      error(e);
+      if (!signal.aborted) error(e);
     } finally {
-      wait(false);
+      if (!signal.aborted) wait(false);
     }
   }
   return (
@@ -98,23 +136,37 @@ export function Identity({
       <form
         onSubmit={async (e) => {
           e.preventDefault();
+          if (busy) return;
+          const nickname = name.trim();
+          if (/[<>]/.test(nickname)) {
+            say("昵称不能包含尖括号");
+            e.currentTarget.querySelector("input")?.focus();
+            return;
+          }
+          const signal = operation.current?.signal;
+          if (!signal || signal.aborted) return;
           wait(true);
+          say("正在保存昵称…");
           try {
             const updated = profile.parse(
               (
                 await request("auth/me", {
                   method: "PATCH",
                   auth,
-                  body: { nickname: name },
+                  signal,
+                  body: { nickname },
                 })
               ).data,
             );
+            if (signal.aborted) return;
+            if (updated.id !== auth.user.id) throw new Failure(401);
+            saved.current = updated.nickname;
             set(updated.nickname);
             say("昵称已保存");
           } catch (e) {
-            error(e);
+            if (!signal.aborted) error(e);
           } finally {
-            wait(false);
+            if (!signal.aborted) wait(false);
           }
         }}
       >
@@ -122,11 +174,19 @@ export function Identity({
           昵称
           <input
             maxLength={32}
+            autoComplete="nickname"
+            enterKeyHint="done"
+            readOnly={busy}
             value={name}
-            onChange={(e) => set(e.target.value)}
+            onChange={(e) => {
+              set(e.target.value);
+              say("");
+            }}
           />
         </label>
-        <button disabled={busy}>保存昵称</button>
+        <button disabled={busy || name.trim() === saved.current}>
+          保存昵称
+        </button>
       </form>
       {avatars ? (
         <label>
@@ -146,6 +206,14 @@ export function Identity({
         <p>头像服务暂未开放。</p>
       )}
       <p role="status">{status}</p>
+      {retry && !busy && (
+        <button
+          disabled={name !== saved.current}
+          onClick={() => reload((n) => n + 1)}
+        >
+          重新加载个人资料
+        </button>
+      )}
     </details>
   );
 }
@@ -180,6 +248,18 @@ export function Management({
     [status, say] = useState("");
   const [chosen, choose] = useState<{ person: Person; action: AdminAction }>();
   const [metric, report] = useState("");
+  const [failed, setFailed] = useState(false);
+  const listRequest = useRef<AbortController | null>(null);
+  const confirm = useRef<HTMLInputElement>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => () => listRequest.current?.abort(), []);
+  useEffect(() => {
+    if (chosen) confirm.current?.focus();
+    else if (trigger.current) {
+      trigger.current.focus();
+      trigger.current = null;
+    }
+  }, [chosen]);
   async function monitor() {
     wait(true);
     report("");
@@ -206,29 +286,38 @@ export function Management({
     }
   }
   async function load(stack: string[]) {
+    listRequest.current?.abort();
+    const c = (listRequest.current = new AbortController());
+    setFailed(false);
     wait(true);
     say("");
     choose(undefined);
     try {
       const result = await request(
         "admin/users" + (stack.length ? "?after=" + stack.at(-1) : ""),
-        { auth },
+        { auth, signal: c.signal },
       );
+      if (c.signal.aborted) return;
       set(person.array().parse(result.data));
       cursor(stack);
     } catch (e) {
-      set([]);
+      if (c.signal.aborted) return;
+      setFailed(true);
       say(message(e));
       if (e instanceof Failure && e.status === 401) fail(e, auth);
     } finally {
-      wait(false);
+      if (!c.signal.aborted) wait(false);
     }
   }
   return (
     <details
       onToggle={(e) => {
         if (e.currentTarget.open) void load([]);
-        else choose(undefined);
+        else {
+          listRequest.current?.abort();
+          choose(undefined);
+          set([]);
+        }
       }}
     >
       <summary>账号管理</summary>
@@ -239,9 +328,20 @@ export function Management({
         查询连接状态
       </button>
       <p role="status">{metric}</p>
+      {failed && (
+        <button disabled={busy} onClick={() => void load(after)}>
+          重新加载账号
+        </button>
+      )}
+      {!busy && !failed && !page.length && <p>本组暂无账号</p>}
       {!chosen &&
         page.map((p) => (
-          <div className="rule" key={p.id}>
+          <div
+            className="rule"
+            key={p.id}
+            role="group"
+            aria-label={p.nickname || "未设置昵称"}
+          >
             <p>
               {p.nickname || "未设置昵称"} ·{" "}
               {p.role === "admin" ? "管理员" : "用户"} ·{" "}
@@ -273,7 +373,8 @@ export function Management({
                     <button
                       key={action}
                       disabled={busy}
-                      onClick={() => {
+                      onClick={(e) => {
+                        trigger.current = e.currentTarget;
                         choose({ person: p, action });
                         say("");
                       }}
@@ -328,6 +429,8 @@ export function Management({
           <label>
             管理员当前密码
             <input
+              ref={confirm}
+              readOnly={busy}
               name="password"
               type="password"
               autoComplete="current-password"
@@ -383,9 +486,10 @@ export function Closure({
       <form
         onSubmit={async (e) => {
           e.preventDefault();
+          if (busy) return;
           const form = e.currentTarget;
           wait(true);
-          say("");
+          say("正在提交注销申请…");
           try {
             const response = await request("auth/close", {
               method: "POST",
@@ -421,13 +525,14 @@ export function Closure({
           当前密码
           <input
             type="password"
+            readOnly={busy}
             name="password"
             autoComplete="current-password"
             required
           />
         </label>
         <label>
-          <input type="checkbox" required />{" "}
+          <input type="checkbox" disabled={busy} required />{" "}
           我理解上述后果，确认永久注销当前账号
         </label>
         <button disabled={busy}>确认注销</button>

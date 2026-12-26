@@ -26,7 +26,7 @@ CREATE OR REPLACE FUNCTION jkc_publish.refresh_snapshot() RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog,pg_temp
     AS $body$
     BEGIN
-      REFRESH MATERIALIZED VIEW public.fund_snapshot;
+      REFRESH MATERIALIZED VIEW CONCURRENTLY public.fund_snapshot;
     END
     $body$;
 REVOKE ALL ON FUNCTION jkc_publish.refresh_snapshot() FROM PUBLIC;

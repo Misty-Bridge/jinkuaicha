@@ -330,8 +330,10 @@ test("相邻版本资源切换失败不替换首页，旧标签与最近两代�
     await first.waitForFunction(() => !!navigator.serviceWorker.controller);
     await first.evaluate(() => caches.open("keep-my-cache").then(() => true));
     await check(first, "aaa111");
-    release = "bbb222";
     for (const fail of ["js", "css"]) {
+      // A hashed asset is immutable. Give each broken build a fresh URL
+      // so a good stylesheet from the first attempt cannot hide the second fault.
+      release = fail === "js" ? "bad111" : "bad222";
       broken = fail;
       const before = failures;
       await next.goto(root);
@@ -343,6 +345,7 @@ test("相邻版本资源切换失败不替换首页，旧标签与最近两代�
       await ctx.setOffline(false);
     }
     broken = "";
+    release = "bbb222";
     await next.reload();
     await check(next, "bbb222");
     await ctx.setOffline(true);

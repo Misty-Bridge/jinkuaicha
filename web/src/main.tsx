@@ -12,6 +12,7 @@ async function quotes(
     if (
       !__CLOSING_PIN__ ||
       signal.aborted ||
+      (e instanceof DOMException && e.name === "AbortError") ||
       (e instanceof Failure &&
         e.status >= 400 &&
         e.status < 500 &&
@@ -24,7 +25,14 @@ async function quotes(
 import workerURL from "./sw.ts?worker&url";
 import { Columns, guestPreferences, labels, readColumns } from "./columns";
 import { Card, metric, Dates } from "./cards";
-import { useEffect, useState } from "react";
+import {
+  Component,
+  type ComponentProps,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowDown,
@@ -43,6 +51,7 @@ import {
 } from "lucide-react";
 import {
   list,
+  invalidatePages,
   request,
   type Board,
   type Fund,
@@ -60,7 +69,65 @@ import {
   useAccount,
   type Settings,
 } from "./account";
-import { Detail } from "./detail";
+type DetailView = typeof import("./detail").Detail;
+let loadedDetail: DetailView | undefined;
+function Detail(props: ComponentProps<DetailView>) {
+  // Keep Escape active across the frame where the loading dialog unmounts
+  // and the detail dialog has not called showModal() yet.
+  const { close } = props;
+  useLayoutEffect(() => {
+    function dismiss(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented)
+        return;
+      event.preventDefault();
+      close();
+    }
+    window.addEventListener("keydown", dismiss, true);
+    return () => window.removeEventListener("keydown", dismiss, true);
+  }, [close]);
+  const [View, setView] = useState(() => loadedDetail);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (View) return;
+    let active = true;
+    void import("./detail").then(
+      ({ Detail }) => {
+        loadedDetail = Detail;
+        if (active) setView(() => Detail);
+      },
+      () => {
+        if (active) setFailed(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [View]);
+  if (View) return <View {...props} />;
+  return (
+    <Modal title={failed ? "详情暂时无法打开" : "加载详情"} close={props.close}>
+      <p>{failed ? "请检查网络，刷新页面后重试。" : "正在加载…"}</p>
+    </Modal>
+  );
+}
+class DetailBoundary extends Component<{
+  close: () => void;
+  children: ReactNode;
+}> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? (
+      <Modal title="详情暂时无法打开" close={this.props.close}>
+        <p>请检查网络，刷新页面后重试。</p>
+      </Modal>
+    ) : (
+      this.props.children
+    );
+  }
+}
 import "./style.css";
 let agreed = false;
 try {
@@ -115,6 +182,7 @@ function App() {
     [offline, disconnect] = useState(!navigator.onLine);
   const [tick, bump] = useState(0);
   function refresh() {
+    invalidatePages();
     bump((t) => t + 1);
   }
   function update(p: Partial<typeof q>) {
@@ -186,10 +254,12 @@ function App() {
     function connectivity() {
       disconnect(!navigator.onLine);
       if (navigator.onLine) refresh();
+      else invalidatePages();
     }
     window.addEventListener("hashchange", navigate);
     window.addEventListener("online", connectivity);
     window.addEventListener("offline", connectivity);
+    window.addEventListener("pagehide", invalidatePages);
     const t = setInterval(() => {
       if (!document.hidden && navigator.onLine) refresh();
     }, 300000);
@@ -198,14 +268,20 @@ function App() {
       window.removeEventListener("hashchange", navigate);
       window.removeEventListener("online", connectivity);
       window.removeEventListener("offline", connectivity);
+      window.removeEventListener("pagehide", invalidatePages);
     };
   }, []);
+  const [composing, compose] = useState(false);
   useEffect(() => {
+    if (composing) return;
     const normalized = search.trim();
     if (normalized === q.search) return;
-    const id = setTimeout(() => update({ search: normalized }), 300);
+    const id = setTimeout(
+      () => update({ search: normalized }),
+      !normalized || /^\d{6}$/.test(normalized) ? 0 : 150,
+    );
     return () => clearTimeout(id);
-  }, [search, q.search]);
+  }, [search, q.search, composing]);
   const fav = board === "favorites";
   const params = new URLSearchParams({
     page: String(q.page),
@@ -306,6 +382,55 @@ function App() {
       });
     return () => c.abort();
   }, [enabled, query, tick, q.page, subset]);
+  useEffect(() => {
+    if (
+      !snap ||
+      closing ||
+      busy ||
+      error ||
+      fav ||
+      offline ||
+      search ||
+      q.search ||
+      q.page !== 1 ||
+      pages < 2 ||
+      q.size > 50
+    )
+      return;
+    const connection = (
+      navigator as Navigator & {
+        connection?: { saveData?: boolean; effectiveType?: string };
+      }
+    ).connection;
+    if (connection?.saveData || /2g|3g/.test(connection?.effectiveType ?? ""))
+      return;
+    const c = new AbortController();
+    const timer = setTimeout(() => {
+      if (document.hidden || !navigator.onLine) return;
+      const next = new URLSearchParams(query);
+      next.set("page", "2");
+      void list(next.toString(), c.signal).catch(() => {
+        /* Retry on navigation. */
+      });
+    }, 650);
+    return () => {
+      clearTimeout(timer);
+      c.abort();
+    };
+  }, [
+    snap,
+    closing,
+    busy,
+    error,
+    fav,
+    offline,
+    search,
+    q.search,
+    q.page,
+    q.size,
+    pages,
+    query,
+  ]);
   function star(f: Fund) {
     const on = !!a.codes?.includes(f.code);
     return (
@@ -516,6 +641,8 @@ function App() {
                 placeholder="搜索基金名称或代码"
                 maxLength={64}
                 value={search}
+                onCompositionStart={() => compose(true)}
+                onCompositionEnd={() => compose(false)}
                 onChange={(e) => type(e.target.value)}
               />
             </label>
@@ -945,12 +1072,14 @@ function App() {
         </Modal>
       ) : (
         detail && (
-          <Detail
-            row={detail}
-            estimated={estimated}
-            close={() => show(undefined)}
-            star={star(detail)}
-          />
+          <DetailBoundary close={() => show(undefined)}>
+            <Detail
+              row={detail}
+              estimated={estimated}
+              close={() => show(undefined)}
+              star={star(detail)}
+            />
+          </DetailBoundary>
         )
       )}
     </>

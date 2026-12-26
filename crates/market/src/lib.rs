@@ -2,6 +2,7 @@ mod assets;
 mod data;
 pub mod math;
 mod profit;
+mod queue;
 mod supplement;
 use axum::{
     extract::{rejection::QueryRejection, Path, Query, State},
@@ -26,6 +27,7 @@ pub struct Feed {
 struct Market {
     pool: Option<PgPool>,
     database_feed: bool,
+    queue: queue::Queue,
     updates: data::Updates,
     feed: Arc<dyn Fn() -> Arc<Feed> + Send + Sync>,
 }
@@ -68,6 +70,7 @@ fn routes(
         .with_state(Market {
             pool,
             database_feed,
+            queue: Default::default(),
             updates: Default::default(),
             feed: Arc::new(feed),
         })
@@ -191,8 +194,28 @@ async fn selection(
     )
 }
 
-async fn list(State(m): State<Market>, q: Result<Query<Params>, QueryRejection>) -> Reply {
-    fetch(m, q.map_err(|_| bad())?.0, None).await
+async fn list(
+    State(m): State<Market>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
+    q: Result<Query<Params>, QueryRejection>,
+) -> Reply {
+    let q = q.map_err(|_| bad())?.0;
+    if m.database_feed && q.codes.is_none() && q.search.is_none() {
+        match m.queue.join(raw.unwrap_or_default()) {
+            queue::Slot::Leader(mut leader) => {
+                let result = read(m, q, None, Some(&mut leader)).await;
+                leader.publish(&result);
+                return result;
+            }
+            queue::Slot::Wait(rx) => {
+                if let Ok(result) = rx.await {
+                    return result;
+                }
+            }
+            queue::Slot::Direct => {}
+        }
+    }
+    fetch(m, q, None).await
 }
 async fn detail(State(m): State<Market>, Path(code): Path<String>) -> Reply {
     fetch(m, Params::default(), Some(code6(code)?)).await
@@ -511,7 +534,16 @@ fn point(row: &mut Value) -> math::Quote {
 
 #[cfg(test)]
 mod perf;
-async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
+async fn fetch(m: Market, q: Params, code: Option<String>) -> Reply {
+    read(m, q, code, None).await
+}
+
+async fn read(
+    m: Market,
+    mut q: Params,
+    code: Option<String>,
+    leader: Option<&mut queue::Leader>,
+) -> Reply {
     let page = q.page.unwrap_or(1);
     let size = q.size.unwrap_or(50);
     if page == 0
@@ -547,7 +579,20 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
         .filter(|(_, v)| matches!((q.amount_min,v.amount),(Some(min),Some(a)) if a>=min))
         .map(|(k, _)| k.as_str())
         .collect();
-    let cols=sqlx::query_scalar::<_,String>("SELECT attname::text FROM pg_attribute WHERE attrelid='fund_snapshot'::regclass AND attnum>0 AND NOT attisdropped").fetch_all(pool).await.map_err(|_|unavailable())?;
+    let capabilities = if m.database_feed {
+        format!("coalesce(has_table_privilege(to_regclass('ingest_point'),'SELECT'),false),{CAN_ESTIMATE}")
+    } else {
+        "false,false".to_owned()
+    };
+    let probe=format!("SELECT ARRAY(SELECT attname::text FROM pg_attribute WHERE attrelid='fund_snapshot'::regclass AND attnum>0 AND NOT attisdropped),{capabilities}");
+    let mut conn = pool.acquire().await.map_err(|_| unavailable())?;
+    let (cols, price, estimate) = sqlx::query_as::<_, (Vec<String>, bool, bool)>(&probe)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| unavailable())?;
+    if let Some(leader) = leader {
+        leader.seal();
+    }
     let mut overlay = Vec::new();
     if !q.show_suspended.unwrap_or(false)
         || !q.show_missing_premium.unwrap_or(false)
@@ -564,9 +609,7 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
     }
     let mut sql = statement(&q, &cols, code.is_some());
     if m.database_feed {
-        sql = Sources::detect(&m, pool)
-            .await?
-            .apply(sql, q.sort.as_deref());
+        sql = Sources { price, estimate }.apply(sql, q.sort.as_deref());
     } else if overlay.is_empty() {
         sql = sql
             .replace("rt.suspended", "NULL::boolean")
@@ -574,6 +617,9 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
             .replace("rt.price", "NULL::numeric");
     } else {
         sql=sql.replace("/*overlay*/","LEFT JOIN jsonb_to_recordset($14::jsonb) rt(code text,price numeric,est_nav numeric,suspended boolean) ON rt.code=s.code");
+    }
+    if code.is_none() {
+        sql=sql.replace("/*calendar*/","'latest_trading_date',(SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND trade_date <= (now() AT TIME ZONE 'Asia/Shanghai')::date),");
     }
     let query = sqlx::query_as::<_, (i64, Value, Option<Value>)>(&sql)
         .bind(q.search.filter(|s| !s.is_empty()).map(|s| format!("%{s}%")))
@@ -596,12 +642,16 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
     };
     #[cfg(test)]
     let db_start = std::time::Instant::now();
-    let rows = query.fetch_all(pool).await.map_err(|_| unavailable())?;
+    let rows = query
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|_| unavailable())?;
+    drop(conn);
     #[cfg(test)]
     let db_elapsed = db_start.elapsed().as_micros();
     let total = rows.first().map_or(0, |r| r.0);
     let mut live = false;
-    let kpi = rows.first().map(|r| r.1.clone()).unwrap_or_default();
+    let mut kpi = rows.first().map(|r| r.1.clone()).unwrap_or_default();
     let mut data = Vec::with_capacity(rows.len());
     for mut row in rows.into_iter().filter_map(|r| r.2) {
         let db_quote = point(&mut row);
@@ -649,7 +699,9 @@ async fn fetch(m: Market, mut q: Params, code: Option<String>) -> Reply {
             .map(success)
             .ok_or_else(|| fail(StatusCode::NOT_FOUND, "fund not found"));
     }
-    let latest=sqlx::query_scalar::<_,Option<NaiveDate>>("SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND trade_date <= (now() AT TIME ZONE 'Asia/Shanghai')::date").fetch_one(pool).await.map_err(|_|unavailable())?;
+    let latest = kpi
+        .as_object_mut()
+        .and_then(|o| o.remove("latest_trading_date"));
 
     let mut out = success(data);
     out.0["meta"] = json!({"kpi":kpi,"page":page,"size":size,"total":total,"total_pages":(total+i64::from(size)-1)/i64::from(size),

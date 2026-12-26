@@ -1,5 +1,13 @@
 import { useState, useEffect, useRef } from "react";
-import { ArrowUp, ArrowDown, GripVertical } from "lucide-react";
+import {
+  ArrowUp,
+  ArrowDown,
+  GripVertical,
+  LayoutList,
+  Columns2,
+  ChartNoAxesCombined,
+  ListChecks,
+} from "lucide-react";
 import { z } from "zod";
 import { Modal, settings, type Settings } from "./account";
 import { request, message, type Session } from "./api";
@@ -27,6 +35,12 @@ export const labels = {
 export type Column = keyof typeof labels;
 const keys = Object.keys(labels) as Column[];
 export const standard = keys.slice(0, 5);
+const icons: Record<string, typeof LayoutList> = {
+  行情概览: LayoutList,
+  净值对照: Columns2,
+  成交分析: ChartNoAxesCombined,
+  申购与状态: ListChecks,
+};
 const builtins: Record<string, Column[]> = {
   行情概览: standard,
   净值对照: [
@@ -337,16 +351,20 @@ export function Columns({
           基金名称和当前折溢价固定显示。
         </p>
         <fieldset disabled={busy}>
-          <div className="templates">
-            {Object.entries(builtins).map(([n, cols]) => (
-              <button
-                key={n}
-                aria-pressed={draft.join() === cols.join()}
-                onClick={() => usePreset(cols)}
-              >
-                {n}
-              </button>
-            ))}
+          <div className="templates" role="group" aria-label="常用预设">
+            {Object.entries(builtins).map(([n, cols]) => {
+              const Icon = icons[n] ?? LayoutList;
+              return (
+                <button
+                  key={n}
+                  aria-pressed={draft.join() === cols.join()}
+                  onClick={() => usePreset(cols)}
+                >
+                  <Icon aria-hidden />
+                  {n}
+                </button>
+              );
+            })}
           </div>
           {items.length > 0 && (
             <div className="savedViews">
@@ -404,6 +422,16 @@ export function Columns({
           <div className="savedViews">
             <input
               aria-label="预设名称"
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.nativeEvent.isComposing &&
+                  name.trim()
+                ) {
+                  e.preventDefault();
+                  savePreset();
+                }
+              }}
               placeholder="输入新预设名称"
               value={name}
               maxLength={32}
@@ -416,7 +444,9 @@ export function Columns({
           <div className="choices">
             <div>
               <h3>已选指标 · {draft.length}</h3>
-              <small>拖动排序，或聚焦复选框后按 Alt + ↑ / ↓。</small>
+              <small id="moveHint">
+                点箭头或拖动排序。键盘可用 Alt + ↑ / ↓。
+              </small>
               {draft.map((c, i) => (
                 <div
                   key={c}
@@ -446,11 +476,15 @@ export function Columns({
                   }}
                 >
                   <GripVertical aria-hidden />
+                  <span className="rank" aria-hidden>
+                    {i + 1}
+                  </span>
                   <label>
                     <input
                       type="checkbox"
                       checked
                       onChange={() => toggle(c)}
+                      aria-describedby="moveHint"
                       aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
                       onKeyDown={(e) => {
                         if (
@@ -460,7 +494,12 @@ export function Columns({
                           e.preventDefault();
                           move(c, i + (e.key === "ArrowUp" ? -1 : 1));
                           const el = e.currentTarget;
-                          requestAnimationFrame(() => el.focus());
+                          requestAnimationFrame(() => {
+                            el.focus({ preventScroll: true });
+                            el.closest(".chosenRow")?.scrollIntoView({
+                              block: "nearest",
+                            });
+                          });
                         }
                       }}
                     />
@@ -507,7 +546,9 @@ export function Columns({
           </div>
         </fieldset>
       </div>
-      <p role="status">{error || note}</p>
+      <p role="status" aria-atomic="true">
+        {error || note}
+      </p>
       <div className="columnActions">
         <button disabled={busy} onClick={() => usePreset(standard)}>
           恢复默认

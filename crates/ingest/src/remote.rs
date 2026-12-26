@@ -267,7 +267,7 @@ async fn one(
         return Err(Fault::Stale);
     }
     if job == Job::Info {
-        sqlx::query("REFRESH MATERIALIZED VIEW fund_snapshot")
+        sqlx::query("REFRESH MATERIALIZED VIEW CONCURRENTLY fund_snapshot")
             .execute(&mut *tx)
             .await?;
     }

@@ -308,10 +308,15 @@ test("浏览器同源 Cookie 刷新、断线、跨标签退出和撤销", async 
     await expect(second.getByText("用户中心")).toBeVisible();
     await sign();
     valid = false;
+    const rejected = page.waitForResponse(
+      (r) => r.url() === origin + "/api/v1/auth/me" && r.status() === 401,
+    );
     await page.reload();
+    await rejected;
     await expect(page.getByText("用户中心")).toBeVisible();
     expect(leaks).toBe(0);
   } finally {
+    await context.unrouteAll({ behavior: "wait" });
     globalThis.fetch = original;
   }
 });

@@ -327,7 +327,7 @@ async fn apply(pool: &PgPool, input: &Input) -> Result<u64> {
         refresh |= changed > 0;
     }
     if refresh {
-        sqlx::query("REFRESH MATERIALIZED VIEW fund_snapshot")
+        sqlx::query("REFRESH MATERIALIZED VIEW CONCURRENTLY fund_snapshot")
             .execute(&mut *tx)
             .await
             .map_err(|_| DB)?;

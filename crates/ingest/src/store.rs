@@ -144,7 +144,7 @@ pub(crate) async fn persist(
         return Err(Error::Protocol("incomplete batch".into()));
     }
     if daily > 0 || (staged > 0 && batch.points.iter().any(|p| p.kind == "lsjz")) {
-        sqlx::query("REFRESH MATERIALIZED VIEW fund_snapshot")
+        sqlx::query("REFRESH MATERIALIZED VIEW CONCURRENTLY fund_snapshot")
             .execute(&mut *tx)
             .await?;
     }

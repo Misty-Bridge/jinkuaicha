@@ -1,9 +1,27 @@
-import { computeProfit, quoteResult } from "./profit";
+import { computeProfit, quoteResult, costErrors } from "./profit";
 import { premium as premium4 } from "./closing";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { z } from "zod";
 import { Modal } from "./account";
-import { fund, decimal, message, money, pct, request, type Fund } from "./api";
+import {
+  fund,
+  decimal,
+  message,
+  money,
+  pct,
+  request,
+  time,
+  type Fund,
+} from "./api";
+export { time } from "./api";
 const n = z.number().nullish();
 const detail = fund.extend({
   profit_premium_rate: n,
@@ -44,15 +62,6 @@ const points = z.array(
           : null,
     })),
 );
-export function time(value?: string | null) {
-  if (!value) return "时点未知";
-  if (!/(Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value)))
-    return value.replace("T", " ");
-  return new Date(value).toLocaleString("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    hour12: false,
-  });
-}
 const groups = ["价格与净值", "折溢价", "场内份额"] as const;
 type Group = (typeof groups)[number];
 type Row = z.infer<typeof points>[number];
@@ -96,55 +105,247 @@ function Plot({
     return () => watch.disconnect();
   }, []);
   const row = data[index]!;
-  const keys: Metric[] =
-    group === "价格与净值"
-      ? est
-        ? ["price", "nav", "est_nav"]
-        : ["price", "nav"]
-      : group === "折溢价"
-        ? ["premium_rate"]
-        : ["on_exchange_shares"];
-  const unit =
-    group === "价格与净值" ? "元" : group === "折溢价" ? "%" : "万份";
-  const series = data.flatMap((d) => keys.flatMap((k) => d[k] ?? []));
-  const bounds = group === "折溢价" ? [0, ...series] : series;
-  const low = Math.min(...bounds),
-    high = Math.max(...bounds);
-  const prices = data.flatMap((d) => d.price ?? []);
-  const range =
-    prices.length && group === "价格与净值"
-      ? decimal(Math.min(...prices), 3) +
-        " ~ " +
-        decimal(Math.max(...prices), 3) +
-        " 元"
-      : "";
-  const w = size.width,
-    h = size.height,
-    step = Math.max((high - low) / 4, unit === "元" ? 0.0001 : 0.01);
-  const mid = (low + high) / 2;
-  const tick = (v: number) => decimal(v, unit === "元" ? 4 : 2);
-  const left = Math.min(
-    w * 0.43,
-    Math.max(tick(mid + step * 2).length, tick(mid - step * 2).length) * 7.5 +
-      12,
-  );
-  const width = Math.max(1, w - left - 9);
-  const x = (i: number) =>
-    left + width * (data.length === 1 ? 0.5 : i / (data.length - 1));
-  const y = (v: number) => 12 + (h - 40) * (0.5 - (v - mid) / (4 * step));
+  const gradientId = useId();
+  // Dragging the cursor should only update the reading and marker, not rebuild every path.
+  const { keys, unit, range, left, width, x, y, paths, grid, hasData } =
+    useMemo(() => {
+      const keys: Metric[] =
+        group === "价格与净值"
+          ? est
+            ? ["price", "nav", "est_nav"]
+            : ["price", "nav"]
+          : group === "折溢价"
+            ? ["premium_rate"]
+            : ["on_exchange_shares"];
+      const unit =
+        group === "价格与净值" ? "元" : group === "折溢价" ? "%" : "万份";
+      const series = data.flatMap((d) => keys.flatMap((k) => d[k] ?? []));
+      const bounds = group === "折溢价" ? [0, ...series] : series;
+      const low = bounds.length ? Math.min(...bounds) : 0,
+        high = bounds.length ? Math.max(...bounds) : 0;
+      const prices = data.flatMap((d) => d.price ?? []);
+      const range =
+        prices.length && group === "价格与净值"
+          ? decimal(Math.min(...prices), 3) +
+            " ~ " +
+            decimal(Math.max(...prices), 3) +
+            " 元"
+          : "";
+      const { width: w, height: h } = size;
+      // Snap the domain outwards to readable multiples without hiding extremes.
+      const precision = unit === "元" ? 0.0001 : 0.01;
+      const target = Math.max(precision, (high - low) / (h >= 300 ? 6 : 4));
+      const magnitude = 10 ** Math.floor(Math.log10(target));
+      const multiples =
+        magnitude >= precision * 100
+          ? [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]
+          : [1, 2, 3, 4, 5, 6, 8, 10];
+      const step =
+        magnitude * (multiples.find((n) => n * magnitude >= target) ?? 10);
+      const first = Math.floor(low / step + 1e-9);
+      const last = Math.ceil(high / step - 1e-9);
+      const padding = Math.max(0, Math.ceil((3 - (last - first)) / 2));
+      const bottom = first - padding;
+      const top = last + padding;
+      const ticks = Array.from(
+        { length: top - bottom + 1 },
+        (_, i) => (top - i) * step,
+      );
+      const tick = (v: number) => {
+        if (
+          unit === "万份" &&
+          Math.max(Math.abs(high), Math.abs(low)) >= 10000 &&
+          step >= 100 &&
+          Number.isInteger(step / 100)
+        )
+          return (
+            decimal(v / 10000, Number.isInteger(step / 10000) ? 0 : 2) + "亿份"
+          );
+        const digits = Number.isInteger(step)
+          ? 0
+          : Number.isInteger(step * 100)
+            ? 2
+            : Number.isInteger(step * 1000)
+              ? 3
+              : 4;
+        return decimal(v, digits) + (unit === "%" ? "%" : "");
+      };
+      const left = Math.min(
+        w * 0.43,
+        Math.max(...ticks.map((v) => tick(v).length)) * 7.5 + 12,
+      );
+      const width = Math.max(1, w - left - 10);
+      const x = (i: number) =>
+        left + width * (data.length === 1 ? 0.5 : i / (data.length - 1));
+      const y = (v: number) =>
+        14 + ((h - 46) * (top - v / step)) / (top - bottom);
+      const hasData = series.length > 0;
+      const dateIntervals = Math.min(6, Math.max(1, Math.floor(width / 84)));
+      // Only the signed spread has a meaningful zero baseline. Close each
+      // continuous segment independently so missing days remain blank.
+      const fills: string[] = [];
+      if (group === "折溢价" && low !== high && series.length > 1) {
+        let start = 0;
+        let segment = "";
+        data.forEach(({ premium_rate: v }, i) => {
+          if (v == null) return;
+          if (!segment) {
+            start = i;
+            segment = "M" + x(i) + " " + y(0);
+          }
+          segment += " L" + x(i) + " " + y(v);
+          if (data[i + 1]?.premium_rate == null) {
+            if (i > start)
+              fills.push(segment + " L" + x(i) + " " + y(0) + " Z");
+            segment = "";
+          }
+        });
+      }
+      const paths =
+        hasData &&
+        keys.map((k) => (
+          <g key={k} data-series={k}>
+            <path
+              fill="none"
+              stroke={lines[k][1]}
+              strokeWidth={k === "price" || keys.length === 1 ? 2.25 : 1.85}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeDasharray={k === "est_nav" ? "5 4" : undefined}
+              d={data
+                .map((r, i) =>
+                  r[k] == null
+                    ? ""
+                    : (data[i - 1]?.[k] == null ? "M" : "L") +
+                      x(i) +
+                      " " +
+                      y(r[k]),
+                )
+                .join(" ")}
+            />
+            {data.map(
+              (r, i) =>
+                r[k] != null &&
+                ((data.length <= 45 && width / (data.length - 1) >= 14) ||
+                  (data[i - 1]?.[k] == null && data[i + 1]?.[k] == null)) && (
+                  <circle
+                    key={i}
+                    cx={x(i)}
+                    cy={y(r[k])}
+                    r={2.3}
+                    stroke="var(--surface)"
+                    strokeWidth={0.85}
+                    fill={lines[k][1]}
+                  />
+                ),
+            )}
+          </g>
+        ));
+      const grid = hasData && (
+        <>
+          {fills.length > 0 && (
+            <>
+              <defs>
+                <linearGradient
+                  id={gradientId}
+                  gradientUnits="userSpaceOnUse"
+                  x1="0"
+                  x2="0"
+                  y1={14}
+                  y2={h - 32}
+                >
+                  <stop
+                    stopColor="var(--blue)"
+                    stopOpacity={top === 0 ? 0.025 : 0.16}
+                  />
+                  <stop
+                    offset={top / (top - bottom)}
+                    stopColor="var(--blue)"
+                    stopOpacity={0.025}
+                  />
+                  <stop
+                    offset="1"
+                    stopColor="var(--blue)"
+                    stopOpacity={bottom === 0 ? 0.025 : 0.16}
+                  />
+                </linearGradient>
+              </defs>
+              <path
+                d={fills.join(" ")}
+                fill={"url(#" + gradientId + ")"}
+                stroke="none"
+              />
+            </>
+          )}
+          {ticks.map((v, i) => {
+            const zero = v === 0 && unit === "%";
+            return (
+              <g key={i}>
+                <line
+                  x1={left}
+                  x2={left + width}
+                  y1={y(v)}
+                  y2={y(v)}
+                  stroke={zero ? "var(--muted)" : "var(--line)"}
+                  strokeOpacity={zero ? 0.86 : 0.52}
+                  strokeDasharray={zero ? undefined : "3 4"}
+                />
+                <text
+                  textAnchor="end"
+                  x={left - 9}
+                  y={y(v) + 4}
+                  fontWeight={zero ? 650 : 400}
+                >
+                  {tick(v)}
+                </text>
+              </g>
+            );
+          })}
+          {[
+            ...new Set(
+              Array.from({ length: dateIntervals + 1 }, (_, i) =>
+                Math.round((i * (data.length - 1)) / dateIntervals),
+              ),
+            ),
+          ].map((i) => (
+            <text
+              key={i}
+              textAnchor={
+                data.length === 1
+                  ? "middle"
+                  : i === 0
+                    ? "start"
+                    : i === data.length - 1
+                      ? "end"
+                      : "middle"
+              }
+              x={x(i)}
+              y={h - 7}
+            >
+              {data[i]!.date.slice(5)}
+            </text>
+          ))}
+        </>
+      );
+      return { keys, unit, range, left, width, x, y, paths, grid, hasData };
+    }, [data, group, est, size, gradientId]);
   const selectAt = (e: React.PointerEvent<HTMLDivElement>) => {
     const fraction =
       (e.clientX - e.currentTarget.getBoundingClientRect().left - left) / width;
     select(Math.round(Math.min(1, Math.max(0, fraction)) * (data.length - 1)));
   };
   const reading =
-    row.date + " " + keys.map((k) => lines[k][0] + display(row, k)).join(" ");
+    row.date +
+    "，" +
+    keys.map((k) => lines[k][0] + display(row, k)).join("，") +
+    (unit === "%" ? "" : unit);
   return (
     <figure>
-      <div className="reading" aria-live="polite">
+      <div className="reading">
         <strong>{row.date}</strong>
         {keys.map((k) => (
           <span key={k} style={{ color: lines[k][1] }}>
+            <span aria-hidden="true">{k === "est_nav" ? "┄ " : "━ "}</span>
             {lines[k][0]} <b>{display(row, k)}</b>
           </span>
         ))}
@@ -161,14 +362,14 @@ function Plot({
       <div
         ref={ref}
         className="plot"
-        hidden={!series.length}
+        hidden={!hasData}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
           selectAt(e);
         }}
         onPointerMove={selectAt}
       >
-        {series.length > 0 && (
+        {hasData && (
           <svg
             role="img"
             aria-label={
@@ -177,119 +378,65 @@ function Plot({
                 : group + "走势（" + unit + "）"
             }
           >
-            {[2, 1, 0, -1, -2].map((i) => {
-              const v = mid + step * i;
-              return (
-                <g key={i}>
-                  <line
-                    x1={left}
-                    x2={w - 9}
-                    y1={y(v)}
-                    y2={y(v)}
-                    stroke="var(--border)"
-                  />
-                  <text textAnchor="end" x={left - 7} y={y(v) + 4}>
-                    {tick(v)}
-                  </text>
-                </g>
-              );
-            })}
-            {unit === "%" && (
-              <line
-                x1={left}
-                x2={w - 9}
-                y1={y(0)}
-                y2={y(0)}
-                stroke="var(--muted)"
-                strokeDasharray="3 4"
-              />
-            )}
-            {[
-              ...new Set(
-                Array.from({ length: w > 490 ? 6 : 3 }, (_, i) =>
-                  Math.round((i * (data.length - 1)) / (w > 490 ? 5 : 2)),
-                ),
-              ),
-            ].map((i) => (
-              <text
-                key={i}
-                textAnchor={
-                  data.length === 1
-                    ? "middle"
-                    : i === 0
-                      ? "start"
-                      : i === data.length - 1
-                        ? "end"
-                        : "middle"
-                }
-                x={x(i)}
-                y={h - 5}
-              >
-                {data[i]!.date.slice(5)}
-              </text>
-            ))}
+            {grid}
             <line
               x1={x(index)}
               x2={x(index)}
               y1={6}
-              y2={h - 24}
-              stroke="var(--muted)"
+              y2={size.height - 24}
+              stroke="var(--ink)"
+              strokeOpacity={0.64}
+              strokeWidth={1.2}
               strokeDasharray="4 3"
             />
-            {keys.map((k) => (
-              <g key={k} data-series={k}>
-                <path
-                  fill="none"
-                  stroke={lines[k][1]}
-                  strokeWidth="2"
-                  strokeLinejoin="round"
-                  strokeDasharray={k === "est_nav" ? "5 3" : undefined}
-                  d={data
-                    .map((r, i) =>
-                      r[k] == null
-                        ? ""
-                        : (data[i - 1]?.[k] == null ? "M" : "L") +
-                          x(i) +
-                          " " +
-                          y(r[k]),
-                    )
-                    .join(" ")}
-                />
-                {data.map(
-                  (r, i) =>
-                    r[k] != null &&
-                    (i === index ||
-                      data.length <= 45 ||
-                      (data[i - 1]?.[k] == null &&
-                        data[i + 1]?.[k] == null)) && (
-                      <circle
-                        key={i}
-                        cx={x(i)}
-                        cy={y(r[k])}
-                        r={i === index ? 4 : 2}
-                        stroke={i === index ? "var(--surface)" : "none"}
-                        fill={lines[k][1]}
-                      />
-                    ),
-                )}
-              </g>
-            ))}
+            {paths}
+            {keys.map(
+              (k) =>
+                row[k] != null && (
+                  <g
+                    key={k}
+                    transform={"translate(" + x(index) + " " + y(row[k]) + ")"}
+                    fill={lines[k][1]}
+                  >
+                    <circle r={8.5} fillOpacity={0.18} />
+                    <circle r={5} stroke="var(--surface)" strokeWidth={2} />
+                    <circle r={1.8} fill="var(--surface)" />
+                  </g>
+                ),
+            )}
           </svg>
         )}
       </div>
-      {series.length === 0 ? (
+      {!hasData ? (
         <p role="status">此范围暂无{group}数据</p>
       ) : (
         data.length > 1 && (
-          <input
-            type="range"
-            aria-label="逐日读数"
-            aria-valuetext={reading}
-            min={0}
-            max={data.length - 1}
-            value={index}
-            onChange={(e) => select(+e.target.value)}
-          />
+          <div className="line plotStep" style={{ flexWrap: "nowrap" }}>
+            <button
+              title="前一个交易日"
+              disabled={!index}
+              onClick={() => select(index - 1)}
+            >
+              上一日
+            </button>
+            <input
+              style={{ flex: 1, minWidth: 0, minHeight: 40 }}
+              type="range"
+              aria-label="逐日读数"
+              aria-valuetext={reading}
+              min={0}
+              max={data.length - 1}
+              value={index}
+              onChange={(e) => select(+e.target.value)}
+            />
+            <button
+              title="后一个交易日"
+              disabled={index === data.length - 1}
+              onClick={() => select(index + 1)}
+            >
+              下一日
+            </button>
+          </div>
         )
       )}
       <figcaption className="line">
@@ -299,7 +446,85 @@ function Plot({
     </figure>
   );
 }
-function Chart({ code }: { code: string }) {
+const History = memo(function History({ data }: { data: Row[] }) {
+  const [open, setOpen] = useState(false);
+  const [page, setPage] = useState(0);
+  const count = 30,
+    end = data.length - page * count;
+  return (
+    <details
+      onToggle={(e) => {
+        setOpen(e.currentTarget.open);
+        setPage(0);
+      }}
+    >
+      <summary>查看每日价格与净值</summary>
+      {open && (
+        <>
+          <div
+            className="history"
+            key={page}
+            tabIndex={0}
+            role="region"
+            aria-label="历史日线明细"
+          >
+            <table>
+              <thead>
+                <tr>
+                  {[
+                    "交易日",
+                    "收盘（元）",
+                    "确认（元）",
+                    "净值日期",
+                    "估算（元）",
+                    "估算时点（北京）",
+                    "折溢价",
+                    "场内份额（万份）",
+                  ].map((h) => (
+                    <th scope="col" key={h}>
+                      {h}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {data
+                  .slice(Math.max(0, end - count), end)
+                  .reverse()
+                  .map((p) => (
+                    <tr key={p.date}>
+                      <th scope="row">{p.date}</th>
+                      <td>{display(p, "price")}</td>
+                      <td>{display(p, "nav")}</td>
+                      <td>{p.nav_date ?? "—"}</td>
+                      <td>{display(p, "est_nav")}</td>
+                      <td>{p.est_nav == null ? "—" : time(p.est_nav_time)}</td>
+                      <td>{pct(p.premium_rate)}</td>
+                      <td>{display(p, "on_exchange_shares")}</td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+          {data.length > count && (
+            <div className="line">
+              <button disabled={!page} onClick={() => setPage(page - 1)}>
+                较新记录
+              </button>
+              <span role="status">
+                {page + 1} / {Math.ceil(data.length / count)} 页
+              </span>
+              <button disabled={end <= count} onClick={() => setPage(page + 1)}>
+                较早记录
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </details>
+  );
+});
+const Chart = memo(function Chart({ code }: { code: string }) {
   const [days, set] = useState(30),
     [attempt, retry] = useState(0),
     [group, choose] = useState<Group>(groups[0]),
@@ -331,6 +556,7 @@ function Chart({ code }: { code: string }) {
   }, [code, days, attempt]);
   return (
     <section
+      tabIndex={-1}
       ref={section}
       className={"trend" + (zoom ? " expanded" : "")}
       aria-label="历史走势"
@@ -360,7 +586,7 @@ function Chart({ code }: { code: string }) {
           {zoom ? "还原" : "放大"}
         </button>
       </div>
-      <div className="plotModes">
+      <div className="plotModes" role="group" aria-label="图表指标">
         {groups.map((k) => (
           <button key={k} aria-pressed={group === k} onClick={() => choose(k)}>
             {k}
@@ -385,55 +611,7 @@ function Chart({ code }: { code: string }) {
             !data.some((d) => d.est_nav != null) && (
               <p role="status">所选范围没有带时点的估算记录</p>
             )}
-          <details>
-            <summary>查看每日价格与净值</summary>
-            <div
-              className="history"
-              tabIndex={0}
-              role="region"
-              aria-label="历史日线明细"
-            >
-              <table>
-                <thead>
-                  <tr>
-                    {[
-                      "交易日",
-                      "收盘（元）",
-                      "确认（元）",
-                      "净值日期",
-                      "估算（元）",
-                      "估算时点（北京）",
-                      "折溢价",
-                      "场内份额（万份）",
-                    ].map((h) => (
-                      <th scope="col" key={h}>
-                        {h}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {data
-                    .slice()
-                    .reverse()
-                    .map((p) => (
-                      <tr key={p.date}>
-                        <th scope="row">{p.date}</th>
-                        <td>{display(p, "price")}</td>
-                        <td>{display(p, "nav")}</td>
-                        <td>{p.nav_date ?? "—"}</td>
-                        <td>{display(p, "est_nav")}</td>
-                        <td>
-                          {p.est_nav == null ? "—" : time(p.est_nav_time)}
-                        </td>
-                        <td>{pct(p.premium_rate)}</td>
-                        <td>{display(p, "on_exchange_shares")}</td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-          </details>
+          <History data={data} />
         </>
       ) : (
         <p role="status">
@@ -445,14 +623,23 @@ function Chart({ code }: { code: string }) {
       )}
     </section>
   );
+});
+type ProfitProps = { f: z.infer<typeof detail>; estimated: boolean };
+function Profit(props: ProfitProps) {
+  const [opened, mount] = useState(false);
+  return (
+    <details
+      className="profit"
+      onToggle={(e) => {
+        if (e.currentTarget.open) mount(true);
+      }}
+    >
+      <summary>套利测算 · {props.estimated ? "估算" : "确认"}净值</summary>
+      {opened && <Calculator {...props} />}
+    </details>
+  );
 }
-function Profit({
-  f,
-  estimated,
-}: {
-  f: z.infer<typeof detail>;
-  estimated: boolean;
-}) {
+function Calculator({ f, estimated }: ProfitProps) {
   const [cap, setCap] = useState("1000"),
     [rate, setRate] = useState("1.5"),
     [min, setMin] = useState("5");
@@ -464,14 +651,13 @@ function Profit({
     fee: number;
     limit?: number | null;
   }>();
+  const costs = { capital: cap, commission: rate, minimum: min };
+  const issues = costErrors(costs);
+  const invalid = issues.capital || issues.commission || issues.minimum;
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
   const defaults =
-    !estimated &&
-    +cap === 1000 &&
-    +rate === 1.5 &&
-    +min === 5 &&
-    !!cap &&
-    !!rate &&
-    !!min;
+    !invalid && !estimated && +cap === 1000 && +rate === 1.5 && +min === 5;
   const legacy = !estimated && !Object.hasOwn(f, "profit_premium_rate");
   const [changed, markChanged] = useState(false);
   const exact = legacy ? source : undefined;
@@ -495,9 +681,13 @@ function Profit({
           ["暂停申购", "suspended"].includes(f.purchase_status ?? "")
         : ["暂停赎回", "suspended"].includes(f.redeem_status ?? ""),
     },
-    { capital: cap, commission: rate, minimum: min },
+    costs,
   );
   async function calculate() {
+    if (busy || invalid) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
     wait(true);
     save("");
     try {
@@ -507,7 +697,9 @@ function Profit({
           f.code +
           "/profit" +
           (defaults ? "" : "?commission_min=0&commission_rate=0"),
+        { signal },
       );
+      if (signal.aborted) return;
       const metric = z
         .object({
           code: z.literal(f.code),
@@ -547,7 +739,10 @@ function Profit({
         return mismatch();
       // Older profit responses omit their as-of date. Recheck the public detail before accepting the quote.
       if (!metric.trade_date) {
-        const now = detail.parse((await request("funds/" + f.code)).data);
+        const now = detail.parse(
+          (await request("funds/" + f.code, { signal })).data,
+        );
+        if (signal.aborted) return;
         const fields = [
           "code",
           "trade_date",
@@ -610,66 +805,111 @@ function Profit({
           : "无法获取精确计算依据",
       );
     } catch (e) {
-      save(message(e));
+      if (!signal.aborted) save(message(e));
     } finally {
-      wait(false);
+      if (!signal.aborted) wait(false);
     }
   }
   return (
-    <details className="profit">
-      <summary>套利测算 · {estimated ? "估算" : "确认"}净值</summary>
-      <div className="inputs" onChange={() => save("")}>
-        <fieldset disabled={busy} style={{ display: "contents" }}>
-          <label>
-            本金（元）
-            <input
-              type="number"
-              min="0.01"
-              step="0.01"
-              value={cap}
-              onChange={(e) => setCap(e.target.value)}
-            />
-          </label>
-          <label>
-            佣金（万分）
-            <input
-              type="number"
-              min="0"
-              step="any"
-              value={rate}
-              onChange={(e) => setRate(e.target.value)}
-            />
-          </label>
-          <label>
-            最低佣金（元）
-            <input
-              type="number"
-              min="0"
-              step="any"
-              value={min}
-              onChange={(e) => setMin(e.target.value)}
-            />
-          </label>
-        </fieldset>
-      </div>
+    <>
+      <form
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!changed && !unavailable && (defaults || needSource))
+            void calculate();
+        }}
+      >
+        <div className="inputs" onChange={() => save("")}>
+          <fieldset disabled={busy} style={{ display: "contents" }}>
+            <label>
+              本金（元）
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                inputMode="decimal"
+                aria-invalid={!!issues.capital}
+                aria-describedby={issues.capital ? "cost-cap" : undefined}
+                value={cap}
+                onChange={(e) => setCap(e.target.value)}
+              />
+            </label>
+            <label>
+              佣金（万分）
+              <input
+                type="number"
+                min="0"
+                step="any"
+                inputMode="decimal"
+                aria-invalid={!!issues.commission}
+                aria-describedby={issues.commission ? "cost-rate" : undefined}
+                value={rate}
+                onChange={(e) => setRate(e.target.value)}
+              />
+            </label>
+            <label>
+              最低佣金（元）
+              <input
+                type="number"
+                min="0"
+                step="any"
+                inputMode="decimal"
+                aria-invalid={!!issues.minimum}
+                aria-describedby={issues.minimum ? "cost-min" : undefined}
+                value={min}
+                onChange={(e) => setMin(e.target.value)}
+              />
+            </label>
+          </fieldset>
+        </div>
 
-      {changed ? (
-        <p role="alert">交易日或测算依据已变化，请关闭后重新获取详情。</p>
-      ) : unavailable ? (
-        <p role="status">缺少有效确认折溢价，暂不能测算。</p>
-      ) : defaults || needSource ? (
-        <>
-          <button className="primary" disabled={busy} onClick={calculate}>
-            {defaults ? "按确认净值测算" : "获取确认测算依据"}
+        {invalid ? (
+          <div role="status">
+            {issues.capital && <p id="cost-cap">{issues.capital}</p>}
+            {issues.commission && <p id="cost-rate">{issues.commission}</p>}
+            {issues.minimum && <p id="cost-min">{issues.minimum}</p>}
+          </div>
+        ) : changed ? (
+          <p role="alert">交易日或测算依据已变化，请关闭后重新获取详情。</p>
+        ) : unavailable ? (
+          <p role="status">缺少有效确认折溢价，暂不能测算。</p>
+        ) : defaults || needSource ? (
+          <>
+            <button className="primary" type="submit" disabled={busy}>
+              {busy
+                ? "核对测算依据中…"
+                : defaults
+                  ? "按确认净值测算"
+                  : "获取确认测算依据"}
+            </button>
+            <p role="status">
+              {result || (!defaults ? quoteResult(local) : "")}
+            </p>
+          </>
+        ) : (
+          <p role="status">
+            {local.available ? (estimated ? "估算净值 · " : "本机测算 · ") : ""}
+            {quoteResult(local)}
+          </p>
+        )}
+      </form>
+      {(cap !== "1000" || rate !== "1.5" || min !== "5") &&
+        !unavailable &&
+        !changed && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setCap("1000");
+              setRate("1.5");
+              setMin("5");
+              save("");
+            }}
+          >
+            恢复默认成本
           </button>
-          <p role="status">{result || (!defaults ? quoteResult(local) : "")}</p>
-        </>
-      ) : (
-        <p role="status">
-          {local.available ? (estimated ? "估算净值 · " : "本机测算 · ") : ""}
-          {quoteResult(local)}
-        </p>
-      )}
+        )}
       <small>
         {!changed && premium != null
           ? "测算折溢价 " + decimal(premium, 4) + "% · "
@@ -684,20 +924,35 @@ function Profit({
         {premium == null ? "对应" : buy ? "申购" : "赎回"}费率）−
         单边佣金。申购按已知限额封顶，未计滑点及到账期间波动。
       </small>
-    </details>
+    </>
   );
 }
-export function Detail({
-  row,
-  close,
-  star,
-  estimated,
-}: {
+function feeLabel(value?: number | null) {
+  return value == null || value < 0 ? "—" : decimal(value, 4) + "%";
+}
+type DetailProps = {
   row: Fund;
   close: () => void;
   star: ReactNode;
   estimated: boolean;
-}) {
+};
+export function Detail(props: DetailProps) {
+  return <FundDetail key={props.row.code} {...props} />;
+}
+function FundDetail({ row, close, star, estimated }: DetailProps) {
+  const [attempt, retry] = useState(0);
+  const shortcuts = useRef<HTMLDivElement>(null);
+  function jump(selector: string) {
+    const target = shortcuts.current
+      ?.closest("dialog")
+      ?.querySelector<HTMLElement>(selector);
+    if (!target) return;
+    if (target instanceof HTMLDetailsElement) {
+      target.open = true;
+      target.querySelector("summary")?.focus({ preventScroll: true });
+    } else target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "start" });
+  }
   const [info, set] = useState<z.infer<typeof detail>>(),
     [error, fail] = useState("");
   useEffect(() => {
@@ -737,7 +992,7 @@ export function Detail({
         if (!c.signal.aborted) fail(message(e));
       });
     return () => c.abort();
-  }, [row.code]);
+  }, [row.code, attempt]);
   const f = info ?? row;
   return (
     <Modal title={f.name} close={close}>
@@ -747,7 +1002,36 @@ export function Detail({
         </span>
         {star}
       </div>
-      {error && <p role="alert">{error}，仅显示列表快照</p>}
+      <div
+        className="line detailJump"
+        ref={shortcuts}
+        role="group"
+        aria-label="详情快捷入口"
+      >
+        <button onClick={() => jump(".trend")}>看走势</button>
+        <button disabled={!info} onClick={() => jump(".profit")}>
+          算收益
+        </button>
+        <button disabled={!info} onClick={() => jump(".holdingList")}>
+          看持仓
+        </button>
+      </div>
+      {!info && !error && (
+        <small role="status">正在更新详情，暂显示列表快照</small>
+      )}
+      {error && (
+        <p role="alert">
+          {error}，仅显示列表快照。{" "}
+          <button
+            onClick={() => {
+              fail("");
+              retry((v) => v + 1);
+            }}
+          >
+            重试详情
+          </button>
+        </p>
+      )}
       <dl>
         {Object.entries({
           场内价: decimal(f.price, 3),
@@ -776,12 +1060,8 @@ export function Detail({
                 ? "暂停赎回"
                 : info?.redeem_status,
           申购上限: money(info?.purchase_limit),
-          "申购 / 赎回费率": [
-            info?.purchase_fee_rate,
-            info?.redemption_fee_rate,
-          ]
-            .map((x) => (x == null ? "—" : decimal(x, 4) + "%"))
-            .join(" / "),
+          申购费率: feeLabel(info?.purchase_fee_rate),
+          赎回费率: feeLabel(info?.redemption_fee_rate),
         }).map(([k, v]) => (
           <div key={k}>
             <dt>{k}</dt>
@@ -802,6 +1082,7 @@ export function Detail({
 }
 
 function Holdings({ info }: { info: z.infer<typeof detail> }) {
+  const [attempt, retry] = useState(0);
   const [loaded, set] = useState(false),
     [data, assign] = useState<z.infer<typeof schema>>(),
     [error, say] = useState("");
@@ -821,7 +1102,8 @@ function Holdings({ info }: { info: z.infer<typeof detail> }) {
     ),
   });
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || data) return;
+    say("");
     const controller = new AbortController();
     request("funds/" + info.code + "/holdings", { signal: controller.signal })
       .then((r) => {
@@ -831,58 +1113,72 @@ function Holdings({ info }: { info: z.infer<typeof detail> }) {
         if (!controller.signal.aborted) say(message(e));
       });
     return () => controller.abort();
-  }, [loaded, info.code]);
+  }, [loaded, info.code, attempt, data]);
   const items = data?.holdings ?? info.holdings;
   return (
-    <details onToggle={(e) => set(e.currentTarget.open)}>
+    <details
+      className="holdingList"
+      onToggle={(e) => set(e.currentTarget.open)}
+    >
       <summary>重仓明细 {data?.quarter ?? info.holding_quarter}</summary>
-      {data?.report_date && <small>报告日 {data.report_date}</small>}
-      {error && !data && (
-        <p>
-          {error}
-          {items?.length ? "，仅显示详情快照" : ""}
-        </p>
+      {loaded && (
+        <>
+          {(data?.report_date || (!data && info.report_date)) && (
+            <small>报告日 {data?.report_date ?? info.report_date}</small>
+          )}
+          {error && !data && (
+            <p role="alert">
+              {error}
+              {items?.length ? "，仅显示详情快照" : ""}{" "}
+              <button onClick={() => retry((i) => i + 1)}>重试持仓</button>
+            </p>
+          )}
+          {data?.no_holdings_reason && <p>{data.no_holdings_reason}</p>}
+          {!data && !error && <p role="status">正在更新持仓…</p>}
+          {items?.length ? (
+            <div
+              className="history"
+              tabIndex={0}
+              role="region"
+              aria-label="重仓资产明细"
+            >
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">资产</th>
+                    <th scope="col">占净值比</th>
+                    <th scope="col">涨跌幅</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((h) => (
+                    <tr key={h.code}>
+                      <th scope="row">
+                        {h.name}
+                        <small>{h.code}</small>
+                      </th>
+                      <td>
+                        {(h.weight ?? h.ratio) == null
+                          ? "—"
+                          : decimal(h.weight ?? h.ratio) + "%"}
+                      </td>
+                      <td>
+                        {pct(
+                          "change_pct" in h && typeof h.change_pct === "number"
+                            ? h.change_pct
+                            : null,
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : data && !data.no_holdings_reason ? (
+            <p>暂无持仓数据</p>
+          ) : null}
+        </>
       )}
-      {data?.no_holdings_reason && <p>{data.no_holdings_reason}</p>}
-      {items?.length ? (
-        <div className="history">
-          <table>
-            <thead>
-              <tr>
-                <th>资产</th>
-                <th>占净值比</th>
-                <th>涨跌幅</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((h) => (
-                <tr key={h.code}>
-                  <td>
-                    {h.name}
-                    <small>{h.code}</small>
-                  </td>
-                  <td>
-                    {(h.weight ?? h.ratio) == null
-                      ? "—"
-                      : decimal(h.weight ?? h.ratio) + "%"}
-                  </td>
-                  <td>
-                    {pct(
-                      "change_pct" in h && typeof h.change_pct === "number"
-                        ? h.change_pct
-                        : null,
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : data && !data.no_holdings_reason ? (
-        <p>暂无持仓数据</p>
-      ) : !data && !error ? (
-        <p>正在加载…</p>
-      ) : null}
     </details>
   );
 }
