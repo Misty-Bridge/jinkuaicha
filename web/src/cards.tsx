@@ -1,4 +1,10 @@
-import { useState, type ReactNode } from "react";
+import {
+  cloneElement,
+  isValidElement,
+  useState,
+  type ButtonHTMLAttributes,
+  type ReactNode,
+} from "react";
 import {
   CalendarDays,
   CircleCheck,
@@ -7,7 +13,16 @@ import {
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
-import { pct, tone, money, decimal, type Fund, cross, time, publicMarket } from "./api";
+import {
+  pct,
+  tone,
+  money,
+  decimal,
+  type Fund,
+  cross,
+  time,
+  publicMarket,
+} from "./api";
 import { labels, type Column } from "./columns";
 function asOf(value?: string | null, estimated = false) {
   if (!value) return <small>{estimated ? "时点未知" : "—"}</small>;
@@ -129,6 +144,77 @@ function QuoteDates({ f, estimated }: { f: Fund; estimated: boolean }) {
     </small>
   );
 }
+function ClassicCard({
+  f,
+  star,
+  show,
+}: {
+  f: Fund;
+  star: ReactNode;
+  show: () => void;
+}) {
+  const rate = pct(f.premium_rate);
+  const sign = tone(f.premium_rate);
+  const shade =
+    sign === "up" ? "mc-pos" : sign === "down" ? "mc-neg" : "mc-zero";
+  // Reuse the parent toggle's accessible label, disabled state and handler.
+  const toggle = isValidElement<ButtonHTMLAttributes<HTMLButtonElement>>(star)
+    ? star
+    : null;
+  const active = toggle?.props["aria-pressed"] === true;
+  return (
+    <article
+      className="mobile-card"
+      data-code={f.code}
+      aria-label={f.name}
+      onClick={(event) => {
+        if (event.target instanceof Element && !event.target.closest("button"))
+          show();
+      }}
+    >
+      <div className="mc-top-row">
+        <span className="mc-code">{f.code}</span>
+        <button type="button" className="mc-name" title={f.name} onClick={show}>
+          {f.name}
+        </button>
+        {f.is_suspended && <span className="mc-status-badge">停牌</span>}
+        {toggle
+          ? cloneElement(
+              toggle,
+              {
+                className: active ? "mc-fav-btn mc-fav--active" : "mc-fav-btn",
+              },
+              active ? "★" : "☆",
+            )
+          : star}
+      </div>
+      <div className="mc-right">
+        <span className={"mc-premium " + shade}>
+          <span className="prem-main">{rate === "—" ? "--" : rate}</span>
+        </span>
+      </div>
+      <div className="mc-profit-row">
+        <span className="mc-profit-label">确认净值</span>
+        <span className="mc-profit-val">{decimal(f.nav, 4)}</span>
+        {f.nav_date && (
+          <time className="mc-profit-label" dateTime={f.nav_date}>
+            {f.nav_date}
+          </time>
+        )}
+        <button
+          type="button"
+          className="mc-profit-help"
+          title="查看基金详情"
+          aria-label={"查看基金详情 " + f.code}
+          onClick={show}
+        >
+          ?
+        </button>
+      </div>
+    </article>
+  );
+}
+
 export function Card({
   f,
   star,
@@ -143,6 +229,7 @@ export function Card({
   columns: Column[];
 }) {
   const [more, expand] = useState(false);
+  if (publicMarket) return <ClassicCard f={f} star={star} show={show} />;
   const premium = estimated ? f.est_premium_rate : f.premium_rate;
   const rest = columns.filter(
     (k) => k !== "close" && k !== "nav" && k !== "change_pct",

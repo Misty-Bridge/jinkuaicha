@@ -191,6 +191,8 @@ web/public/pages/privacy.html
 web/src/account.tsx
 web/src/api.ts
 web/src/cards.tsx
+web/src/classic.css
+web/src/classic.tsx
 web/src/closing.ts
 web/src/columns.tsx
 web/src/detail.tsx
@@ -201,6 +203,7 @@ web/src/public-market.ts
 web/src/rules.tsx
 web/src/style.css
 web/src/sw.ts
+web/tests/classic.spec.ts
 web/tests/closing.spec.ts
 web/tests/performance.spec.ts
 web/tests/proxy.spec.ts

@@ -141,7 +141,8 @@ export async function listPublic(
   if (
     !Number.isSafeInteger(size) ||
     size < 1 ||
-    size > 100 ||
+    // The public adapter already holds the entire board. No larger API request.
+    size > 200 ||
     !Number.isSafeInteger(index) ||
     index < 1
   )

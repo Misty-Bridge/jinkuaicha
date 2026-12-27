@@ -132,6 +132,27 @@ class DetailBoundary extends Component<{
   }
 }
 import "./style.css";
+import "./classic.css";
+import { Classic, ClassicWelcome } from "./classic";
+if (publicMarket) document.body.classList.add("classicSite");
+function isLanding() {
+  return (
+    publicMarket && !["#/lof", "#/etf", "#/favorites"].includes(location.hash)
+  );
+}
+function initialColumns() {
+  const saved = guestPreferences();
+  if (publicMarket && !saved)
+    return [
+      "close",
+      "nav",
+      "avg_premium_3d",
+      "amount",
+      "change_pct",
+      "turnover_rate",
+    ] as ReturnType<typeof readColumns>;
+  return readColumns(saved);
+}
 let agreed = false;
 if (!publicMarket) {
   try {
@@ -157,7 +178,7 @@ function current(): Board {
 }
 const defaults = {
   page: 1,
-  size: 50,
+  size: publicMarket ? 20 : 50,
   sort: "premium_rate",
   order: "desc",
   search: "",
@@ -172,10 +193,13 @@ const defaults = {
   show_missing_premium: false,
 };
 function App() {
+  const [home, landing] = useState(isLanding);
   const [cards, layout] = useState(
-    () => matchMedia("(max-width:680px)").matches,
+    () =>
+      matchMedia(publicMarket ? "(max-width:768px)" : "(max-width:680px)")
+        .matches,
   );
-  const [columns, configure] = useState(() => readColumns(guestPreferences())),
+  const [columns, configure] = useState(() => initialColumns()),
     [editing, edit] = useState(false);
   const [ready, accept] = useState(agreed),
     [board, choose] = useState(current),
@@ -214,13 +238,13 @@ function App() {
   useEffect(() => {
     if (publicMarket || !a.auth) {
       update({
-        size: 50,
+        size: publicMarket ? 20 : 50,
         show_suspended: false,
         show_unpurchasable: false,
         show_missing_premium: false,
       });
       theme(false);
-      configure(readColumns(guestPreferences()));
+      configure(initialColumns());
       edit(false);
       return;
     }
@@ -245,7 +269,19 @@ function App() {
     return () => c.abort();
   }, [a.auth]);
   useEffect(() => {
+    const media = matchMedia("(max-width:768px)");
+    function resize() {
+      layout(media.matches);
+    }
+    if (publicMarket) media.addEventListener("change", resize);
     function navigate() {
+      if (publicMarket) {
+        landing(isLanding());
+        edit(false);
+        expand(false);
+        show(undefined);
+        window.scrollTo(0, 0);
+      }
       if (accountRoute()) {
         if (publicMarket) {
           edit(false);
@@ -280,6 +316,7 @@ function App() {
     }, 300000);
     return () => {
       clearInterval(t);
+      if (publicMarket) media.removeEventListener("change", resize);
       window.removeEventListener("hashchange", navigate);
       window.removeEventListener("online", connectivity);
       window.removeEventListener("offline", connectivity);
@@ -325,7 +362,7 @@ function App() {
   ] as const)
     if (q[key]) params.set(key, "true");
   const query = params.toString();
-  const enabled = ready && !oversized && (!fav || !!subset?.length);
+  const enabled = ready && !home && !oversized && (!fav || !!subset?.length);
   const snap =
     enabled && snapshot?.query === query && snapshot.scope === subset
       ? snapshot
@@ -450,7 +487,7 @@ function App() {
     const on = !!a.codes?.includes(f.code);
     return (
       <button
-        className="star"
+        className={publicMarket ? "star row-star" : "star"}
         aria-label={(on ? "取消自选 " : "加入自选 ") + f.name}
         aria-pressed={on}
         disabled={!a.codes || a.busy}
@@ -548,490 +585,577 @@ function App() {
         : error;
   function close() {
     open(false);
-    if (accountRoute()) history.replaceState(null, "", "#/" + board);
+    if (accountRoute())
+      history.replaceState(null, "", home ? "#/" : "#/" + board);
+  }
+  const filterForm = filters && (
+    <form
+      className="filters"
+      key={board + String(filtersOn) + String(q.show_suspended)}
+      onSubmit={(e) => {
+        e.preventDefault();
+        const values = Object.fromEntries(new FormData(e.currentTarget));
+        if (publicMarket) expand(false);
+        update({
+          ...values,
+          show_suspended: !!values.show_suspended,
+          show_unpurchasable: !!values.show_unpurchasable,
+          show_missing_premium: !!values.show_missing_premium,
+        });
+      }}
+    >
+      {publicMarket && cards && (
+        <>
+          <label>
+            排序指标
+            <select name="sort" defaultValue={q.sort}>
+              <option value="code">基金代码</option>
+              {cols
+                .filter(([key]) => key !== "is_suspended")
+                .map(([key, title]) => (
+                  <option
+                    key={key}
+                    value={key === "data_date" ? "trade_date" : key}
+                  >
+                    {key === "close" ? "场内价" : title}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label>
+            顺序
+            <select name="order" defaultValue={q.order}>
+              <option value="desc">降序</option>
+              <option value="asc">升序</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            onClick={() => {
+              expand(false);
+              edit(true);
+            }}
+          >
+            编辑指标
+          </button>
+        </>
+      )}
+      <label>
+        基金类型
+        <select name="fund_type" defaultValue={q.fund_type}>
+          <option value="">全部</option>
+          {[
+            "QDII",
+            "指数型-海外股票",
+            "指数型-股票",
+            "指数型-固收",
+            "指数型-其他",
+          ].map((t) => (
+            <option key={t}>{t}</option>
+          ))}
+        </select>
+      </label>
+      {(
+        [
+          ["premium_min", "确认折溢价下限 (%)"],
+          ["premium_max", "确认折溢价上限 (%)"],
+          ["amount_min", "最低成交额 (元)"],
+          ["amount_max", "最高成交额 (元)"],
+          ["turnover_min", "最低换手率 (%)"],
+        ] as const
+      ).map(([k, v]) => (
+        <label key={k}>
+          {v}
+          <input
+            type="number"
+            name={k}
+            defaultValue={q[k]}
+            step="any"
+            min={k === "amount_min" ? 0 : undefined}
+          />
+        </label>
+      ))}
+      <label>
+        <input
+          type="checkbox"
+          name="show_suspended"
+          defaultChecked={q.show_suspended}
+        />{" "}
+        显示停牌
+      </label>
+      <label>
+        <input
+          type="checkbox"
+          name="show_unpurchasable"
+          defaultChecked={q.show_unpurchasable}
+        />{" "}
+        显示暂停申购
+      </label>
+      <label>
+        <input
+          type="checkbox"
+          name="show_missing_premium"
+          defaultChecked={q.show_missing_premium}
+        />{" "}
+        显示缺确认折溢价
+      </label>
+      <button className="primary">应用</button>
+      <button
+        type="button"
+        onClick={() => {
+          clear();
+          expand(false);
+        }}
+      >
+        重置
+      </button>
+    </form>
+  );
+  function consent() {
+    try {
+      sessionStorage.setItem("jkc_next_agreed", "yes");
+    } catch {}
+    accept(true);
   }
   return (
     <>
-      <header>
-        <div className="wrap">
-          <a className="brand" href="#/">
-            <img src="/brand.png" alt="" />
-            金快查
-          </a>
-          <nav>
-            {(Object.keys(boards) as Board[]).map((b) => (
-              <a
-                key={b}
-                href={"#/" + b}
-                aria-current={board === b ? "page" : undefined}
-              >
-                {boards[b]}
+      {publicMarket ? (
+        <Classic
+          key={home ? "landing" : board}
+          home={home}
+          board={board}
+          dark={dark}
+          theme={theme}
+          account={() => open(true)}
+          busy={busy}
+          refresh={refresh}
+          rows={snap?.rows ?? []}
+          total={snap?.meta.total ?? 0}
+          dataTime={snap?.meta.data_timestamp}
+          pages={pages}
+          warning={warning || (!a.codes ? "无法读取本机自选，已停止写入" : "")}
+          notice={a.notice}
+          dismiss={() => a.say("")}
+          mobile={cards}
+          columns={columns}
+          star={star}
+          show={show}
+          search={search}
+          type={type}
+          compose={compose}
+          q={q}
+          update={update}
+          sort={sort}
+          filtered={filtersOn}
+          settings={() => expand(true)}
+          edit={() => edit(true)}
+          clear={clear}
+          filter={
+            filters ? (
+              <Modal title="筛选设置" close={() => expand(false)}>
+                {filterForm}
+              </Modal>
+            ) : null
+          }
+        />
+      ) : (
+        <>
+          <header>
+            <div className="wrap">
+              <a className="brand" href="#/">
+                <img src="/brand.png" alt="" />
+                金快查
               </a>
-            ))}
-          </nav>
-          <button
-            onClick={() => theme(!dark)}
-            aria-label={dark ? "切换浅色模式" : "切换深色模式"}
-          >
-            {dark ? <Sun /> : <Moon />}
-          </button>
-          <button className="user" onClick={() => open(true)}>
-            <UserRound />
-            {a.auth ? "我的账户" : "用户中心"}
-          </button>
-        </div>
-      </header>
-      <main className="wrap">
-        <div className="line intro">
-          <div>
-            <h1>
-              {fav
-                ? a.auth
-                  ? "云端自选"
-                  : "本机自选"
-                : board.toUpperCase() + " 折溢价监控"}
-            </h1>
-            <Dates
-              rows={snap?.rows ?? []}
-              live={snap?.meta.data_type === "realtime"}
-              last={snap?.meta.latest_trading_date}
-            />
-          </div>
-          <div className="line">
-            {" "}
-            <button
-              className="outline"
-              title="前台每 5 分钟轮询一次，恢复联网时自动刷新"
-              disabled={busy}
-              onClick={refresh}
-            >
-              <RefreshCw className={busy ? "spin" : ""} />
-              刷新
-            </button>
-          </div>
-        </div>
-        {closing && (
-          <div className="backup" role="alert">
-            <div>
-              <strong>收盘快照 · 交易日 {closing.date}</strong>
-              <p>
-                在线行情暂不可用，仅展示收盘价和确认净值。无法确认实时估值、申赎状态或历史走势。
-                {closing.excluded > 0
-                  ? "已排除 " + closing.excluded + " 条缺失或过期记录。"
-                  : ""}
-              </p>
-            </div>
-            <button disabled={busy} onClick={refresh}>
-              重试在线行情
-            </button>
-          </div>
-        )}
-        {a.notice && (
-          <p role="alert">
-            {a.notice}
-            <button onClick={() => a.say("")}>知道了</button>
-          </p>
-        )}
-        {!a.codes && (
-          <p role="status">
-            {a.auth
-              ? a.busy
-                ? "正在同步云端自选"
-                : "云端自选不可用"
-              : "无法读取本机自选，已停止写入"}
-            {a.auth && !a.busy && (
-              <button onClick={() => a.auth && void a.load(a.auth)}>
-                重新同步
-              </button>
-            )}
-          </p>
-        )}
-        <section aria-label="行情查询">
-          <div className="tools">
-            <label className="search">
-              <Search />
-              <input
-                type="search"
-                aria-label="搜索基金"
-                placeholder="搜索基金名称或代码"
-                maxLength={64}
-                value={search}
-                onCompositionStart={() => compose(true)}
-                onCompositionEnd={() => compose(false)}
-                onChange={(e) => type(e.target.value)}
-              />
-            </label>
-            <div className="switch">
-              {["溢价", "折价"].map((v, i) => (
-                <button
-                  key={v}
-                  aria-pressed={
-                    activeSort === premium && q.order === (i ? "asc" : "desc")
-                  }
-                  onClick={() =>
-                    update({ sort: premium, order: i ? "asc" : "desc" })
-                  }
-                >
-                  {v}优先
-                </button>
-              ))}
-            </div>
-            {!publicMarket && (
-              <select
-                aria-label="净值口径"
-                disabled={!!closing}
-                value={estimated ? "est" : "nav"}
-                onChange={(e) => {
-                  const est = e.target.value === "est";
-                  estimate(est);
-                  update({ sort: est ? "est_premium_rate" : "premium_rate" });
-                }}
-              >
-                <option value="nav">确认净值</option>
-                <option value="est">估算净值</option>
-              </select>
-            )}
-            <button
-              aria-expanded={filters}
-              className="outline"
-              onClick={() => expand(!filters)}
-            >
-              <SlidersHorizontal />
-              筛选{filtersOn ? " •" : ""}
-            </button>
-          </div>
-          {estimated && (
-            <p className="summary">
-              显示估算净值与估算折溢价，缺失时以横线标记。筛选阈值与统计仍按确认净值计算。
-            </p>
-          )}
-          {filters && (
-            <form
-              className="filters"
-              key={board + String(filtersOn) + String(q.show_suspended)}
-              onSubmit={(e) => {
-                e.preventDefault();
-                const values = Object.fromEntries(
-                  new FormData(e.currentTarget),
-                );
-                update({
-                  ...values,
-                  show_suspended: !!values.show_suspended,
-                  show_unpurchasable: !!values.show_unpurchasable,
-                  show_missing_premium: !!values.show_missing_premium,
-                });
-              }}
-            >
-              <label>
-                基金类型
-                <select name="fund_type" defaultValue={q.fund_type}>
-                  <option value="">全部</option>
-                  {[
-                    "QDII",
-                    "指数型-海外股票",
-                    "指数型-股票",
-                    "指数型-固收",
-                    "指数型-其他",
-                  ].map((t) => (
-                    <option key={t}>{t}</option>
-                  ))}
-                </select>
-              </label>
-              {(
-                [
-                  ["premium_min", "确认折溢价下限 (%)"],
-                  ["premium_max", "确认折溢价上限 (%)"],
-                  ["amount_min", "最低成交额 (元)"],
-                  ["amount_max", "最高成交额 (元)"],
-                  ["turnover_min", "最低换手率 (%)"],
-                ] as const
-              ).map(([k, v]) => (
-                <label key={k}>
-                  {v}
-                  <input
-                    type="number"
-                    name={k}
-                    defaultValue={q[k]}
-                    step="any"
-                    min={k === "amount_min" ? 0 : undefined}
-                  />
-                </label>
-              ))}
-              <label>
-                <input
-                  type="checkbox"
-                  name="show_suspended"
-                  defaultChecked={q.show_suspended}
-                />{" "}
-                显示停牌
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  name="show_unpurchasable"
-                  defaultChecked={q.show_unpurchasable}
-                />{" "}
-                显示暂停申购
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  name="show_missing_premium"
-                  defaultChecked={q.show_missing_premium}
-                />{" "}
-                显示缺确认折溢价
-              </label>
-              <button className="primary">应用</button>
+              <nav>
+                {(Object.keys(boards) as Board[]).map((b) => (
+                  <a
+                    key={b}
+                    href={"#/" + b}
+                    aria-current={board === b ? "page" : undefined}
+                  >
+                    {boards[b]}
+                  </a>
+                ))}
+              </nav>
               <button
-                type="button"
-                onClick={() => {
-                  clear();
-                  expand(false);
-                }}
+                onClick={() => theme(!dark)}
+                aria-label={dark ? "切换浅色模式" : "切换深色模式"}
               >
-                重置
+                {dark ? <Sun /> : <Moon />}
               </button>
-            </form>
-          )}
-          {warning && (
-            <p role="alert">
-              {warning}
-              {snap ? "，保留上次数据，可能已过期" : ""}
-              <button disabled={busy} onClick={refresh}>
-                重试
+              <button className="user" onClick={() => open(true)}>
+                <UserRound />
+                {a.auth ? "我的账户" : "用户中心"}
               </button>
-            </p>
-          )}
-          <div className="summaryRow">
-            {snap && (
-              <div className="summary" role="status">
-                <span>
-                  共 <b>{snap.meta.total}</b> 只
-                </span>
-                {k && (
-                  <span className="kpi" aria-label="全量匹配确认净值统计">
-                    <span className="up">溢价 {k.premium_count}</span>
-                    <span className="bar">
-                      <i
-                        style={{
-                          width:
-                            (100 * k.premium_count) / (snap.meta.total || 1) +
-                            "%",
-                        }}
-                      />
-                      <i
-                        style={{
-                          marginLeft: "auto",
-                          width:
-                            (100 * k.discount_count) / (snap.meta.total || 1) +
-                            "%",
-                        }}
-                      />
-                    </span>
-                    <span className="down">折价 {k.discount_count}</span>平价{" "}
-                    {k.flat_count}　均值 {pct(k.avg_premium_rate)}
-                  </span>
-                )}
+            </div>
+          </header>
+          <main className="wrap">
+            <div className="line intro">
+              <div>
+                <h1>
+                  {fav
+                    ? a.auth
+                      ? "云端自选"
+                      : "本机自选"
+                    : board.toUpperCase() + " 折溢价监控"}
+                </h1>
+                <Dates
+                  rows={snap?.rows ?? []}
+                  live={snap?.meta.data_type === "realtime"}
+                  last={snap?.meta.latest_trading_date}
+                />
+              </div>
+              <div className="line">
+                {" "}
+                <button
+                  className="outline"
+                  title="前台每 5 分钟轮询一次，恢复联网时自动刷新"
+                  disabled={busy}
+                  onClick={refresh}
+                >
+                  <RefreshCw className={busy ? "spin" : ""} />
+                  刷新
+                </button>
+              </div>
+            </div>
+            {closing && (
+              <div className="backup" role="alert">
+                <div>
+                  <strong>收盘快照 · 交易日 {closing.date}</strong>
+                  <p>
+                    在线行情暂不可用，仅展示收盘价和确认净值。无法确认实时估值、申赎状态或历史走势。
+                    {closing.excluded > 0
+                      ? "已排除 " + closing.excluded + " 条缺失或过期记录。"
+                      : ""}
+                  </p>
+                </div>
+                <button disabled={busy} onClick={refresh}>
+                  重试在线行情
+                </button>
               </div>
             )}
-            <div className="view">
-              <button onClick={() => layout(!cards)}>
-                {cards ? "切换表格" : "切换卡片"}
-              </button>
-              <button onClick={() => edit(true)}>指标设置</button>
-              {cards && (
-                <>
-                  <select
-                    aria-label="排序指标"
-                    value={activeSort}
-                    onChange={(e) => update({ sort: e.target.value })}
-                  >
-                    {cols
-                      .filter(([key]) => sortable(key))
-                      .map(([key, label]) => (
-                        <option key={key} value={key}>
-                          {label}
-                        </option>
-                      ))}
-                    <option value="code">代码</option>
-                  </select>
-                  <button onClick={() => sort(activeSort)}>
-                    {q.order === "asc" ? <ArrowUp /> : <ArrowDown />}
-                    {q.order === "asc" ? "升序" : "降序"}
+            {a.notice && (
+              <p role="alert">
+                {a.notice}
+                <button onClick={() => a.say("")}>知道了</button>
+              </p>
+            )}
+            {!a.codes && (
+              <p role="status">
+                {a.auth
+                  ? a.busy
+                    ? "正在同步云端自选"
+                    : "云端自选不可用"
+                  : "无法读取本机自选，已停止写入"}
+                {a.auth && !a.busy && (
+                  <button onClick={() => a.auth && void a.load(a.auth)}>
+                    重新同步
                   </button>
-                </>
-              )}
-            </div>
-          </div>
-          {cards ? (
-            <div aria-busy={busy}>
-              {snap?.rows.map((f) => (
-                <Card
-                  key={f.code}
-                  f={f}
-                  estimated={estimated}
-                  columns={columns}
-                  star={star(f)}
-                  show={() => show(f)}
-                />
-              ))}
-            </div>
-          ) : (
-            <div
-              className="grid"
-              role="region"
-              aria-label="可横向滚动的行情表"
-              tabIndex={0}
-              aria-busy={busy}
-            >
-              <table className="market">
-                <thead>
-                  <tr>
-                    <th aria-label="自选" />
-                    {cols.map(([key, label]) => (
-                      <th
-                        key={key}
-                        aria-sort={
-                          activeSort === key
-                            ? q.order === "asc"
-                              ? "ascending"
-                              : "descending"
-                            : undefined
-                        }
-                      >
-                        {sortable(key) ? (
-                          <button onClick={() => sort(key)}>
-                            {label}
-                            {q.sort !== key ? (
-                              <ArrowUpDown />
-                            ) : q.order === "asc" ? (
-                              <ArrowUp />
-                            ) : (
-                              <ArrowDown />
-                            )}
-                          </button>
-                        ) : (
-                          label
-                        )}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {snap?.rows.map((f) => (
-                    <tr key={f.code}>
-                      <td>{star(f)}</td>
-                      <td>
-                        <button className="name" onClick={() => show(f)}>
-                          {f.name}
-                          <small>
-                            {f.code} {f.market} {cross(f) && "跨境"}{" "}
-                            {f.is_suspended && "停牌"}
-                          </small>
-                        </button>
-                      </td>
-                      <td>
-                        <strong className={tone(f[premium])}>
-                          {pct(f[premium])}
-                        </strong>
-                      </td>
-                      {columns.map((c) => (
-                        <td key={c}>{metric(f, c, estimated)}</td>
-                      ))}
-                    </tr>
+                )}
+              </p>
+            )}
+            <section aria-label="行情查询">
+              <div className="tools">
+                <label className="search">
+                  <Search />
+                  <input
+                    type="search"
+                    aria-label="搜索基金"
+                    placeholder="搜索基金名称或代码"
+                    maxLength={64}
+                    value={search}
+                    onCompositionStart={() => compose(true)}
+                    onCompositionEnd={() => compose(false)}
+                    onChange={(e) => type(e.target.value)}
+                  />
+                </label>
+                <div className="switch">
+                  {["溢价", "折价"].map((v, i) => (
+                    <button
+                      key={v}
+                      aria-pressed={
+                        activeSort === premium &&
+                        q.order === (i ? "asc" : "desc")
+                      }
+                      onClick={() =>
+                        update({ sort: premium, order: i ? "asc" : "desc" })
+                      }
+                    >
+                      {v}优先
+                    </button>
                   ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {!snap?.rows.length && (
-            <div className="empty" role="status">
-              <ChartNoAxesCombined />
-              {busy
-                ? "正在读取行情…"
-                : warning
-                  ? "暂无可用行情"
-                  : fav && !a.codes?.length
-                    ? a.codes
-                      ? "点亮基金旁的星标，添加自选"
-                      : "暂时无法读取自选"
-                    : q.search || filtersOn
-                      ? "没有符合条件的基金"
-                      : "暂无行情数据"}
-              {!busy && (q.search || filtersOn) && (
-                <button onClick={clear}>清除筛选</button>
+                </div>
+                {!publicMarket && (
+                  <select
+                    aria-label="净值口径"
+                    disabled={!!closing}
+                    value={estimated ? "est" : "nav"}
+                    onChange={(e) => {
+                      const est = e.target.value === "est";
+                      estimate(est);
+                      update({
+                        sort: est ? "est_premium_rate" : "premium_rate",
+                      });
+                    }}
+                  >
+                    <option value="nav">确认净值</option>
+                    <option value="est">估算净值</option>
+                  </select>
+                )}
+                <button
+                  aria-expanded={filters}
+                  className="outline"
+                  onClick={() => expand(!filters)}
+                >
+                  <SlidersHorizontal />
+                  筛选{filtersOn ? " •" : ""}
+                </button>
+              </div>
+              {estimated && (
+                <p className="summary">
+                  显示估算净值与估算折溢价，缺失时以横线标记。筛选阈值与统计仍按确认净值计算。
+                </p>
               )}
-              {fav && !a.codes?.length && <a href="#/lof">浏览基金</a>}
-            </div>
-          )}
-          {snap && (
-            <div className="pager">
-              <select
-                aria-label="每页条数"
-                value={q.size}
-                onChange={(e) => update({ size: +e.target.value })}
-              >
-                {[...new Set([20, 50, 100, q.size])].map((n) => (
-                  <option value={n} key={n}>
-                    {n} 条 / 页
-                  </option>
-                ))}
-              </select>
-              <button
-                disabled={q.page <= 1}
-                onClick={() => update({ page: 1 })}
-              >
-                首页
-              </button>
-              <button
-                aria-label="上一页"
-                disabled={q.page <= 1}
-                onClick={() => update({ page: q.page - 1 })}
-              >
-                <ChevronLeft />
-              </button>
-              {q.page} / {pages}
-              <button
-                aria-label="下一页"
-                disabled={q.page >= pages}
-                onClick={() => update({ page: q.page + 1 })}
-              >
-                <ChevronRight />
-              </button>
-              <button
-                disabled={q.page >= pages}
-                onClick={() => update({ page: pages })}
-              >
-                末页
-              </button>
-            </div>
-          )}
-        </section>
-        <footer>
-          前台每 5 分钟轮询更新。数据仅供参考，不构成投资建议。{terms}
-        </footer>
-      </main>
+              {filterForm}
+              {warning && (
+                <p role="alert">
+                  {warning}
+                  {snap ? "，保留上次数据，可能已过期" : ""}
+                  <button disabled={busy} onClick={refresh}>
+                    重试
+                  </button>
+                </p>
+              )}
+              <div className="summaryRow">
+                {snap && (
+                  <div className="summary" role="status">
+                    <span>
+                      共 <b>{snap.meta.total}</b> 只
+                    </span>
+                    {k && (
+                      <span className="kpi" aria-label="全量匹配确认净值统计">
+                        <span className="up">溢价 {k.premium_count}</span>
+                        <span className="bar">
+                          <i
+                            style={{
+                              width:
+                                (100 * k.premium_count) /
+                                  (snap.meta.total || 1) +
+                                "%",
+                            }}
+                          />
+                          <i
+                            style={{
+                              marginLeft: "auto",
+                              width:
+                                (100 * k.discount_count) /
+                                  (snap.meta.total || 1) +
+                                "%",
+                            }}
+                          />
+                        </span>
+                        <span className="down">折价 {k.discount_count}</span>
+                        平价 {k.flat_count}　均值 {pct(k.avg_premium_rate)}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <div className="view">
+                  <button onClick={() => layout(!cards)}>
+                    {cards ? "切换表格" : "切换卡片"}
+                  </button>
+                  <button onClick={() => edit(true)}>指标设置</button>
+                  {cards && (
+                    <>
+                      <select
+                        aria-label="排序指标"
+                        value={activeSort}
+                        onChange={(e) => update({ sort: e.target.value })}
+                      >
+                        {cols
+                          .filter(([key]) => sortable(key))
+                          .map(([key, label]) => (
+                            <option key={key} value={key}>
+                              {label}
+                            </option>
+                          ))}
+                        <option value="code">代码</option>
+                      </select>
+                      <button onClick={() => sort(activeSort)}>
+                        {q.order === "asc" ? <ArrowUp /> : <ArrowDown />}
+                        {q.order === "asc" ? "升序" : "降序"}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+              {cards ? (
+                <div aria-busy={busy}>
+                  {snap?.rows.map((f) => (
+                    <Card
+                      key={f.code}
+                      f={f}
+                      estimated={estimated}
+                      columns={columns}
+                      star={star(f)}
+                      show={() => show(f)}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div
+                  className="grid"
+                  role="region"
+                  aria-label="可横向滚动的行情表"
+                  tabIndex={0}
+                  aria-busy={busy}
+                >
+                  <table className="market">
+                    <thead>
+                      <tr>
+                        <th aria-label="自选" />
+                        {cols.map(([key, label]) => (
+                          <th
+                            key={key}
+                            aria-sort={
+                              activeSort === key
+                                ? q.order === "asc"
+                                  ? "ascending"
+                                  : "descending"
+                                : undefined
+                            }
+                          >
+                            {sortable(key) ? (
+                              <button onClick={() => sort(key)}>
+                                {label}
+                                {q.sort !== key ? (
+                                  <ArrowUpDown />
+                                ) : q.order === "asc" ? (
+                                  <ArrowUp />
+                                ) : (
+                                  <ArrowDown />
+                                )}
+                              </button>
+                            ) : (
+                              label
+                            )}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {snap?.rows.map((f) => (
+                        <tr key={f.code}>
+                          <td>{star(f)}</td>
+                          <td>
+                            <button className="name" onClick={() => show(f)}>
+                              {f.name}
+                              <small>
+                                {f.code} {f.market} {cross(f) && "跨境"}{" "}
+                                {f.is_suspended && "停牌"}
+                              </small>
+                            </button>
+                          </td>
+                          <td>
+                            <strong className={tone(f[premium])}>
+                              {pct(f[premium])}
+                            </strong>
+                          </td>
+                          {columns.map((c) => (
+                            <td key={c}>{metric(f, c, estimated)}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {!snap?.rows.length && (
+                <div className="empty" role="status">
+                  <ChartNoAxesCombined />
+                  {busy
+                    ? "正在读取行情…"
+                    : warning
+                      ? "暂无可用行情"
+                      : fav && !a.codes?.length
+                        ? a.codes
+                          ? "点亮基金旁的星标，添加自选"
+                          : "暂时无法读取自选"
+                        : q.search || filtersOn
+                          ? "没有符合条件的基金"
+                          : "暂无行情数据"}
+                  {!busy && (q.search || filtersOn) && (
+                    <button onClick={clear}>清除筛选</button>
+                  )}
+                  {fav && !a.codes?.length && <a href="#/lof">浏览基金</a>}
+                </div>
+              )}
+              {snap && (
+                <div className="pager">
+                  <select
+                    aria-label="每页条数"
+                    value={q.size}
+                    onChange={(e) => update({ size: +e.target.value })}
+                  >
+                    {[...new Set([20, 50, 100, q.size])].map((n) => (
+                      <option value={n} key={n}>
+                        {n} 条 / 页
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    disabled={q.page <= 1}
+                    onClick={() => update({ page: 1 })}
+                  >
+                    首页
+                  </button>
+                  <button
+                    aria-label="上一页"
+                    disabled={q.page <= 1}
+                    onClick={() => update({ page: q.page - 1 })}
+                  >
+                    <ChevronLeft />
+                  </button>
+                  {q.page} / {pages}
+                  <button
+                    aria-label="下一页"
+                    disabled={q.page >= pages}
+                    onClick={() => update({ page: q.page + 1 })}
+                  >
+                    <ChevronRight />
+                  </button>
+                  <button
+                    disabled={q.page >= pages}
+                    onClick={() => update({ page: pages })}
+                  >
+                    末页
+                  </button>
+                </div>
+              )}
+            </section>
+            <footer>
+              前台每 5 分钟轮询更新。数据仅供参考，不构成投资建议。{terms}
+            </footer>
+          </main>
+        </>
+      )}
       {!ready ? (
-        <Modal title="欢迎使用金快查">
-          <p>
-            查看 LOF 与 ETF 折溢价，追踪自选基金。
-            {publicMarket
-              ? "行情可能有延迟，折溢价按确认净值计算。自选仅保存在本机。"
-              : "行情可能有延迟，估算净值与实际公布的净值可能不同。"}
-          </p>
-          <p>数据仅供参考，不构成投资建议。继续前请阅读 {terms}。</p>
-          <button
-            className="primary"
-            onClick={() => {
-              try {
-                sessionStorage.setItem("jkc_next_agreed", "yes");
-              } catch {}
-              accept(true);
-            }}
-          >
-            同意并进入
-          </button>
-        </Modal>
+        publicMarket ? (
+          <ClassicWelcome accept={consent} />
+        ) : (
+          <Modal title="欢迎使用金快查">
+            <p>
+              查看 LOF 与 ETF 折溢价，追踪自选基金。
+              {publicMarket
+                ? "行情可能有延迟，折溢价按确认净值计算。自选仅保存在本机。"
+                : "行情可能有延迟，估算净值与实际公布的净值可能不同。"}
+            </p>
+            <p>数据仅供参考，不构成投资建议。继续前请阅读 {terms}。</p>
+            <button className="primary" onClick={consent}>
+              同意并进入
+            </button>
+          </Modal>
+        )
       ) : editing ? (
         <Columns
           key={a.auth?.session_id ?? a.auth?.user.id ?? "guest"}
