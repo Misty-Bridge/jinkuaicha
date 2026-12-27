@@ -977,7 +977,9 @@ function FundDetail({
     } else target.focus({ preventScroll: true });
     target.scrollIntoView({ block: "start" });
   }
-  const [info, set] = useState<z.infer<typeof detail>>(),
+  const [response, set] = useState<
+      z.infer<typeof detail> & { revision?: number }
+    >(),
     [error, fail] = useState("");
   useEffect(() => {
     const c = new AbortController();
@@ -990,7 +992,7 @@ function FundDetail({
         const item = detail.parse(r.data);
         if (item.code !== row.code) throw new Error();
         if (c.signal.aborted) return;
-        set(item);
+        set({ ...item, revision });
         if (
           !publicMarket &&
           item.est_nav == null &&
@@ -1022,8 +1024,11 @@ function FundDetail({
       });
     return () => c.abort();
   }, [row.code, attempt, revision]);
+  const info = response?.revision === revision ? response : undefined;
   const mismatch =
     publicMarket &&
+    !row.quote_issue &&
+    !listWarning &&
     info &&
     (priceDay(info) !== priceDay(row) ||
       (info.price_time &&
@@ -1033,7 +1038,10 @@ function FundDetail({
       info.nav !== row.nav ||
       info.nav_date !== row.nav_date ||
       info.premium_rate !== row.premium_rate);
-  const f = mismatch ? row : (info ?? row);
+  // Detail has no shared batch id. Only use it for auxiliary fields.
+  const f = publicMarket ? row : (info ?? row);
+  const unavailable =
+    publicMarket && (listWarning || f.quote_issue || f.is_suspended);
   const note =
     publicMarket &&
     (quoteNote(row) ||
@@ -1104,8 +1112,8 @@ function FundDetail({
               最新披露净值: decimal(info.latest_nav, 4),
               最新净值日: info.latest_nav_date,
             }),
-          确认折溢价: pct(f.premium_rate),
-          三日均溢价: pct(f.avg_premium_3d),
+          确认折溢价: pct(unavailable ? null : f.premium_rate),
+          三日均溢价: pct(unavailable ? null : f.avg_premium_3d),
           ...(!publicMarket && {
             估算净值: decimal(f.est_nav, 4),
             估算时点: time(f.est_nav_time),

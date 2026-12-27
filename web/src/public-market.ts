@@ -110,16 +110,16 @@ function validQuote(value: unknown, baseline?: string | null, chart = false) {
   else if (typeof rate !== "number") issue = "缺折溢价";
   else if (Math.abs((item.price / item.nav - 1) * 100 - rate) > 0.00500001)
     issue = "折溢价待核";
-  if (issue) {
-    item.premium_rate = null;
-    item.profit_premium_rate = null;
-  }
   if (baseline && priceDate && priceDate < baseline)
     issue = issue ? "旧价 · " + issue : "旧价";
   else if (baseline && priceDate && priceDate > baseline) issue = "价格日待核";
   else if (!issue && baseline === null) issue = "基准日未知";
   if ((!issue || issue === "缺折溢价") && item.is_stale === true)
     issue = "非当期报价";
+  if (issue) {
+    item.premium_rate = null;
+    item.profit_premium_rate = null;
+  }
   item.quote_issue = issue || null;
   // Legacy estimates lack a verifiable generation date or provenance.
   for (const key of Object.keys(item))
@@ -242,7 +242,9 @@ async function download(mode: Board, signal: AbortSignal) {
         (priceDay(r) !== baseline || r.trade_date === baseline),
     );
   if (prev?.source != null && source === null && !archived)
-    throw new VersionError("行情缺少来源时点，无法排除倒退，已拒收");
+    throw new VersionError(
+      "行情缺少来源时点，无法排除倒退，已拒收，请勿将旧价视为当期报价",
+    );
   signal.throwIfAborted();
   latest.set(mode, {
     day: baseline,
@@ -416,6 +418,8 @@ export async function listPublic(
   const data_type = meta?.data_type ?? null;
   const realtime_available = meta?.realtime_available ?? false;
   return {
+    // Detail follows this validated batch even outside the current page.
+    findFund: (code: string) => merged.find((row) => row.code === code),
     rows: rows.slice(start, start + size),
     health,
     query,

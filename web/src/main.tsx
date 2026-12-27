@@ -154,6 +154,12 @@ function initialColumns() {
     ] as ReturnType<typeof readColumns>;
   return readColumns(saved);
 }
+const pollMs = 300_000;
+// Sample once for the lifetime of this public page, never on a rerender.
+const pollOffset = publicMarket
+  ? 20_000 + Math.floor(Math.random() * 25_001)
+  : 0;
+const pollSlot = (time: number) => Math.floor((time - pollOffset) / pollMs);
 let agreed = false;
 if (!publicMarket) {
   try {
@@ -219,8 +225,13 @@ function App() {
     [offline, disconnect] = useState(!navigator.onLine);
   const [tick, bump] = useState(0);
   const lastCheck = useRef(Date.now());
+  const recovery = useRef(!navigator.onLine);
+  const lastRefresh = useRef(-Infinity);
+  const lastAuto = useRef(-Infinity);
   function refresh() {
+    recovery.current = !navigator.onLine;
     lastCheck.current = Date.now();
+    lastRefresh.current = lastCheck.current;
     invalidatePages();
     bump((t) => t + 1);
   }
@@ -307,20 +318,32 @@ function App() {
       show(undefined);
       open(false);
     }
+    function suspend() {
+      recovery.current = true;
+      invalidatePages();
+    }
     function connectivity() {
       disconnect(!navigator.onLine);
-      if (navigator.onLine) refresh();
-      else invalidatePages();
+      if (!navigator.onLine) suspend();
+      else if (publicMarket) resume();
+      else refresh();
     }
-    function resume(event: Event) {
-      if (
-        !document.hidden &&
-        navigator.onLine &&
-        ((event.type === "pageshow" &&
-          (event as PageTransitionEvent).persisted) ||
-          Date.now() - lastCheck.current >= 300000)
-      )
+    function resume() {
+      const now = Date.now();
+      if (document.hidden || !navigator.onLine) return;
+      if (recovery.current || pollSlot(now) > pollSlot(lastCheck.current)) {
+        // Manual/online may already have started a fresh request earlier
+        // in this same second. A cached page change does not qualify.
+        if (
+          !recovery.current &&
+          Math.floor(now / 1000) === Math.floor(lastRefresh.current / 1000)
+        ) {
+          lastCheck.current = now;
+          return;
+        }
+        lastAuto.current = now;
         refresh();
+      }
     }
     if (publicMarket) {
       document.addEventListener("visibilitychange", resume);
@@ -329,19 +352,33 @@ function App() {
     window.addEventListener("hashchange", navigate);
     window.addEventListener("online", connectivity);
     window.addEventListener("offline", connectivity);
-    window.addEventListener("pagehide", invalidatePages);
-    const t = setInterval(() => {
-      if (!document.hidden && navigator.onLine) refresh();
-    }, 300000);
+    window.addEventListener("pagehide", suspend);
+    // The next poll, foreground resume and reconnect share the same offset.
+    let timer: number;
+    function schedule() {
+      timer = window.setTimeout(
+        () => {
+          resume();
+          schedule();
+        },
+        pollMs - ((Date.now() - pollOffset) % pollMs),
+      );
+    }
+    if (publicMarket) schedule();
+    else
+      timer = window.setInterval(() => {
+        if (!document.hidden && navigator.onLine) refresh();
+      }, pollMs);
     return () => {
-      clearInterval(t);
+      if (publicMarket) clearTimeout(timer);
+      else clearInterval(timer);
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("pageshow", resume);
       if (publicMarket) media.removeEventListener("change", resize);
       window.removeEventListener("hashchange", navigate);
       window.removeEventListener("online", connectivity);
       window.removeEventListener("offline", connectivity);
-      window.removeEventListener("pagehide", invalidatePages);
+      window.removeEventListener("pagehide", suspend);
     };
   }, []);
   const [composing, compose] = useState(false);
@@ -425,25 +462,40 @@ function App() {
       save(undefined);
       return;
     }
+    if (publicMarket) {
+      // A route or page change can start before the timer callback in the same slot.
+      // Never let a pre-boundary response postpone the post-boundary check.
+      const now = Date.now();
+      if (pollSlot(now) > pollSlot(lastCheck.current)) invalidatePages();
+      lastCheck.current = now;
+    }
     const c = new AbortController();
     wait(true);
-    fail("");
+    if (!publicMarket) fail("");
     quotes(query, c.signal, subset)
       .then((r) => {
         if (c.signal.aborted) return;
+        if (publicMarket) fail("");
+        if (publicMarket && "health" in r) {
+          show(
+            (previous) =>
+              previous &&
+              (r.findFund(previous.code) ?? {
+                code: previous.code,
+                name: previous.name,
+                market: previous.market,
+                fund_type: previous.fund_type,
+                quote_issue: r.health.unavailable.length
+                  ? "所属板块暂不可用，暂无当期报价"
+                  : "本批次未找到该基金，暂无当期报价",
+              }),
+          );
+        }
         if (q.page > 1 && !r.rows.length) {
           update({ page: 1 });
           return;
         }
         if (!!r.closing !== !!closing) show(undefined);
-        if (publicMarket && "health" in r) {
-          lastCheck.current = r.health.checked;
-          show(
-            (previous) =>
-              previous &&
-              (r.rows.find((f) => f.code === previous.code) ?? previous),
-          );
-        }
         save({ ...r, scope: subset });
       })
       .catch((e) => {
@@ -467,6 +519,8 @@ function App() {
   }, [enabled, query, tick, q.page, subset]);
   useEffect(() => {
     if (
+      // Public pagination is local; a delayed prefetch could race the next poll.
+      publicMarket ||
       !snap ||
       closing ||
       busy ||
@@ -766,7 +820,19 @@ function App() {
           theme={theme}
           account={() => open(true)}
           busy={busy}
-          refresh={refresh}
+          refresh={() => {
+            // A completed automatic poll may have just re-enabled the button.
+            // A failed/partial refresh must remain immediately retryable.
+            if (
+              !error &&
+              !health?.unavailable.length &&
+              !health?.missing &&
+              Date.now() >= lastAuto.current &&
+              Date.now() - lastAuto.current < 1000
+            )
+              return;
+            refresh();
+          }}
           rows={snap?.rows ?? []}
           total={snap?.meta.total ?? 0}
           dataTime={snap?.meta.data_timestamp}

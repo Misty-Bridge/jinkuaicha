@@ -36,6 +36,10 @@ async function fixture(page: Page) {
     fault: false,
     shrink: false,
     etfError: false,
+    extra: 0,
+    lofError: false,
+    hold: undefined as Promise<void> | undefined,
+    finished: 0,
     holdingsError: false,
     overrides: [] as Record<string, unknown>[],
     meta: {} as Record<string, unknown>,
@@ -56,11 +60,16 @@ async function fixture(page: Page) {
       const lof = [row("501001", state.name), row("501002", "合成清泉LOF")].map(
         (f, i) => ({ ...f, ...state.overrides[i] }),
       );
+      for (let i = 0; i < state.extra; i++)
+        lof.push(row(String(501100 + i), "合成" + i));
       const etf = [row("510001", "合成山岳ETF")];
       const mode = url.searchParams.get("filter_mode");
       if (path === "/api/v1/funds" && (mode === "lof" || mode === "etf")) {
         state.lists.push(mode);
-        if (mode === "etf" && state.etfError)
+        if (
+          (mode === "etf" && state.etfError) ||
+          (mode === "lof" && state.lofError)
+        )
           return route.fulfill({ headers, status: 503, json: {} });
         const size = mode === "lof" ? 600 : 2400;
         const data =
@@ -90,7 +99,13 @@ async function fixture(page: Page) {
       }
       if (path === "/api/v1/funds/501001") {
         state.details.push("501001");
-        return route.fulfill({ headers, json: { code: 0, data: lof[0] } });
+        if (state.hold) await state.hold;
+        try {
+          await route.fulfill({ headers, json: { code: 0, data: lof[0] } });
+        } finally {
+          state.finished++;
+        }
+        return;
       }
       if (path.endsWith("/holdings") && state.holdingsError)
         return route.fulfill({ headers, status: 503, json: {} });
@@ -150,6 +165,243 @@ if (process.env.JKC_PUBLIC_MARKET === "1") {
     await page.locator(".btn-manual-refresh").click();
     await expect(page.locator(".btn-manual-refresh")).toBeEnabled();
   };
+  async function beforeOpen(page: Page) {
+    await page.clock.install({ time: new Date("2026-06-12T09:28:00+08:00") });
+    await page.clock.pauseAt(new Date("2026-06-12T09:29:00+08:00"));
+    return fixture(page);
+  }
+  const premium = (page: Page) =>
+    page
+      .locator("dialog[open] dt")
+      .filter({ hasText: "确认折溢价" })
+      .locator("+ dd");
+  const step = async (page: Page, minutes = 5) =>
+    page.clock.fastForward(minutes * 60000);
+
+  for (const offset of [20, 45]) {
+    test(
+      "开盘后首访立即取数，稳定错峰 " + offset + " 秒，分页与恢复去重",
+      async ({ page }) => {
+        // Boundaries of the random offset, in a disposable browser only.
+        await page.addInitScript(
+          (value) => {
+            Math.random = () => value;
+          },
+          offset === 20 ? 0 : 0.99999,
+        );
+        await page.clock.install({
+          time: new Date("2026-06-12T09:29:00+08:00"),
+        });
+        await page.clock.pauseAt(new Date("2026-06-12T09:30:01+08:00"));
+        const s = await fixture(page);
+        s.extra = 20;
+        await enter(page, "lof");
+        await expect(names(page)).toHaveCount(20);
+        expect(s.lists).toHaveLength(1);
+        await page.locator("#nextPageBtn").click();
+        await expect(names(page)).toHaveCount(2);
+        await page.locator("#prevPageBtn").click();
+        await expect(names(page)).toHaveCount(20);
+        await page.clock.fastForward(11000);
+        s.name = "合成开盘新批";
+        const wake = () =>
+          page.evaluate(() => {
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("pageshow"));
+          });
+        await page.clock.fastForward((offset - 12) * 1000 - 1);
+        await wake();
+        await expect(names(page).first()).not.toHaveText(s.name);
+        expect(s.lists).toHaveLength(1);
+        await page.clock.fastForward(1);
+        await expect(names(page).first()).toContainText(s.name);
+        await wake();
+        await refresh(page);
+        expect(s.lists).toHaveLength(2);
+        await page.clock.fastForward(299999);
+        expect(s.lists).toHaveLength(2);
+        await page.clock.fastForward(1);
+        await expect.poll(() => s.lists.length).toBe(3);
+        await expect(page.locator(".btn-manual-refresh")).toBeEnabled();
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", {
+            value: true,
+            configurable: true,
+          });
+          Object.defineProperty(navigator, "onLine", {
+            value: false,
+            configurable: true,
+          });
+          window.dispatchEvent(new Event("offline"));
+        });
+        await page.clock.fastForward(300000);
+        expect(s.lists).toHaveLength(3);
+        await page.evaluate(() => {
+          Reflect.deleteProperty(document, "hidden");
+          Reflect.deleteProperty(navigator, "onLine");
+          window.dispatchEvent(new Event("online"));
+          document.dispatchEvent(new Event("visibilitychange"));
+          window.dispatchEvent(
+            new PageTransitionEvent("pageshow", { persisted: true }),
+          );
+        });
+        await expect.poll(() => s.lists.length).toBe(4);
+        await expect(page.locator(".btn-manual-refresh")).toBeEnabled();
+        await page.clock.fastForward(2000);
+        await refresh(page);
+        expect(s.lists).toHaveLength(5);
+        // Manual refresh cannot change the original phase.
+        await page.clock.fastForward(297999);
+        expect(s.lists).toHaveLength(5);
+        await page.clock.fastForward(1);
+        await expect.poll(() => s.lists.length).toBe(6);
+        expect(s.unexpected).toEqual([]);
+      },
+    );
+  }
+
+  test("同秒手动和恢复先到，错峰时刻不重复取数", async ({ page }) => {
+    await page.addInitScript(() => {
+      Math.random = () => 0.5;
+    });
+    const s = await beforeOpen(page);
+    await enter(page, "lof");
+    await expect(names(page)).toHaveCount(2);
+    // Offset 32.500s. Force a fresh request at 32.000s, half a second earlier.
+    await page.clock.fastForward(92_000);
+    s.name = "手动新批";
+    await refresh(page);
+    await expect(names(page).first()).toContainText(s.name);
+    await page.clock.fastForward(500);
+    await page.clock.fastForward(299_500);
+    expect(s.lists).toHaveLength(2);
+    s.name = "恢复新批";
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pagehide", { persisted: true }),
+      );
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+    await expect(names(page).first()).toContainText(s.name);
+    await page.clock.fastForward(500);
+    await page.clock.fastForward(299_999);
+    expect(s.lists).toHaveLength(3);
+    await page.clock.fastForward(1);
+    await expect.poll(() => s.lists.length).toBe(4);
+    expect(s.unexpected).toEqual([]);
+  });
+  test("跨开盘仅补一次，跌出首页、停牌、转旧及恢复跟随整板", async ({
+    page,
+  }) => {
+    const s = await beforeOpen(page);
+    s.extra = 20;
+    await enter(page, "lof");
+    await names(page).filter({ hasText: s.name }).click();
+    await expect(premium(page)).toHaveText("+10.00%");
+    await step(page, 1);
+    await expect(premium(page)).toHaveText("+10.00%");
+    await page.clock.fastForward(12_000);
+    s.overrides = [{ price: 1.03, premium_rate: 3 }];
+    await page.clock.fastForward(7_999);
+    expect(s.lists).toHaveLength(1);
+    await page.clock.fastForward(26_001);
+    await expect(premium(page)).toHaveText("+3.00%");
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await step(page, 4);
+    expect(s.lists).toHaveLength(2);
+    await expect(names(page).filter({ hasText: s.name })).toHaveCount(0);
+    s.overrides = [{ is_suspended: true }];
+    await step(page, 1);
+    await expect(page.locator("dialog[open]")).toContainText("停牌");
+    await expect(premium(page)).toHaveText("—");
+    s.overrides = [{ price_date: "2026-06-11", nav_date: "2026-06-11" }];
+    await step(page);
+    await expect(page.locator("dialog[open]")).toContainText("旧价");
+    await expect(premium(page)).toHaveText("—");
+    s.overrides = [{ price: null }];
+    await step(page);
+    await expect(page.locator("dialog[open]")).toContainText("缺价格或净值");
+    await expect(premium(page)).toHaveText("—");
+    s.overrides = [{ code: "501099" }];
+    await step(page);
+    await expect(page.locator("dialog[open]")).toContainText("本批次未找到");
+    await expect(premium(page)).toHaveText("—");
+    s.overrides = [{ price: 1.24, premium_rate: 24 }];
+    await step(page);
+    await expect(premium(page)).toHaveText("+24.00%");
+    s.overrides = [{ price: 1.25, premium_rate: 25, can_purchase: false }];
+    await step(page);
+    await expect(premium(page)).toHaveText("+25.00%");
+    await expect(page.locator("dialog[open]")).toContainText("暂停申购");
+    await expect(names(page).filter({ hasText: s.name })).toHaveCount(0);
+    expect(s.lists).toHaveLength(8);
+    expect(s.unexpected).toEqual([]);
+  });
+  test("详情迟到不得覆盖新批，拒收缺来源后清溢价，恢复再显示", async ({
+    page,
+  }) => {
+    const s = await beforeOpen(page);
+    let release!: () => void;
+    s.hold = new Promise<void>((r) => {
+      release = r;
+    });
+    s.meta = { source_time: "2026-06-12T09:28:00+08:00" };
+    await enter(page, "lof");
+    await names(page).first().click();
+    await expect.poll(() => s.details.length).toBe(1);
+    s.hold = undefined;
+    s.overrides = [{ price: 1.17, premium_rate: 17 }];
+    s.meta = { source_time: "2026-06-12T09:30:00+08:00" };
+    await step(page);
+    await expect(premium(page)).toHaveText("+17.00%");
+    await expect.poll(() => s.details.length).toBe(2);
+    release();
+    await expect.poll(() => s.finished).toBe(2);
+    await expect(premium(page)).toHaveText("+17.00%");
+    s.meta = {};
+    await step(page);
+    await expect(page.locator("dialog[open]")).toContainText(
+      "请勿将旧价视为当期报价",
+    );
+    await expect(premium(page)).toHaveText("—");
+    s.meta = { source_time: "2026-06-12T09:40:00+08:00" };
+    s.overrides = [{ price: 1.19, premium_rate: 19 }];
+    await step(page);
+    await expect(premium(page)).toHaveText("+19.00%");
+    expect(s.unexpected).toEqual([]);
+  });
+  test("自选详情仅在所选板块失效时清空，双板中断后可恢复", async ({ page }) => {
+    const s = await beforeOpen(page);
+    await enter(page, "lof");
+    await page.getByRole("button", { name: "加入自选 " + s.name }).click();
+    await back(page);
+    await enter(page, "favorites");
+    await names(page).first().click();
+    s.etfError = true;
+    s.overrides = [{ price: 1.18, premium_rate: 18 }];
+    await step(page);
+    await expect(premium(page)).toHaveText("+18.00%");
+    s.etfError = false;
+    s.lofError = true;
+    await step(page);
+    await expect(page.locator("dialog[open]")).toContainText(
+      "所属板块暂不可用",
+    );
+    await expect(premium(page)).toHaveText("—");
+    s.etfError = true;
+    await step(page);
+    await expect(page.locator("dialog[open] [role=alert]")).toBeVisible();
+    await expect(premium(page)).toHaveText("—");
+    s.etfError = s.lofError = false;
+    s.overrides = [{ price: 1.21, premium_rate: 21 }];
+    await step(page);
+    await expect(premium(page)).toHaveText("+21.00%");
+    expect(s.unexpected).toEqual([]);
+  });
   test("新旧日期、过期、错方向与零折溢价分开", async ({ page }) => {
     const s = await fixture(page);
     s.overrides = [
