@@ -2,6 +2,10 @@ CREATE TABLE IF NOT EXISTS ingest_point (
     kind text NOT NULL, code varchar(6) NOT NULL, day date NOT NULL,
     observed timestamp NOT NULL, data jsonb NOT NULL, PRIMARY KEY(kind,code,day)
 );
+-- The first observed schedule is the lower bound for automatic close recovery.
+CREATE TABLE IF NOT EXISTS ingest_archive_start (
+ scope text[] PRIMARY KEY, first_slot timestamp NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ingest_task (
     job text NOT NULL,
     slot timestamp NOT NULL, scope text[] NOT NULL,
@@ -94,7 +98,7 @@ CREATE TABLE IF NOT EXISTS ingest_download (
     job text NOT NULL CHECK (job IN ('qt','day','lsjz')),
     slot timestamp NOT NULL,
     status text NOT NULL CHECK(status IN ('running','ok','cancelled','timeout','blocked','invalid','stale','transport_error','database_error','incomplete')),
-    expected int NOT NULL CHECK(expected BETWEEN 1 AND 2200),
+    expected int NOT NULL CHECK(expected BETWEEN 1 AND 8192),
     collected int NOT NULL DEFAULT 0 CHECK(collected BETWEEN 0 AND expected),
     requests int NOT NULL DEFAULT 0 CHECK(requests>=0),
     retries int NOT NULL DEFAULT 0 CHECK(retries>=0),
@@ -103,6 +107,13 @@ CREATE TABLE IF NOT EXISTS ingest_download (
     PRIMARY KEY(job,slot)
 );
 
+-- Upgrade the original bound when applying this schema to an existing worker.
+ALTER TABLE ingest_download DROP CONSTRAINT IF EXISTS ingest_download_expected_check,
+ ADD CONSTRAINT ingest_download_expected_check CHECK(expected BETWEEN 1 AND 8192);
+CREATE OR REPLACE VIEW ingest_download_stalled AS
+ SELECT job,slot,status FROM ingest_download WHERE status='blocked' OR
+ (status='running' AND clock_timestamp()>=(slot AT TIME ZONE 'Asia/Shanghai')+
+ CASE job WHEN 'qt' THEN interval '5 minutes' WHEN 'day' THEN interval '86 minutes' ELSE interval '56 minutes' END);
 CREATE OR REPLACE VIEW ingest_failure_streak AS
 WITH runs AS (
   SELECT 'download' AS origin, job, ARRAY[]::text[] AS scope, slot, status FROM ingest_download
@@ -119,9 +130,50 @@ WITH runs AS (
   FROM recent GROUP BY origin,job,scope,last_ok
 )
 SELECT origin,job,cardinality(scope) AS scope_size,last_ok,last_slot,consecutive_failures,
-       consecutive_failures>=3 AS needs_attention FROM streak;
+       consecutive_failures>=3 OR (origin='download' AND EXISTS(
+ SELECT FROM ingest_download_stalled d WHERE d.job=streak.job)) AS needs_attention FROM streak;
 
 CREATE OR REPLACE VIEW ingest_download_inventory AS
 SELECT job,status,count(*) AS rounds,min(started_at) AS oldest,max(started_at) AS newest,
        sum(expected) AS expected,sum(collected) AS collected,sum(requests) AS requests,sum(retries) AS retries
 FROM ingest_download GROUP BY job,status;
+
+
+-- Combined-mode only. Never grant the identity service access to this view.
+-- The newest usable quote can supersede a closing snapshot for intraday alerts.
+CREATE OR REPLACE VIEW ingest_alert_snapshot AS
+SELECT s.code,coalesce(p.day,s.trade_date) AS trade_date,
+       coalesce(p.price,s.close) AS close,s.nav,
+       CASE WHEN p.day IS NULL THEN s.premium_rate
+            WHEN s.nav>0 AND s.nav<'Infinity'::numeric THEN round((p.price-s.nav)*100/s.nav,4) END AS premium_rate,
+       CASE WHEN p.day IS NULL THEN s.turnover_rate ELSE (p.data->>'turnover_rate')::numeric END AS turnover_rate,
+       CASE WHEN p.day IS NULL THEN s.change_pct ELSE (p.data->>'change_pct')::numeric END AS change_pct,
+       CASE WHEN p.day IS NULL THEN s.amount WHEN p.data->>'estimated'='false' THEN (p.data->>'amount')::numeric END AS amount,
+       CASE WHEN p.day IS NULL THEN s.volume ELSE (p.data->>'volume')::bigint END AS volume,
+       d.nav_date,d.nav_type
+FROM fund_snapshot s
+LEFT JOIN fund_daily d ON d.code=s.code AND d.trade_date=s.trade_date AND d.nav=s.nav AND d.close=s.close
+LEFT JOIN LATERAL (
+ SELECT q.day,q.data,(q.data->>'price')::numeric AS price
+ FROM ingest_point q JOIN trade_calendar c ON c.trade_date=q.day AND c.is_trading
+ WHERE q.kind='qt' AND q.code=s.code AND q.day=(now() AT TIME ZONE 'Asia/Shanghai')::date
+   AND q.observed::date=q.day AND q.observed<=now() AT TIME ZONE 'Asia/Shanghai'
+   AND q.observed>(now() AT TIME ZONE 'Asia/Shanghai')-interval '360 seconds'
+   AND q.data->>'suspension_status'='trading' AND (q.data->>'volume')::bigint>0
+   AND (q.data->>'price')::numeric>0 AND (q.data->>'price')::numeric<'Infinity'::numeric
+) p ON true;
+
+-- Show missed daily closes after a restart without granting authority to
+-- republish earlier history. A missing calendar row is never a holiday.
+CREATE OR REPLACE VIEW ingest_archive_gaps AS
+SELECT s.scope,c.slot,CASE WHEN t.is_trading IS NULL THEN 'calendar_missing'
+ WHEN f.status IS NOT NULL THEN f.status ELSE 'missing_receipt' END AS reason
+FROM ingest_archive_start s
+CROSS JOIN LATERAL generate_series(
+ greatest(s.first_slot::date+time '08:30',
+   (now() AT TIME ZONE 'Asia/Shanghai')::date-31+time '08:30'),
+ now() AT TIME ZONE 'Asia/Shanghai', interval '1 day') c(slot)
+LEFT JOIN trade_calendar t ON t.trade_date=c.slot::date-1
+LEFT JOIN ingest_failure f ON f.job='daily_save' AND f.scope=s.scope AND f.slot=c.slot AND f.resolved_at IS NULL
+WHERE c.slot>=s.first_slot AND t.is_trading IS DISTINCT FROM false
+ AND NOT EXISTS(SELECT FROM ingest_task r WHERE r.job='daily_save' AND r.slot=c.slot AND r.scope=s.scope);

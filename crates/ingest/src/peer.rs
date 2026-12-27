@@ -11,7 +11,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 const DB: &str = "market database unavailable or insufficient privileges";
-const LIMIT: usize = 2200;
+const LIMIT: usize = 8192;
 const WIDTH: usize = 50;
 
 #[derive(serde::Deserialize)]
@@ -21,6 +21,7 @@ struct Plan {
     job: Job,
     slot: NaiveDateTime,
     expected_count: usize,
+    roster_sha256: Option<String>,
     inbox: Option<PathBuf>,
 }
 impl Plan {
@@ -140,7 +141,7 @@ async fn connect_to(database: &'static str) -> Result<PgConnection> {
     Err("Linux peer socket required")
 }
 
-async fn universe(db: &mut PgConnection, plan: &Plan) -> Result<Vec<String>> {
+async fn roster(db: &mut PgConnection, plan: &Plan) -> Result<(Vec<String>, String)> {
     let open: bool =
         sqlx::query_scalar("SELECT is_trading FROM trade_calendar WHERE trade_date=$1")
             .bind(plan.target()?)
@@ -152,15 +153,78 @@ async fn universe(db: &mut PgConnection, plan: &Plan) -> Result<Vec<String>> {
     }
     let codes:Vec<String>=sqlx::query_scalar("SELECT DISTINCT f.code FROM fund_info f JOIN fund_category c USING(code)
         WHERE c.category IN ('LOF','ETF') AND f.name NOT LIKE '%货币%' AND coalesce(f.fund_type,'') NOT LIKE '货币%'
-        ORDER BY f.code LIMIT 2201").fetch_all(&mut *db).await.map_err(|_|DB)?;
-    if codes.len() != plan.expected_count
+        AND (f.listing_date IS NULL OR f.listing_date<=$1) ORDER BY f.code LIMIT $2").bind(plan.target()?).bind((LIMIT+1) as i64).fetch_all(&mut *db).await.map_err(|_|DB)?;
+    let digest: String = sqlx::query_scalar(
+        "SELECT encode(sha256(convert_to(array_to_string($1::text[],','),'UTF8')),'hex')",
+    )
+    .bind(&codes)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(|_| DB)?;
+    if !(1..=LIMIT).contains(&codes.len())
         || !codes
             .iter()
             .all(|c| crate::valid(c) && c.starts_with(['1', '5']))
     {
         return Err("eligible universe differs from plan");
     }
+    Ok((codes, digest))
+}
+
+async fn universe(db: &mut PgConnection, plan: &Plan) -> Result<Vec<String>> {
+    let (codes, digest) = roster(db, plan).await?;
+    if plan.roster_sha256.as_ref() != Some(&digest) || codes.len() != plan.expected_count {
+        return Err("eligible universe differs from plan; regenerate and review");
+    }
     Ok(codes)
+}
+
+async fn generate(
+    db: &mut PgConnection,
+    mut input: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let fetch = input.get("plan").is_some();
+    let obj = if fetch {
+        &mut input["plan"]
+    } else {
+        &mut input
+    };
+    let map = obj.as_object_mut().ok_or("invalid plan")?;
+    map.insert("expected_count".into(), 1.into());
+    map.remove("roster_sha256");
+    let plan: Plan = serde_json::from_value(obj.clone()).map_err(|_| "invalid plan")?;
+    plan.validate_slot(plan.slot)?;
+    let (codes, digest) = roster(db, &plan).await?;
+    obj["expected_count"] = codes.len().into();
+    obj["roster_sha256"] = digest.into();
+    if fetch {
+        let cfg: Download =
+            serde_json::from_value(input.clone()).map_err(|_| "invalid download")?;
+        cfg.budget(plan.slot)?;
+    } else {
+        plan.validate(plan.slot)?;
+    }
+    Ok(input)
+}
+
+/// No downloads or writes. Only the normalized public plan goes to stdout.
+pub async fn plan_once(path: PathBuf) -> Result<()> {
+    if std::env::var("JKC_INGEST_PEER").as_deref() != Ok("1") {
+        return Err("peer disabled");
+    }
+    let input = worker::read_json(path, 16384).map_err(|_| "invalid template")?;
+    let mut db = connect_to("jkc_market").await?;
+    sqlx::query("SET default_transaction_read_only=on")
+        .execute(&mut db)
+        .await
+        .map_err(|_| DB)?;
+    let value = generate(&mut db, input).await?;
+    let encoded = value.to_string();
+    if encoded.len() >= 16384 {
+        return Err("plan too large");
+    }
+    println!("{encoded}");
+    Ok(())
 }
 
 fn collect(
@@ -268,8 +332,12 @@ async fn publish_inner(
     if newer {
         return Err("older than published slot");
     }
-    let claim=sqlx::query("INSERT INTO jkc_publish.rounds(job,slot,expected_count) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-        .bind(plan.job.name()).bind(plan.slot).bind(codes.len() as i32).execute(&mut *tx).await.map_err(|_|DB)?;
+    let claim=sqlx::query("INSERT INTO jkc_publish.rounds(job,slot,expected_count,roster_sha256)
+        VALUES($1,$2,$3,encode(sha256(convert_to(array_to_string($4::text[],','),'UTF8')),'hex')) ON CONFLICT DO NOTHING")
+        .bind(plan.job.name()).bind(plan.slot).bind(codes.len() as i32).bind(codes).execute(&mut *tx).await.map_err(|_|DB)?;
+    if claim.rows_affected() == 0 && replay.is_none() {
+        same_receipt(&mut tx, plan).await?;
+    }
     if let Some(r) = replay {
         let inserted = claim.rows_affected() == 1;
         let payload = sqlx::types::Json((codes, points));
@@ -341,17 +409,9 @@ async fn publish_inner(
                 .await
                 .map_err(|_| DB)?;
         }
-        let complete: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM fund_daily d WHERE trade_date=$1 AND code=ANY($2)
-            AND close>0 AND nav>0 AND nav_date<=trade_date
-            AND EXISTS(SELECT FROM ingest_point p WHERE p.code=d.code AND p.day=d.trade_date AND
-            (p.kind='day' OR (p.kind='qt' AND p.observed::time>=time '15:00')))",
-        )
-        .bind(target)
-        .bind(codes)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| DB)?;
+        let complete = store::archive_coverage(&mut tx, target, codes)
+            .await
+            .map_err(|_| DB)?;
         if complete as usize != codes.len() {
             return Err("archive incomplete");
         }
@@ -361,6 +421,11 @@ async fn publish_inner(
             .execute(&mut *tx)
             .await
             .map_err(|_| DB)?;
+    }
+    if plan.job == Job::Archive {
+        store::verify_snapshot(&mut tx, plan.target()?, codes)
+            .await
+            .map_err(|_| "snapshot verification failed")?;
     }
     if let Some((cfg, stats)) = download {
         check_download(cfg, clock(), points)?;
@@ -522,16 +587,50 @@ fn check_download(cfg: &Download, now: NaiveDateTime, data: &[Point]) -> Result<
     Ok(())
 }
 
+async fn same_receipt(db: &mut PgConnection, p: &Plan) -> Result<()> {
+    let same: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM jkc_publish.rounds
+        WHERE job=$1 AND slot=$2 AND expected_count=$3 AND roster_sha256=$4)",
+    )
+    .bind(p.job.name())
+    .bind(p.slot)
+    .bind(p.expected_count as i32)
+    .bind(&p.roster_sha256)
+    .fetch_one(db)
+    .await
+    .map_err(|_| DB)?;
+    if !same {
+        return Err("published slot or roster conflict");
+    }
+    Ok(())
+}
+
 async fn claim_download(db: &mut PgConnection, p: &Plan) -> Result<bool> {
+    // Serialize only the claim. The durable receipt fences subsequent attempts.
+    let mut tx = db.begin().await.map_err(|_| DB)?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(707,hashtext($1))")
+        .bind(p.job.name())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| DB)?;
+    if !locked {
+        return Err("download busy");
+    }
+    sqlx::query("UPDATE ingest_download SET status='timeout', finished_at=clock_timestamp()
+        WHERE job=$1 AND slot<$2 AND status='running' AND clock_timestamp()>=(slot AT TIME ZONE 'Asia/Shanghai')+
+        CASE job WHEN 'qt' THEN interval '5 minutes' WHEN 'day' THEN interval '86 minutes' ELSE interval '56 minutes' END")
+        .bind(p.job.name()).bind(p.slot).execute(&mut *tx).await.map_err(|_|DB)?;
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT FROM jkc_publish.rounds WHERE job=$1 AND slot>=$2)",
     )
     .bind(p.job.name())
     .bind(p.slot)
-    .fetch_one(&mut *db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|_| DB)?
     {
+        same_receipt(&mut tx, p).await?;
+        tx.commit().await.map_err(|_| DB)?;
         return Ok(false);
     }
     // A blocked provider or an uncertain previous interruption needs operator review.
@@ -540,10 +639,11 @@ async fn claim_download(db: &mut PgConnection, p: &Plan) -> Result<bool> {
             SELECT FROM ingest_download WHERE job=$1 AND (status IN ('running','blocked') OR slot>=$2))
         ON CONFLICT DO NOTHING")
         .bind(p.job.name()).bind(p.slot).bind(p.expected_count as i32)
-        .execute(db).await.map_err(|_|DB)?.rows_affected();
+        .execute(&mut *tx).await.map_err(|_|DB)?.rows_affected();
     if n != 1 {
         return Err("download already attempted or supplier paused");
     }
+    tx.commit().await.map_err(|_| DB)?;
     Ok(true)
 }
 
@@ -666,9 +766,10 @@ async fn replay_codes(db: &mut PgConnection, r: &Replay) -> Result<Vec<String>> 
         AND f.name NOT LIKE '%货币%' AND coalesce(f.fund_type,'') NOT LIKE '货币%'
         AND EXISTS(SELECT FROM fund_category c WHERE c.code=f.code AND c.category IN ('LOF','ETF'))
         AND ((f.market='SH' AND f.code LIKE '5%') OR (f.market='SZ' AND f.code LIKE '1%'))
-        ORDER BY r.code LIMIT 2201",
+        ORDER BY r.code LIMIT $2",
     )
     .bind(target)
+    .bind((LIMIT + 1) as i64)
     .fetch_all(&mut *db)
     .await
     .map_err(|_| DB)?;

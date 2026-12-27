@@ -1498,3 +1498,66 @@ html.dark .classicSite .toolbar .market-status {
     transition: none;
   }
 }
+.classicSite .quote-summary,
+.classicSite .quote-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 6px 16px;
+  font-size: 0.8rem;
+  color: var(--text2);
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+}
+.classicSite .quote-summary details {
+  padding: 0;
+  border: 0;
+}
+.classicSite .quote-summary summary {
+  cursor: pointer;
+  padding: 6px 0;
+}
+.classicSite .quote-summary details[open] {
+  flex-basis: 100%;
+  line-height: 1.7;
+}
+.classicSite .quote-summary button,
+.classicSite .quote-notice button {
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  min-height: 32px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+.classicSite .quote-summary button[aria-pressed="true"] {
+  font-weight: bold;
+  border-color: currentColor;
+}
+.classicSite .quote-date,
+.classicSite .quote-note {
+  font-size: 0.75rem;
+  color: var(--text2);
+}
+.classicSite .quote-date {
+  margin-left: 12px;
+}
+.classicSite .mc-right,
+.classicSite .mc-profit-row {
+  flex-wrap: wrap;
+}
+.classicSite .fund-table td .quote-note {
+  white-space: normal;
+}
+@media (max-width: 768px) {
+  .classicSite .quote-summary {
+    gap: 2px 8px;
+    font-size: 0.76rem;
+    padding: 6px 12px;
+  }
+  .classicSite .quote-summary button {
+    min-height: 38px;
+  }
+}

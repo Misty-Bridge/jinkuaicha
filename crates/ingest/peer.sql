@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS jkc_publish.rounds (
     completed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(job,slot)
 );
+ALTER TABLE jkc_publish.rounds ADD COLUMN IF NOT EXISTS roster_sha256 text
+    CHECK(roster_sha256 ~ '^[0-9a-f]{64}$');
 CREATE OR REPLACE FUNCTION jkc_publish.refresh_snapshot() RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog,pg_temp
     AS $body$
@@ -33,6 +35,7 @@ REVOKE ALL ON FUNCTION jkc_publish.refresh_snapshot() FROM PUBLIC;
 GRANT USAGE ON SCHEMA jkc_publish TO jkc_ingest;
 GRANT EXECUTE ON FUNCTION jkc_publish.refresh_snapshot() TO jkc_ingest;
 GRANT SELECT,INSERT ON jkc_publish.rounds TO jkc_ingest;
+GRANT SELECT(code,trade_date,close,nav,premium_rate,amount,volume) ON public.fund_snapshot TO jkc_ingest;
 GRANT SELECT ON public.fund_category,public.fund_info,public.trade_calendar TO jkc_ingest;
 GRANT SELECT,INSERT,UPDATE ON public.ingest_point,public.fund_daily,public.fund_fee TO jkc_ingest;
 GRANT SELECT,INSERT,UPDATE(status,collected,requests,retries,finished_at) ON public.ingest_download TO jkc_ingest;

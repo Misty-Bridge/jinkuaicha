@@ -8,7 +8,7 @@ LEFT JOIN LATERAL (
 LEFT JOIN LATERAL (
  SELECT p.observed AT TIME ZONE 'Asia/Shanghai' AS price_time,
         CASE p.data->>'suspension_status' WHEN 'suspended' THEN true WHEN 'trading' THEN false END AS suspended,
-        (p.data->>'price')::numeric AS price,(p.data->>'amount')::numeric AS amount,
+        (p.data->>'price')::numeric AS price,CASE WHEN p.data->>'estimated' IS DISTINCT FROM 'true' THEN (p.data->>'amount')::numeric END AS amount,
         (p.data->>'volume')::bigint AS volume,(p.data->>'change_pct')::numeric AS change_pct,
         (p.data->>'turnover_rate')::numeric AS turnover_rate
  FROM ingest_point p

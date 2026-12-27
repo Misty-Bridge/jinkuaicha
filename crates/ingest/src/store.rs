@@ -132,9 +132,7 @@ pub(crate) async fn persist(
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        let complete:i64=sqlx::query_scalar("SELECT count(*) FROM fund_daily d WHERE trade_date=$1 AND code=ANY($2) AND close>0 AND nav>0 AND nav_date<=trade_date
-            AND EXISTS(SELECT FROM ingest_point p WHERE p.day=d.trade_date AND p.code=d.code AND (p.kind='day' OR (p.kind='qt' AND p.observed::time>=time '15:00')))")
-            .bind(yesterday).bind(&codes).fetch_one(&mut *tx).await?;
+        let complete = archive_coverage(&mut tx, yesterday, &codes).await?;
         if complete as usize != codes.len() {
             batch.failed.push("daily_save")
         }
@@ -143,10 +141,14 @@ pub(crate) async fn persist(
         tx.rollback().await?;
         return Err(Error::Protocol("incomplete batch".into()));
     }
-    if daily > 0 || (staged > 0 && batch.points.iter().any(|p| p.kind == "lsjz")) {
+    let archive = task.is_some_and(|(job, _)| job == Job::Archive);
+    if archive || daily > 0 || (staged > 0 && batch.points.iter().any(|p| p.kind == "lsjz")) {
         sqlx::query("REFRESH MATERIALIZED VIEW CONCURRENTLY fund_snapshot")
             .execute(&mut *tx)
             .await?;
+    }
+    if archive {
+        verify_snapshot(&mut tx, yesterday, &codes).await?;
     }
     if let Some((job, scope)) = task {
         sqlx::query("UPDATE ingest_failure SET resolved_at=now() WHERE job=$1 AND scope=$2 AND slot=$3 AND resolved_at IS NULL")
@@ -202,7 +204,7 @@ pub(crate) async fn local_transaction(
 pub struct FreshQuote {
     pub code: String,
     pub price: f64,
-    pub amount: f64,
+    pub amount: Option<f64>,
     pub volume: i64,
     pub change_pct: Option<f64>,
     pub turnover_rate: Option<f64>,
@@ -217,12 +219,12 @@ pub async fn fresh_quotes(
         .naive_local();
     sqlx::query_as(
         "SELECT p.code,(data->>'price')::float8 price,
-        (data->>'amount')::float8 amount,(data->>'volume')::bigint volume,
+        CASE WHEN data->>'estimated' IS DISTINCT FROM 'true' THEN (data->>'amount')::float8 END amount,(data->>'volume')::bigint volume,
         (data->>'change_pct')::float8 change_pct,(data->>'turnover_rate')::float8 turnover_rate,
         p.observed FROM ingest_point p
         JOIN trade_calendar t ON t.trade_date=p.day AND t.is_trading
         WHERE p.kind='qt' AND p.day=$1::timestamp::date
-        AND p.observed<=$1 AND p.observed>$1::timestamp-interval '360 seconds'",
+        AND p.observed::date=p.day AND (p.data->>'price')::numeric>0 AND (p.data->>'price')::numeric<'Infinity'::numeric AND p.observed<=$1 AND p.observed>$1::timestamp-interval '360 seconds'",
     )
     .bind(now)
     .fetch_all(pool)
@@ -244,24 +246,27 @@ pub(crate) async fn sync_nav(
             SELECT code,day,(data->>'nav')::numeric,day,CASE WHEN data ? 'replay_ref' THEN 'public_nav' ELSE 'lsjz' END FROM ingest_point
             WHERE kind='lsjz' AND observed=$1 AND code=ANY($2)
             ON CONFLICT(code,trade_date) DO UPDATE SET nav=excluded.nav,nav_date=excluded.nav_date,
-              nav_source=excluded.nav_source,premium_rate=round((d.close-excluded.nav)*100/excluded.nav,4),updated_at=now()
-            WHERE (d.nav,d.nav_date) IS DISTINCT FROM (excluded.nav,excluded.nav_date)")
+              nav_type='confirmed',nav_source=excluded.nav_source,premium_rate=CASE WHEN d.close>0 AND d.close<'Infinity'::numeric THEN round((d.close-excluded.nav)*100/excluded.nav,4) END,updated_at=now()
+            WHERE (d.nav,d.nav_date) IS DISTINCT FROM (excluded.nav,excluded.nav_date) OR d.nav_type IS DISTINCT FROM 'confirmed'")
             .bind(now).bind(incoming).execute(&mut *tx).await?.rows_affected();
     daily += sqlx::query(
         "WITH latest AS (
-            SELECT DISTINCT ON (code) code,trade_date,close FROM fund_daily
-            WHERE close IS NOT NULL AND code=ANY($1) ORDER BY code,trade_date DESC
+            SELECT d.code,d.trade_date,d.close FROM fund_daily d
+            JOIN (SELECT code,min(day) AS first_day FROM ingest_point
+                WHERE kind='lsjz' AND observed=$2 AND code=ANY($1) GROUP BY code) changed USING(code)
+            WHERE d.close>0 AND d.close<'Infinity'::numeric AND d.trade_date>=changed.first_day
         ), picked AS (
             SELECT l.*,n.day,(n.data->>'nav')::numeric AS nav, CASE WHEN n.data ? 'replay_ref' THEN 'public_nav' ELSE 'lsjz' END AS origin FROM latest l
             JOIN LATERAL (SELECT day,data FROM ingest_point WHERE code=l.code AND kind='lsjz'
                 AND day<=l.trade_date ORDER BY day DESC LIMIT 1) n ON true
-        ) UPDATE fund_daily d SET nav=p.nav,nav_date=p.day,nav_source=p.origin,
+        ) UPDATE fund_daily d SET nav=p.nav,nav_date=p.day,nav_type='confirmed',nav_source=p.origin,
             premium_rate=round((p.close-p.nav)*100/p.nav,4),updated_at=now()
             FROM picked p WHERE d.code=p.code AND d.trade_date=p.trade_date
             AND (d.nav_date IS NULL OR d.nav_date<=p.day)
-            AND (d.nav,d.nav_date) IS DISTINCT FROM (p.nav,p.day)",
+            AND ((d.nav,d.nav_date) IS DISTINCT FROM (p.nav,p.day) OR d.nav_type IS DISTINCT FROM 'confirmed')",
     )
     .bind(incoming)
+    .bind(now)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -273,4 +278,45 @@ pub(crate) async fn sync_nav(
             .bind(incoming).execute(&mut *tx).await?;
 
     Ok(daily)
+}
+
+/// Count only complete daily rows backed by an actual closing point.
+/// A conflicting sparse quote may not certify an unrelated existing close.
+pub(crate) async fn archive_coverage(
+    db: &mut sqlx::PgConnection,
+    day: chrono::NaiveDate,
+    codes: &[String],
+) -> Result<i64, Error> {
+    sqlx::query_scalar("SELECT count(*) FROM fund_daily d
+        LEFT JOIN ingest_point b ON b.code=d.code AND b.day=d.trade_date AND b.kind='day'
+        LEFT JOIN ingest_point q ON q.code=d.code AND q.day=d.trade_date AND q.kind='qt'
+          AND q.observed::date=q.day AND q.observed::time>=time '15:00'
+        WHERE d.trade_date=$1 AND d.code=ANY($2)
+        AND d.close>0 AND d.close<'Infinity'::numeric AND d.nav>0 AND d.nav<'Infinity'::numeric
+        AND d.nav_date<=d.trade_date AND d.nav_type='confirmed' AND d.close=coalesce(b.data->>'close',q.data->>'price')::numeric
+        AND d.volume=(CASE WHEN b.code IS NULL THEN q.data ELSE b.data END->>'volume')::bigint
+        AND d.volume>=0 AND d.premium_rate=round((d.close-d.nav)*100/nullif(d.nav,0),4)")
+        .bind(day).bind(codes).fetch_one(db).await
+}
+
+pub(crate) async fn verify_snapshot(
+    db: &mut sqlx::PgConnection,
+    day: chrono::NaiveDate,
+    codes: &[String],
+) -> Result<(), Error> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fund_snapshot s
+        JOIN fund_daily d ON d.code=s.code AND d.trade_date=s.trade_date
+        WHERE s.code=ANY($1) AND s.trade_date>=$2 AND s.close=d.close AND s.nav=d.nav
+        AND s.premium_rate=d.premium_rate AND s.amount IS NOT DISTINCT FROM d.amount
+        AND s.volume IS NOT DISTINCT FROM d.volume",
+    )
+    .bind(codes)
+    .bind(day)
+    .fetch_one(db)
+    .await?;
+    if n as usize != codes.len() {
+        return Err(Error::Protocol("snapshot verification failed".into()));
+    }
+    Ok(())
 }

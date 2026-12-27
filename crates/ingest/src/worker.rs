@@ -77,6 +77,36 @@ fn minute(t: NaiveDateTime) -> NaiveDateTime {
 pub(crate) fn slot(t: NaiveDateTime) -> NaiveDateTime {
     minute(t).with_minute(t.minute() / 5 * 5).unwrap()
 }
+// Catch up only after activation and within the original archive day.
+// Keep the original slot so retries resolve exactly one durable receipt.
+pub(crate) async fn archive_due(
+    pool: &PgPool,
+    codes: &[String],
+    due: NaiveDateTime,
+    close: NaiveDateTime,
+) -> Result<bool, ()> {
+    sqlx::query(
+        "INSERT INTO ingest_archive_start(scope,first_slot) VALUES($1,$2) ON CONFLICT DO NOTHING",
+    )
+    .bind(codes)
+    .bind(due)
+    .execute(pool)
+    .await
+    .map_err(|_| ())?;
+    if due < close {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM ingest_archive_start WHERE scope=$1 AND first_slot<=$2)
+        AND NOT EXISTS(SELECT FROM ingest_task WHERE scope=$1 AND slot=$2 AND job='daily_save')",
+    )
+    .bind(codes)
+    .bind(close)
+    .fetch_one(pool)
+    .await
+    .map_err(|_| ())
+}
+
 async fn attempt(
     pool: &PgPool,
     config: &Config,
@@ -89,7 +119,13 @@ async fn attempt(
     }
     let day = due.date();
     let yesterday = day.pred_opt().ok_or(())?;
-    let archive = (due.hour(), due.minute()) == (8, 30);
+    let close_slot = day.and_hms_opt(8, 30, 0).ok_or(())?;
+    let can_archive = vendor.is_none()
+        || config
+            .http_jobs
+            .iter()
+            .any(|j| matches!(j, Job::Quote | Job::Bar));
+    let archive = can_archive && archive_due(pool, &config.codes, due, close_slot).await?;
     let (today_open, prev_open): (Option<bool>, Option<bool>) = sqlx::query_as(
         "SELECT (SELECT is_trading FROM trade_calendar WHERE trade_date=$1),
                 (SELECT is_trading FROM trade_calendar WHERE trade_date=$2)",
@@ -100,6 +136,17 @@ async fn attempt(
     .await
     .map_err(|_| ())?;
     if today_open.is_none() || (archive && prev_open.is_none()) {
+        if archive {
+            crate::remote::health(
+                pool,
+                "daily_save",
+                &config.codes,
+                close_slot,
+                "calendar_missing",
+            )
+            .await
+            .map_err(|_| ())?;
+        }
         crate::remote::slot_health(pool, &config.codes, due, "calendar_missing").await;
         return Err(());
     }
@@ -107,15 +154,9 @@ async fn attempt(
     let closing = archive && prev_open.ok_or(())?;
     let nav = due.minute() == 0 && due.hour().is_multiple_of(2);
     let mut success = true;
-    if closing
-        && (vendor.is_none()
-            || config
-                .http_jobs
-                .iter()
-                .any(|j| matches!(j, Job::Quote | Job::Bar)))
-    {
+    if closing {
         let frame = Frame {
-            at: due
+            at: close_slot
                 .and_local_timezone(FixedOffset::east_opt(28800).unwrap())
                 .single()
                 .ok_or(())?,

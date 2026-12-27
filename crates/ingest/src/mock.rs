@@ -185,7 +185,7 @@ fn suspension_and_invalid_responses() {
     let no_volume = market("sh599991", "20260612150000", "0").replace("~100~", "~0~");
     assert_eq!(
         quote(&no_volume, at).unwrap().data["suspension_status"],
-        "suspended"
+        "unknown"
     );
     for job in [Job::Info, Job::Fee, Job::Holdings] {
         assert_eq!(

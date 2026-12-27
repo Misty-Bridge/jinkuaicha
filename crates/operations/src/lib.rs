@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 mod admin;
 mod evaluate;
-pub use evaluate::{evaluate_batch, evaluate_projection};
+pub use evaluate::{evaluate_batch, evaluate_page, evaluate_projection, Evaluation};
 
 #[derive(Clone)]
 struct Ops {

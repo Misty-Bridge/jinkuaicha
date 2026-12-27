@@ -33,24 +33,65 @@ impl Condition {
     }
 }
 
-/// Evaluate up to 50 active rules against today's closing snapshot.
-/// Return the pagination cursor, resetting to zero at the end of the scan.
+/// Aggregate only. A rule with no usable input is not a negative match.
+#[derive(Debug)]
+pub struct Evaluation {
+    pub cursor: i64,
+    pub triggered: i64,
+    pub missing: i64,
+    pub unmatched: i64,
+}
+
 pub async fn evaluate_batch(pool: &PgPool, cursor: i64) -> Result<(i64, i64), sqlx::Error> {
-    run(pool, cursor, include_str!("evaluate.sql")).await
+    let r = evaluate_page(pool, cursor, false).await?;
+    Ok((r.cursor, r.triggered))
 }
 pub async fn evaluate_projection(pool: &PgPool, cursor: i64) -> Result<(i64, i64), sqlx::Error> {
-    let sql =
-        include_str!("evaluate.sql").replace("public.fund_snapshot", "jkc_ops.fund_projection");
-    run(pool, cursor, &sql).await
+    let r = evaluate_page(pool, cursor, true).await?;
+    Ok((r.cursor, r.triggered))
 }
-async fn run(pool: &PgPool, cursor: i64, sql: &str) -> Result<(i64, i64), sqlx::Error> {
+pub async fn evaluate_page(
+    pool: &PgPool,
+    cursor: i64,
+    projection: bool,
+) -> Result<Evaluation, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout='5s'")
         .execute(&mut *tx)
         .await?;
-    let result = sqlx::query_as(sql).bind(cursor).fetch_one(&mut *tx).await?;
+    let source = if projection {
+        "jkc_ops.fund_projection"
+    } else if sqlx::query_scalar::<_, bool>(
+        "SELECT to_regclass('public.ingest_alert_snapshot') IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        "public.ingest_alert_snapshot"
+    } else {
+        "public.fund_snapshot"
+    };
+    let template = include_str!("evaluate.sql");
+    let sql = if source == "public.fund_snapshot" {
+        template.to_string()
+    } else {
+        let (before, rest) = template
+            .split_once("/*begin-source*/")
+            .expect("source start");
+        let (_, after) = rest.split_once("/*end-source*/").expect("source end");
+        format!("{before} SELECT code,trade_date,close,nav,premium_rate,turnover_rate,change_pct,amount,volume,nav_date,nav_type FROM {source} {after}")
+    };
+    let (cursor, triggered, missing, unmatched): (i64, i64, i64, i64) = sqlx::query_as(&sql)
+        .bind(cursor)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok(result)
+    Ok(Evaluation {
+        cursor,
+        triggered,
+        missing,
+        unmatched,
+    })
 }
 
 #[cfg(test)]

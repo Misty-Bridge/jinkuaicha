@@ -234,6 +234,24 @@ async fn isolated_maintenance() {
         0
     );
     server.abort();
+    let scope = vec!["599991".to_string()];
+    let close: chrono::NaiveDateTime = "2026-06-13T08:30:00".parse().unwrap();
+    let minutes = chrono::Duration::minutes(5);
+    assert!(
+        !crate::worker::archive_due(&pool, &scope, close - minutes, close)
+            .await
+            .unwrap()
+    );
+    assert!(
+        crate::worker::archive_due(&pool, &scope, close + minutes, close)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !crate::worker::archive_due(&pool, &["599992".into()], close + minutes, close)
+            .await
+            .unwrap()
+    );
     let replay = || Recovery {
         job: Job::Bar,
         codes: vec!["599991".into()],

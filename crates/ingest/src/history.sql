@@ -31,7 +31,7 @@ WITH incoming AS MATERIALIZED (
  SELECT code,trade_date,open,high,low,close,volume,amount,turnover_rate,base,base_day,
     CASE WHEN base IS NOT NULL THEN 'batch' END,'batch',
     round((close-base)*100/nullif(base,0),4),round((close-previous)*100/nullif(previous,0),4),
-    CASE WHEN volume>0 THEN 'trading' ELSE 'suspended' END
+    CASE WHEN volume>0 THEN 'trading' ELSE 'unknown' END
  FROM prepared
  ON CONFLICT(code,trade_date) DO UPDATE SET
     open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,
@@ -40,12 +40,15 @@ WITH incoming AS MATERIALIZED (
     nav_source=CASE WHEN d.nav_date IS DISTINCT FROM excluded.nav_date THEN excluded.nav_source ELSE d.nav_source END,
     data_source=coalesce(d.data_source,excluded.data_source),
     premium_rate=excluded.premium_rate,change_pct=coalesce(d.change_pct,excluded.change_pct),
-    suspension_status=excluded.suspension_status,updated_at=now()
+    suspension_status=CASE WHEN excluded.suspension_status='unknown' AND d.suspension_status='suspended'
+       THEN d.suspension_status ELSE excluded.suspension_status END,updated_at=now()
  WHERE d.open IS NULL OR d.high IS NULL OR d.low IS NULL OR d.close IS NULL OR d.volume IS NULL OR d.amount IS NULL
     OR (d.turnover_rate IS NULL AND excluded.turnover_rate IS NOT NULL)
     OR (d.change_pct IS NULL AND excluded.change_pct IS NOT NULL)
     OR (d.nav,d.nav_date,d.premium_rate,d.suspension_status) IS DISTINCT FROM
-       (excluded.nav,excluded.nav_date,excluded.premium_rate,excluded.suspension_status)
+       (excluded.nav,excluded.nav_date,excluded.premium_rate,
+        CASE WHEN excluded.suspension_status='unknown' AND d.suspension_status='suspended'
+        THEN d.suspension_status ELSE excluded.suspension_status END)
  RETURNING code
 )
 SELECT (SELECT count(*) FROM accepted),(SELECT count(*) FROM saved)

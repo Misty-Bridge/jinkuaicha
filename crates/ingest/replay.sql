@@ -22,7 +22,7 @@ CREATE TABLE jkc_publish.replay_slots (
     slot timestamp,
     as_of timestamp NOT NULL CHECK(as_of>=slot),
     source_ref text NOT NULL CHECK(source_ref ~ '^public-[0-9]{8}-[0-9]{3}$'),
-    expected_count integer NOT NULL CHECK(expected_count BETWEEN 1 AND 2200),
+    expected_count integer NOT NULL CHECK(expected_count BETWEEN 1 AND 8192),
     PRIMARY KEY(job,slot)
 );
 CREATE TABLE jkc_publish.replay_receipts (

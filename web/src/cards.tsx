@@ -22,6 +22,10 @@ import {
   cross,
   time,
   publicMarket,
+  priceDay,
+  quoteNote,
+  purchaseState,
+  marketState,
 } from "./api";
 import { labels, type Column } from "./columns";
 function asOf(value?: string | null, estimated = false) {
@@ -39,7 +43,7 @@ export function metric(f: Fund, c: Column, estimated: boolean) {
       return (
         <>
           {decimal(f.price, 3)}
-          {asOf(f.trade_date)}
+          {asOf(publicMarket ? priceDay(f) : f.trade_date)}
         </>
       );
     case "nav":
@@ -61,6 +65,7 @@ export function metric(f: Fund, c: Column, estimated: boolean) {
       return <span className={tone(n)}>{pct(n)}</span>;
     }
     case "is_suspended":
+      if (publicMarket) return marketState(f);
       return f.is_suspended == null ? "—" : f.is_suspended ? "停牌" : "未停牌";
     case "aum":
       return decimal(f.aum);
@@ -75,7 +80,7 @@ export function metric(f: Fund, c: Column, estimated: boolean) {
     case "nav_date":
       return f.nav_date || "—";
     case "data_date":
-      return f.trade_date || "—";
+      return (publicMarket ? priceDay(f) : f.trade_date) || "—";
     case "change_amount":
       return (
         <span className={tone(f.change_amount)}>
@@ -91,6 +96,7 @@ export function metric(f: Fund, c: Column, estimated: boolean) {
     case "volume":
       return decimal(f.volume, 0);
     case "purchase_status":
+      if (publicMarket) return purchaseState(f);
       return (
         (
           {
@@ -192,7 +198,21 @@ function ClassicCard({
         <span className={"mc-premium " + shade}>
           <span className="prem-main">{rate === "—" ? "--" : rate}</span>
         </span>
+        <span className="quote-date">价格日 {priceDay(f) ?? "未知"}</span>
       </div>
+      {(quoteNote(f) ||
+        f.can_purchase === false ||
+        f.purchase_status === "suspended") && (
+        <small className="quote-note">
+          {[
+            quoteNote(f),
+            (f.can_purchase === false || f.purchase_status === "suspended") &&
+              purchaseState(f),
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </small>
+      )}
       <div className="mc-profit-row">
         <span className="mc-profit-label">确认净值</span>
         <span className="mc-profit-val">{decimal(f.nav, 4)}</span>

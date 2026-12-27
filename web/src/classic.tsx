@@ -1,6 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Modal, terms } from "./account";
-import { type Board, type Fund, pct, tone, time } from "./api";
+import {
+  type Board,
+  type Fund,
+  type MarketHealth,
+  pct,
+  tone,
+  time,
+  quoteNote,
+  marketState,
+  purchaseState,
+} from "./api";
 import { Card, metric } from "./cards";
 import { type Column, labels } from "./columns";
 
@@ -200,6 +210,9 @@ type Props = HeaderProps & {
   total: number;
   pages: number;
   dataTime?: string | null;
+  health?: MarketHealth;
+  includeReference: boolean;
+  toggleReference: () => void;
   warning: string;
   notice: string;
   dismiss: () => void;
@@ -293,6 +306,20 @@ function Table({ q, columns, sort, star, show, rows, busy }: Props) {
                 <button className="name" title={f.name} onClick={() => show(f)}>
                   {f.name}
                 </button>
+                {(f.is_suspended ||
+                  f.can_purchase === false ||
+                  f.purchase_status === "suspended") && (
+                  <small>
+                    {[
+                      f.is_suspended && marketState(f),
+                      (f.can_purchase === false ||
+                        f.purchase_status === "suspended") &&
+                        purchaseState(f),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </small>
+                )}
               </td>
               {keys.slice(2).map((k) =>
                 k === "premium_rate" ? (
@@ -300,6 +327,9 @@ function Table({ q, columns, sort, star, show, rows, busy }: Props) {
                     <strong className={tone(f.premium_rate)}>
                       {pct(f.premium_rate)}
                     </strong>
+                    {quoteNote(f) && (
+                      <small className="quote-note">{quoteNote(f)}</small>
+                    )}
                   </td>
                 ) : (
                   <td key={k} data-key={k}>
@@ -399,7 +429,7 @@ export function Classic(p: Props) {
                 确认净值
               </span>
               <span className="toolbar-timestamp" id="toolbarTimestamp">
-                {p.dataTime ? time(p.dataTime) + " · " : ""}5分钟刷新
+                {p.dataTime ? "响应 " + time(p.dataTime) + " · " : ""}5分钟刷新
               </span>
               <div className="mobile-sort-btns">
                 {["溢价", "折价"].map((v, i) => {
@@ -439,6 +469,62 @@ export function Classic(p: Props) {
                 )}
               </div>
             </div>
+            {p.health && (
+              <div className="quote-summary">
+                <span>
+                  {p.health.baseline
+                    ? "基准日 " + p.health.baseline
+                    : "基准日未知或不一致"}
+                  {p.health.sourceTime &&
+                    " · 批次最新报价 " + time(p.health.sourceTime)}
+                </span>
+                {!fav && (
+                  <button
+                    id="showReference"
+                    aria-pressed={p.includeReference}
+                    onClick={p.toggleReference}
+                  >
+                    {p.includeReference ? "仅看当期" : "查看旧价与待核"}（
+                    {p.health.reference}）
+                  </button>
+                )}
+                <details>
+                  <summary>
+                    {fav ? "已匹配" : "收到"} {p.health.received} 只 · 状态说明
+                  </summary>
+                  <p>
+                    本次查询于北京时间{" "}
+                    {time(new Date(p.health.checked).toISOString())}{" "}
+                    完成。响应时间不是报价时间。
+                  </p>
+                  <p>
+                    筛选前共 {p.health.received} 只，场内状态未知{" "}
+                    {p.health.unknown} 只，旧价或待核 {p.health.reference} 只。
+                    {fav
+                      ? "收藏保留非当期和暂停项。"
+                      : "按当前展示规则排除 " +
+                        p.health.excluded +
+                        " 只，另应用搜索与数值筛选。"}
+                  </p>
+                  <p>
+                    非当期记录列在末尾，不计入当期统计。折溢价按对应价格日的确认净值计算，披露可能滞后。行情不代表可交易、申购或赎回，请查看详情。
+                  </p>
+                </details>
+              </div>
+            )}
+            {p.health &&
+              (p.health.unavailable.length > 0 || p.health.missing > 0) && (
+                <p role="alert" className="quote-notice">
+                  {p.health.unavailable.length > 0 &&
+                    p.health.unavailable.join("、") + " 行情暂不可用。"}
+                  {p.health.missing > 0 &&
+                    p.health.missing + " 只自选暂未匹配。"}
+                  本机自选仍保留。
+                  <button disabled={busy} onClick={p.refresh}>
+                    重试
+                  </button>
+                </p>
+              )}
             {p.filter}
             {p.notice && (
               <p role="alert">
@@ -447,7 +533,7 @@ export function Classic(p: Props) {
               </p>
             )}
             {p.warning && (
-              <p role="alert">
+              <p role="alert" className="quote-notice">
                 {p.warning}
                 {rows.length > 0 && "，保留上次数据，可能已过期"}
                 <button disabled={busy} onClick={p.refresh}>
@@ -475,7 +561,7 @@ export function Classic(p: Props) {
             ) : (
               <Table {...p} />
             )}
-            {!busy && !rows.length && !p.warning && (
+            {!busy && !rows.length && !p.warning && !p.health?.missing && (
               <div className="empty-state" role="status">
                 {p.search || p.filtered ? (
                   <>
@@ -484,6 +570,8 @@ export function Classic(p: Props) {
                   </>
                 ) : fav ? (
                   "点亮基金旁的星标，添加自选"
+                ) : p.health?.received ? (
+                  "当前展示条件下暂无基金，请查看旧价与待核或调整设置"
                 ) : (
                   "暂无可展示的基金"
                 )}

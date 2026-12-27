@@ -21,13 +21,13 @@ fn decoded_quote_units_and_duplicate() {
     assert_eq!(b.points[1].data["close"], 1.1);
 }
 #[test]
-fn fallback_amount_and_disordered_timestamps() {
+fn missing_amount_and_disordered_timestamps() {
     let mut f = sample(0);
     f.quotes[0] = f.quotes[0].replace("~1.1~2", "~~2");
     f.quotes[1] = f.quotes[1].replace("150000", "145900");
     let b = f.collect();
     assert_eq!(b.points[0].data["estimated"], true);
-    assert_eq!(b.points[0].data["amount"], 11000.);
+    assert!(b.points[0].data["amount"].is_null());
     f.quotes.reverse();
     assert_eq!(f.collect().points, b.points);
 }
@@ -152,7 +152,7 @@ async fn postgres_to_market() {
                     q.code,
                     jkc_market::math::Quote {
                         price: Some(q.price),
-                        amount: Some(q.amount),
+                        amount: q.amount,
                         volume: Some(q.volume),
                         change_pct: q.change_pct,
                         turnover_rate: q.turnover_rate,

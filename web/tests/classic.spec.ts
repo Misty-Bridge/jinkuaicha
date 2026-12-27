@@ -34,6 +34,12 @@ async function fixture(page: Page) {
     unexpected: [] as string[],
     name: "合成松林LOF",
     fault: false,
+    shrink: false,
+    etfError: false,
+    holdingsError: false,
+    overrides: [] as Record<string, unknown>[],
+    meta: {} as Record<string, unknown>,
+    holdings: [] as Record<string, unknown>[],
   };
   page.on("pageerror", (e) => state.unexpected.push(e.name));
   await page.context().route("**/*", async (route) => {
@@ -47,13 +53,18 @@ async function fixture(page: Page) {
     }
     if (req.method() === "GET" && url.origin === api) {
       const headers = { "access-control-allow-origin": site };
-      const lof = [row("501001", state.name), row("501002", "合成清泉LOF")];
+      const lof = [row("501001", state.name), row("501002", "合成清泉LOF")].map(
+        (f, i) => ({ ...f, ...state.overrides[i] }),
+      );
       const etf = [row("510001", "合成山岳ETF")];
       const mode = url.searchParams.get("filter_mode");
       if (path === "/api/v1/funds" && (mode === "lof" || mode === "etf")) {
         state.lists.push(mode);
+        if (mode === "etf" && state.etfError)
+          return route.fulfill({ headers, status: 503, json: {} });
         const size = mode === "lof" ? 600 : 2400;
-        const data = mode === "lof" ? lof : etf;
+        const data =
+          mode === "lof" ? (state.shrink ? lof.slice(0, 1) : lof) : etf;
         if (
           url.searchParams.get("size") !== String(size) ||
           url.searchParams.get("page") !== "1"
@@ -72,6 +83,7 @@ async function fixture(page: Page) {
               latest_trading_date: "2026-06-12",
               data_timestamp: "2026-06-12T15:00:00+08:00",
               realtime_available: false,
+              ...state.meta,
             },
           },
         });
@@ -80,6 +92,8 @@ async function fixture(page: Page) {
         state.details.push("501001");
         return route.fulfill({ headers, json: { code: 0, data: lof[0] } });
       }
+      if (path.endsWith("/holdings") && state.holdingsError)
+        return route.fulfill({ headers, status: 503, json: {} });
       if (
         path === "/api/v1/funds/501001/chart" ||
         path === "/api/v1/funds/501001/holdings"
@@ -88,7 +102,14 @@ async function fixture(page: Page) {
           headers,
           json: {
             code: 0,
-            data: path.endsWith("chart") ? [] : { holdings: [] },
+            data: path.endsWith("chart")
+              ? []
+              : {
+                  code: "501001",
+                  quarter: "2026Q1",
+                  holdings: state.holdings,
+                  no_holdings_reason: "持仓覆盖较低",
+                },
           },
         });
     }
@@ -125,6 +146,255 @@ const names = (page: Page) =>
 
 // Only register against the explicit public build. The normal suite retains its original count.
 if (process.env.JKC_PUBLIC_MARKET === "1") {
+  const refresh = async (page: Page) => {
+    await page.locator(".btn-manual-refresh").click();
+    await expect(page.locator(".btn-manual-refresh")).toBeEnabled();
+  };
+  test("新旧日期、过期、错方向与零折溢价分开", async ({ page }) => {
+    const s = await fixture(page);
+    s.overrides = [
+      {
+        trade_date: "2026-06-01",
+        price_date: "2026-06-12",
+        nav_date: "2026-06-10",
+        is_suspended: null,
+        status_unknown: true,
+        can_purchase: null,
+        price: 1,
+        premium_rate: 0,
+      },
+      { trade_date: "2026-06-10", nav_date: "2026-06-10" },
+    ];
+    await enter(page, "lof");
+    await expect(names(page)).toHaveCount(1);
+    const board = page.locator("#view-data");
+    await expect(board).toContainText("净值披露滞后");
+    await expect(board).toContainText("0.00%");
+    await expect(board).toContainText("2026-06-10");
+    await names(page).first().click();
+    const dialog = page.locator("dialog[open]");
+    await expect(dialog).toContainText("场内状态未知");
+    await expect(dialog).toContainText("申购状态未知");
+    await expect(dialog).toContainText("赎回状态未知");
+    await expect(dialog).not.toContainText(
+      /已开市|可买入|未停牌|开放申购|开放赎回/,
+    );
+    await page.keyboard.press("Escape");
+    const toggle = page.locator("#showReference");
+    await toggle.click();
+    await expect(names(page)).toHaveCount(2);
+    await expect(page.locator(".quote-note").last()).toContainText("旧价");
+    await toggle.click();
+    s.overrides = [{ premium_rate: -25 }, { trade_date: "2026-06-10" }];
+    await refresh(page);
+    await expect(names(page)).toHaveCount(0);
+    await toggle.click();
+    await expect(board).toContainText("折溢价待核");
+    await expect(board).toContainText("净值日晚于价格日");
+    await expect(board).not.toContainText("-25.00%");
+    s.overrides = [{ price_date: null, is_stale: true }, { price: 0 }];
+    await refresh(page);
+    await expect(board).toContainText("日期未知");
+    await expect(board).toContainText("缺价格或净值");
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth + 1,
+      ),
+    ).toBe(true);
+    expect(s.unexpected).toEqual([]);
+  });
+  test("服务响应或报价时点倒退，保留原始批次并警示", async ({ page }) => {
+    const s = await fixture(page);
+    s.meta = { source_time: "2026-06-12T14:55:00+08:00" };
+    await enter(page, "lof");
+    await expect(names(page)).toHaveCount(2);
+    for (const meta of [
+      {
+        source_time: "2026-06-12T14:50:00+08:00",
+        generated_at: "2026-06-12T15:01:00+08:00",
+      },
+      { data_timestamp: "2026-06-12T14:59:00+08:00" },
+      { latest_trading_date: "2026-06-11" },
+    ]) {
+      s.name = "不应替换";
+      s.meta = meta;
+      await refresh(page);
+      await expect(page.getByRole("alert")).toContainText("倒退");
+      await expect(names(page).first()).toContainText("松林");
+    }
+    expect(s.unexpected).toEqual([]);
+  });
+  test("拒收跨日缩水与来源缺失，允许休市和盘前回到有效收盘", async ({
+    page,
+  }) => {
+    const s = await fixture(page);
+    s.meta = { source_time: "2026-06-12T14:56:00+08:00" };
+    await enter(page, "lof");
+    await expect(names(page)).toHaveCount(2);
+    s.name = "待核";
+    s.meta = {
+      data_type: "realtime",
+      source_time: null,
+      generated_at: "2026-06-12T15:01:00+08:00",
+    };
+    await refresh(page);
+    await expect(page.getByRole("alert")).toContainText("缺少来源时点");
+    await expect(names(page).first()).toContainText("松林");
+    s.meta = {
+      data_type: "closing",
+      source_time: null,
+      generated_at: "2026-06-12T15:03:00+08:00",
+    };
+    s.overrides = [{ trade_date: "2026-06-11", nav_date: "2026-06-11" }];
+    await refresh(page);
+    await expect(page.getByRole("alert")).toContainText("缺少来源时点");
+    await expect(names(page).first()).toContainText("松林");
+    s.overrides = [];
+    s.shrink = true;
+    s.meta = {
+      latest_trading_date: "2026-06-15",
+      source_time: "2026-06-15T09:40:00+08:00",
+      generated_at: "2026-06-15T09:41:00+08:00",
+    };
+    await refresh(page);
+    await expect(page.getByRole("alert")).toContainText("记录减少");
+    await expect(names(page)).toHaveCount(2);
+    s.shrink = false;
+    for (const generated_at of [
+      "2026-06-13T08:30:00+08:00",
+      "2026-06-15T09:15:00+08:00",
+    ]) {
+      s.name = "有效收盘" + generated_at.slice(8, 10);
+      s.meta = { data_type: "closing", generated_at, source_time: null };
+      await refresh(page);
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      await expect(names(page).first()).toContainText(s.name);
+    }
+    s.meta = {
+      latest_trading_date: "2026-06-15",
+      source_time: "2026-06-15T09:40:00+08:00",
+      generated_at: "2026-06-15T09:41:00+08:00",
+    };
+    s.overrides = [{ price_date: "2026-06-15" }, { price_date: "2026-06-15" }];
+    s.name = "次日开盘";
+    await refresh(page);
+    await expect(names(page).first()).toContainText("次日开盘");
+    expect(s.unexpected).toEqual([]);
+  });
+  test("自选保留停牌和旧价，单板失效不清空其余条目", async ({ page }) => {
+    const s = await fixture(page);
+    await enter(page, "lof");
+    await page.getByRole("button", { name: "加入自选 " + s.name }).click();
+    await back(page);
+    s.overrides = [
+      {
+        price_date: "2026-06-09",
+        is_suspended: true,
+        can_purchase: false,
+        is_stale: true,
+        premium_rate: null,
+      },
+    ];
+    s.etfError = true;
+    await enter(page, "favorites");
+    await refresh(page);
+    await expect(page.getByRole("alert")).toContainText("ETF");
+    await expect(names(page)).toHaveCount(1);
+    await expect(page.locator("#view-data")).toContainText("暂停申购");
+    await expect(page.locator("#view-data")).toContainText("旧价");
+    s.etfError = false;
+    await refresh(page);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(names(page)).toHaveCount(1);
+    expect(s.unexpected).toEqual([]);
+  });
+  test("成交额区间使用展示金额，路由切换取消输入法组合", async ({ page }) => {
+    const s = await fixture(page);
+    s.overrides = [{ amount: 100, filter_amount: 500 }, { amount: 300 }];
+    await enter(page, "lof");
+    await page.locator("#settingsBtn").click();
+    await page.locator('[name="amount_min"]').fill("300");
+    await page.locator('[name="amount_max"]').fill("400");
+    await page.getByRole("button", { name: "应用", exact: true }).click();
+    await expect(names(page)).toHaveCount(1);
+    await expect(names(page)).toContainText("清泉");
+    await page.dispatchEvent("#searchInput", "compositionstart");
+    await page.evaluate(() => (location.hash = "/etf"));
+    await expect(names(page).first()).toHaveText("合成山岳ETF");
+    await page.fill("#searchInput", "000000");
+    await expect(page.locator(".empty-state")).toContainText("没有符合");
+    expect(s.unexpected).toEqual([]);
+  });
+  test("持仓 pct 保留零、缺失和低覆盖，详情内嵌快照回退", async ({ page }) => {
+    const s = await fixture(page);
+    s.holdings = [
+      { code: "001", name: "甲", pct: 5.2 },
+      { code: "002", name: "乙", pct: 0 },
+      { code: "003", name: "丙" },
+    ];
+    s.holdingsError = true;
+    s.overrides = [
+      {
+        holdings: s.holdings,
+        holding_quarter: "2025Q4",
+        latest_nav: 1.02,
+        latest_nav_date: "2026-06-13",
+      },
+    ];
+    await enter(page, "lof");
+    await names(page).first().click();
+    await expect(page.locator("dialog")).toContainText("1.0200");
+    await page.locator(".holdingList summary").click();
+    const weights = page.locator(".holdingList tbody tr td:first-of-type");
+    await expect(page.locator(".holdingList")).toContainText("仅显示详情快照");
+    await expect(weights).toHaveText(["5.20%", "0.00%", "—"]);
+    s.holdingsError = false;
+    await page.getByRole("button", { name: "重试持仓" }).click();
+    await expect(page.locator(".holdingList")).toContainText("持仓覆盖较低");
+    await expect(page.locator(".holdingList summary")).toContainText("2026Q1");
+    await expect(weights).toHaveText(["5.20%", "0.00%", "—"]);
+    expect(s.unexpected).toEqual([]);
+  });
+  test("回前台补拉且同步详情，断线后恢复", async ({ page }) => {
+    await page.clock.install();
+    const s = await fixture(page);
+    await enter(page, "lof");
+    await names(page).first().click();
+    await expect.poll(() => s.details.length).toBe(1);
+    await page.evaluate(() =>
+      Object.defineProperty(document, "hidden", {
+        value: true,
+        configurable: true,
+      }),
+    );
+    await page.clock.fastForward(301000);
+    expect(s.lists).toHaveLength(1);
+    s.overrides = [{ price: 1.2, premium_rate: 20 }];
+    await page.evaluate(() => {
+      Reflect.deleteProperty(document, "hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    await expect(page.locator("dialog[open]")).toContainText("+20.00%");
+    await expect.poll(() => s.details.length).toBe(2);
+    expect(s.lists).toHaveLength(2);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "onLine", {
+        value: false,
+        configurable: true,
+      });
+      window.dispatchEvent(new Event("offline"));
+    });
+    await expect(page.getByRole("alert")).toContainText("离线");
+    await page.evaluate(() => {
+      Reflect.deleteProperty(navigator, "onLine");
+      window.dispatchEvent(new Event("online"));
+    });
+    await expect.poll(() => s.lists.length).toBe(3);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(s.unexpected).toEqual([]);
+  });
   test("经典首页不取行情，原版入口和布局", async ({ page, isMobile }) => {
     const state = await fixture(page);
     const home = page.locator("#view-landing");

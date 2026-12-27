@@ -8,6 +8,13 @@ export const fund = z.object({
   fund_type: str,
   market: str,
   trade_date: str,
+  price_date: str,
+  price_time: str,
+  latest_nav: num,
+  latest_nav_date: str,
+  quote_issue: str,
+  is_stale: z.boolean().nullish(),
+  can_redeem: z.boolean().nullish(),
   nav_date: str,
   est_nav_time: str,
   price: num,
@@ -30,6 +37,44 @@ export const fund = z.object({
   can_purchase: z.boolean().nullish(),
 });
 export type Fund = z.infer<typeof fund>;
+export function priceDay(f: Fund) {
+  return f.price_date === undefined ? f.trade_date : f.price_date;
+}
+export function marketState(f: Fund) {
+  return f.is_suspended === true
+    ? "停牌"
+    : f.is_suspended === false
+      ? "未停牌"
+      : "场内状态未知";
+}
+export function purchaseState(f: Fund) {
+  if (f.can_purchase === false || f.purchase_status === "suspended")
+    return "暂停申购";
+  if (f.purchase_status === "restricted")
+    return f.can_purchase === true ? "限额申购" : "申购限额待核";
+  if (f.can_purchase === true && f.purchase_status === "open")
+    return "开放申购";
+  return "申购状态未知";
+}
+export function quoteNote(f: Fund) {
+  const day = priceDay(f);
+  return (
+    f.quote_issue ||
+    (day && f.nav_date && f.nav_date < day ? "净值披露滞后" : "")
+  );
+}
+export type MarketHealth = {
+  received: number;
+  reference: number;
+  excluded: number;
+  unknown: number;
+  unavailable: string[];
+  missing: number;
+  checked: number;
+  revision: number;
+  sourceTime: string | null;
+  baseline: string | null;
+};
 export const session = z
   .object({
     token: z.string().min(1).optional(),
@@ -68,10 +113,11 @@ export class Failure extends Error {
     );
   }
 }
+export class VersionError extends Error {}
 export function message(e: unknown) {
   return !navigator.onLine
     ? "网络已断开，请联网后重试"
-    : e instanceof Failure
+    : e instanceof Failure || e instanceof VersionError
       ? e.message
       : e instanceof z.ZodError || e instanceof SyntaxError
         ? "返回数据格式异常，请重试"
@@ -84,6 +130,7 @@ const envelope = z.object({
   data: z.unknown(),
   meta: z
     .object({
+      generated_at: str,
       kpi: z
         .object({
           premium_count: z.number(),

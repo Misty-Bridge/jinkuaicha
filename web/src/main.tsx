@@ -31,6 +31,7 @@ import {
   type ReactNode,
   useEffect,
   useLayoutEffect,
+  useRef,
   useState,
 } from "react";
 import { createRoot } from "react-dom/client";
@@ -191,6 +192,7 @@ const defaults = {
   show_suspended: false,
   show_unpurchasable: false,
   show_missing_premium: false,
+  show_reference: false,
 };
 function App() {
   const [home, landing] = useState(isLanding);
@@ -216,7 +218,9 @@ function App() {
     [error, fail] = useState(""),
     [offline, disconnect] = useState(!navigator.onLine);
   const [tick, bump] = useState(0);
+  const lastCheck = useRef(Date.now());
   function refresh() {
+    lastCheck.current = Date.now();
     invalidatePages();
     bump((t) => t + 1);
   }
@@ -276,6 +280,7 @@ function App() {
     if (publicMarket) media.addEventListener("change", resize);
     function navigate() {
       if (publicMarket) {
+        compose(false);
         landing(isLanding());
         edit(false);
         expand(false);
@@ -307,6 +312,20 @@ function App() {
       if (navigator.onLine) refresh();
       else invalidatePages();
     }
+    function resume(event: Event) {
+      if (
+        !document.hidden &&
+        navigator.onLine &&
+        ((event.type === "pageshow" &&
+          (event as PageTransitionEvent).persisted) ||
+          Date.now() - lastCheck.current >= 300000)
+      )
+        refresh();
+    }
+    if (publicMarket) {
+      document.addEventListener("visibilitychange", resume);
+      window.addEventListener("pageshow", resume);
+    }
     window.addEventListener("hashchange", navigate);
     window.addEventListener("online", connectivity);
     window.addEventListener("offline", connectivity);
@@ -316,6 +335,8 @@ function App() {
     }, 300000);
     return () => {
       clearInterval(t);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("pageshow", resume);
       if (publicMarket) media.removeEventListener("change", resize);
       window.removeEventListener("hashchange", navigate);
       window.removeEventListener("online", connectivity);
@@ -361,6 +382,7 @@ function App() {
     "show_missing_premium",
   ] as const)
     if (q[key]) params.set(key, "true");
+  if (publicMarket && q.show_reference) params.set("show_reference", "true");
   const query = params.toString();
   const enabled = ready && !home && !oversized && (!fav || !!subset?.length);
   const snap =
@@ -369,6 +391,7 @@ function App() {
       : undefined;
 
   const closing = snap?.closing;
+  const health = snap && "health" in snap ? snap.health : undefined;
   const estimated = !publicMarket && wantEstimate && !closing;
   const activeSort =
     closing && q.sort === "est_nav"
@@ -413,6 +436,14 @@ function App() {
           return;
         }
         if (!!r.closing !== !!closing) show(undefined);
+        if (publicMarket && "health" in r) {
+          lastCheck.current = r.health.checked;
+          show(
+            (previous) =>
+              previous &&
+              (r.rows.find((f) => f.code === previous.code) ?? previous),
+          );
+        }
         save({ ...r, scope: subset });
       })
       .catch((e) => {
@@ -566,6 +597,7 @@ function App() {
     estimate(false);
   }
   const filtersOn = !!(
+    q.show_reference ||
     q.fund_type ||
     q.premium_min ||
     q.premium_max ||
@@ -675,30 +707,36 @@ function App() {
           />
         </label>
       ))}
-      <label>
-        <input
-          type="checkbox"
-          name="show_suspended"
-          defaultChecked={q.show_suspended}
-        />{" "}
-        显示停牌
-      </label>
-      <label>
-        <input
-          type="checkbox"
-          name="show_unpurchasable"
-          defaultChecked={q.show_unpurchasable}
-        />{" "}
-        显示暂停申购
-      </label>
-      <label>
-        <input
-          type="checkbox"
-          name="show_missing_premium"
-          defaultChecked={q.show_missing_premium}
-        />{" "}
-        显示缺确认折溢价
-      </label>
+      {(!publicMarket || !fav) && (
+        <>
+          <label>
+            <input
+              type="checkbox"
+              name="show_suspended"
+              defaultChecked={q.show_suspended}
+            />{" "}
+            显示停牌
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              name="show_unpurchasable"
+              defaultChecked={q.show_unpurchasable}
+            />{" "}
+            显示暂停申购
+          </label>
+        </>
+      )}
+      {!publicMarket && (
+        <label>
+          <input
+            type="checkbox"
+            name="show_missing_premium"
+            defaultChecked={q.show_missing_premium}
+          />{" "}
+          显示缺确认折溢价
+        </label>
+      )}
       <button className="primary">应用</button>
       <button
         type="button"
@@ -732,6 +770,9 @@ function App() {
           rows={snap?.rows ?? []}
           total={snap?.meta.total ?? 0}
           dataTime={snap?.meta.data_timestamp}
+          health={health}
+          includeReference={q.show_reference}
+          toggleReference={() => update({ show_reference: !q.show_reference })}
           pages={pages}
           warning={warning || (!a.codes ? "无法读取本机自选，已停止写入" : "")}
           notice={a.notice}
@@ -1220,6 +1261,9 @@ function App() {
           <DetailBoundary close={() => show(undefined)}>
             <Detail
               row={detail}
+              revision={health?.revision}
+              baseline={health?.baseline}
+              listWarning={publicMarket ? warning : undefined}
               estimated={estimated}
               close={() => show(undefined)}
               star={star(detail)}

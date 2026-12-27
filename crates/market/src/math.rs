@@ -97,7 +97,7 @@ fn num(row: &Value, key: &str) -> Option<f64> {
     row[key].as_f64()
 }
 
-fn common(row: &mut Value, chart: bool) {
+fn common(row: &mut Value) {
     let rates = row
         .as_object_mut()
         .and_then(|o| o.remove("rates"))
@@ -110,18 +110,11 @@ fn common(row: &mut Value, chart: bool) {
         .collect();
     row["avg_premium_3d"] = json!(average_3d(&rates));
     let vol = num(row, "volume").filter(|v| *v > 0.);
-    let close = num(row, "close").filter(|v| *v > 0.);
     let shares = vol
         .zip(num(row, "turnover_rate").filter(|v| *v > 0.))
         .and_then(|(v, t)| rounded(v / t, 2))
         .or(num(row, "float_share"));
     row["on_exchange_shares"] = json!(shares);
-    let amt = num(row, "amount").unwrap_or_default();
-    if let Some((v, c)) = vol.zip(close) {
-        if amt == 0. || (!chart && (amt - v).abs() < 0.02) {
-            row["amount"] = json!(rounded(v * 100. * c, 2));
-        }
-    }
 }
 
 pub(crate) fn normalize(row: &mut Value, q: &Quote) {
@@ -142,10 +135,10 @@ pub(crate) fn normalize(row: &mut Value, q: &Quote) {
     row["filter_amount"] = json!(num(row, "amount")
         .unwrap_or_default()
         .max(q.amount.unwrap_or_default()));
-    common(row, false);
+    common(row);
     if let Some(a) = q.amount {
         row["realtime_amount"] = json!(a);
-        if a > 0. {
+        if a >= 0. {
             row["amount"] = json!(a)
         }
     }
@@ -179,7 +172,7 @@ pub(crate) fn normalize(row: &mut Value, q: &Quote) {
 }
 
 pub(crate) fn history(row: &mut Value) {
-    common(row, true);
+    common(row);
     let actual = num(row, "nav").filter(|n| *n > 0. && row["nav_date"] == row["date"]);
     let est = num(row, "est_nav").filter(|v| {
         num(row, "est_change_pct").is_some_and(|c| c.abs() >= 1e-9)
@@ -232,6 +225,14 @@ mod tests {
         assert_eq!((e.change_pct, e.coverage), (1.1, 100.));
         assert!(!estimate(1., &[], None).unwrap().meaningful());
         assert!(estimate(10., &[], Some(0.003)).unwrap().meaningful());
+    }
+    #[test]
+    fn missing_amount_is_not_price_times_volume() {
+        for a in [Value::Null, json!(0), json!(123)] {
+            let mut row = json!({"amount":a,"volume":123,"close":2.5});
+            normalize(&mut row, &Quote::default());
+            assert_eq!(row["amount"], a);
+        }
     }
     #[test]
     fn display_separates_prices() {

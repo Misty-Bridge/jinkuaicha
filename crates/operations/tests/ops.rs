@@ -72,7 +72,7 @@ async fn private_alerts_and_admin() -> Result<(), sqlx::Error> {
         .bind(&code)
         .execute(&db)
         .await?;
-    sqlx::query("INSERT INTO public.fund_daily(code,trade_date,close,premium_rate) VALUES($1,(now() AT TIME ZONE 'Asia/Shanghai')::date,1.1,10)").bind(&code).execute(&db).await?;
+    sqlx::query("INSERT INTO public.fund_daily(code,trade_date,close,nav,premium_rate,nav_date) VALUES($1,(now() AT TIME ZONE 'Asia/Shanghai')::date,1.1,1,10,(now() AT TIME ZONE 'Asia/Shanghai')::date)").bind(&code).execute(&db).await?;
     let null = Value::Null;
     call(&app, "GET", "alerts", "", null.clone(), 401).await;
     call(
@@ -132,6 +132,86 @@ async fn private_alerts_and_admin() -> Result<(), sqlx::Error> {
     call(&app, "PUT", &toggle, user, json!({"is_active":true}), 200).await;
     assert_eq!(jkc_operations::evaluate_batch(&db, cursor).await?.1, 1);
     assert_eq!(jkc_operations::evaluate_batch(&db, cursor).await?.1, 0);
+    // Freeze Shanghai time in this isolated transaction; no actual notification side effects.
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "UPDATE jkc_ops.alerts SET last_trade_date=NULL,updated_at='2026-06-12 01:00Z' WHERE id=$1",
+    )
+    .bind(cursor + 1)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE public.fund_daily SET trade_date='2026-06-12',nav_date='2026-06-12' WHERE code=$1",
+    )
+    .bind(&code)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("REFRESH MATERIALIZED VIEW public.fund_snapshot")
+        .execute(&mut *tx)
+        .await?;
+    let fixed = include_str!("../src/evaluate.sql").replace(
+        "(now() AT TIME ZONE 'Asia/Shanghai')",
+        "timestamp '2026-06-13 08:32'",
+    );
+    for bad in [
+        "nav_date=NULL",
+        "nav_date='2026-06-11'",
+        "nav_date='2026-06-13'",
+        "nav_type='estimated'",
+        "close=0.9",
+        "premium_rate=10.0001",
+        "nav=0",
+        "close=0",
+    ] {
+        sqlx::query("SAVEPOINT invalid_input")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(&format!("UPDATE public.fund_daily SET {bad} WHERE code=$1"))
+            .bind(&code)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("REFRESH MATERIALIZED VIEW public.fund_snapshot")
+            .execute(&mut *tx)
+            .await?;
+        let r: (i64, i64, i64, i64) = sqlx::query_as(&fixed)
+            .bind(cursor)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!((r.1, r.2, r.3), (0, 1, 0), "{bad}");
+        sqlx::query("ROLLBACK TO SAVEPOINT invalid_input")
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("UPDATE jkc_ops.alerts SET fund_code=NULL WHERE id=$1")
+        .bind(cursor + 1)
+        .execute(&mut *tx)
+        .await?;
+    let other = if code == "510005" { "510006" } else { "510005" };
+    sqlx::query("INSERT INTO public.fund_info(code,name,market) VALUES($1,'other','SH')")
+        .bind(other)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO public.fund_daily(code,trade_date,close,nav,nav_date,premium_rate) VALUES($1,'2026-06-13',1,1,'2026-06-13',0)").bind(other).execute(&mut *tx).await?;
+    sqlx::query("REFRESH MATERIALIZED VIEW public.fund_snapshot")
+        .execute(&mut *tx)
+        .await?;
+    for (at, n) in [
+        ("2026-06-13 08:29", 0),
+        ("2026-06-14 08:32", 0),
+        ("2026-06-13 08:32", 1),
+        ("2026-06-13 08:33", 0),
+    ] {
+        let sql = include_str!("../src/evaluate.sql").replace(
+            "(now() AT TIME ZONE 'Asia/Shanghai')",
+            &format!("timestamp '{at}'"),
+        );
+        let result: (i64, i64, i64, i64) = sqlx::query_as(&sql)
+            .bind(cursor)
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(result.1, n);
+    }
+    tx.rollback().await?;
     let rows = call(&app, "GET", "alerts", user, null.clone(), 200).await;
     assert_eq!(rows[0]["matched_code"], code);
     call(&app, "DELETE", &path, user, null, 200).await;

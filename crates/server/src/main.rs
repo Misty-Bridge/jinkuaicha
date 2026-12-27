@@ -23,10 +23,16 @@ async fn run() -> Result<(), &'static str> {
     let mode = Mode::parse(setting("JKC_SERVICE_MODE")?.as_deref())?;
     let registration = setting("JKC_ALLOW_REGISTRATION")?;
     let registration_allowed = mode.accounts() && registration.as_deref() == Some("1");
+    #[cfg_attr(not(feature = "operations"), allow(unused_variables))]
+    let evaluate = match setting("JKC_ALERT_EVALUATION")?.as_deref() {
+        None | Some("0") => false,
+        Some("1") if cfg!(feature = "operations") && !mode.isolated() => true,
+        Some("projection") if cfg!(feature = "operations") && mode.name() == "modules" => true,
+        _ => return Err("invalid alert evaluation mode"),
+    };
     if mode.isolated()
         && (!addr.ip().is_loopback()
             || (!registration_allowed && !matches!(registration.as_deref(), None | Some("0")))
-            || setting("JKC_ALERT_EVALUATION")?.as_deref() == Some("1")
             || setting("JKC_ALLOW_MV_REFRESH")?.as_deref() == Some("1"))
     {
         return Err("isolated modes require loopback and disabled writes outside their scope");
@@ -47,13 +53,27 @@ async fn run() -> Result<(), &'static str> {
         listener.local_addr().map_err(|_| "address unavailable")?
     );
     #[cfg(feature = "operations")]
-    if setting("JKC_ALERT_EVALUATION")?.as_deref() == Some("1") {
+    if evaluate {
         let db = pool.clone().ok_or("alert evaluation requires database")?;
         tokio::spawn(async move {
             let mut cursor = 0;
             loop {
-                match jkc_operations::evaluate_batch(&db, cursor).await {
-                    Ok((next, _)) => cursor = next,
+                if mode.isolated() && !mode.ready(&db).await {
+                    eprintln!("alert projection not ready");
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    continue;
+                }
+                match jkc_operations::evaluate_page(&db, cursor, mode.name() == "modules").await {
+                    Ok(page) => {
+                        cursor = page.cursor;
+                        if page.missing > 0 {
+                            eprintln!("alert rules without usable data: {}", page.missing);
+                        }
+                        if cursor != 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            continue;
+                        }
+                    }
                     Err(_) => eprintln!("alert evaluation unavailable"),
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;

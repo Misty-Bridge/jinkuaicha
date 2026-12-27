@@ -147,7 +147,7 @@ if [[ $# -ge 4 ]]; then
     sed 's/--.*//' "$root/identity/migrations/0002_management.sql" "$root/server/tools/accounts-grants.sql" "$root/formula/schema.sql" "$root/operations/schema.sql" "$root/server/tools/modules-grants.sql" | tr '\n' ' '
     echo
     echo 'GRANT USAGE ON SCHEMA jkc_identity TO jkc_seed; GRANT INSERT(id,email,state,password_hash,role) ON jkc_identity.accounts TO jkc_seed;'
-    echo "INSERT INTO jkc_ops.fund_projection(code,trade_date,close,nav,premium_rate) VALUES('599991',(now() AT TIME ZONE 'Asia/Shanghai')::date,1.1,1,10);"
+    echo "INSERT INTO jkc_ops.fund_projection(code,trade_date,close,nav,premium_rate,nav_date,nav_type) VALUES('599991',(now() AT TIME ZONE 'Asia/Shanghai')::date,1.1,1,10,(now() AT TIME ZONE 'Asia/Shanghai')::date,'confirmed');"
   } | sql jkc_identity
   printf 'local jkc_identity jkc_accounts,jkc_modules,jkc_seed peer map=fixture\nlocal all all reject\n' >data/pg_hba.conf
   printf 'fixture nobody jkc_accounts\nfixture nobody jkc_modules\nfixture nobody jkc_seed\n' >data/pg_ident.conf

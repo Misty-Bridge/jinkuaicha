@@ -100,8 +100,8 @@ fn quote(line: &str, now: NaiveDateTime) -> Option<Point> {
     let volume = lots(f[6])?;
     let opt = |i: usize| f.get(i).and_then(|s| number(s));
     let (amt, estimated) = match f.get(37).copied().unwrap_or("") {
-        "" | "-" | "--" => (amount(p * volume as f64 * 100.)?, true),
-        s => (amount(number(s)? * 10000.)?, false),
+        "" | "-" | "--" => (None, true),
+        s => (Some(amount(number(s)? * 10000.)?), false),
     };
     Some(Point {
         kind: "qt",
@@ -109,7 +109,7 @@ fn quote(line: &str, now: NaiveDateTime) -> Option<Point> {
         day: observed.date(),
         observed,
         data: json!({
-            "suspension_status":if volume>0 {"trading"}else{"suspended"},"market":market,"price":p,"name":f[1],"volume":volume,"amount":amt,"estimated":estimated,
+            "suspension_status":if volume>0 {"trading"}else{"unknown"},"market":market,"price":p,"name":f[1],"volume":volume,"amount":amt,"estimated":estimated,
             "prev_close":price(f[4]),"change_pct":opt(32),"turnover_rate":opt(38),"amplitude":opt(43),
             "float_market_cap":opt(44),"total_market_cap":opt(45),"limit_up":opt(47),"limit_down":opt(48),"volume_ratio":opt(49)
         }),
@@ -143,14 +143,14 @@ fn bar(code: &str, row: &Value, observed: NaiveDateTime) -> Option<Point> {
         return None;
     }
     let volume = lots(&text(&row[5])?)?;
-    let amt = amount(close * volume as f64 * 100.)?;
+
     Some(Point {
         kind: "day",
         code: code.into(),
         day,
         observed,
         data: json!({
-            "open":open,"close":close,"high":high,"low":low,"volume":volume,"amount":amt,"estimated":true
+            "open":open,"close":close,"high":high,"low":low,"volume":volume,"amount":null,"estimated":true
         }),
     })
 }

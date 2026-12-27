@@ -20,10 +20,22 @@ import {
   pct,
   request,
   time,
+  priceDay,
+  quoteNote,
+  purchaseState,
+  marketState,
   type Fund,
 } from "./api";
 export { time } from "./api";
 const n = z.number().nullish();
+const holding = z.object({
+  code: z.string(),
+  name: z.string(),
+  pct: n,
+  weight: n,
+  ratio: n,
+  change_pct: n,
+});
 const detail = fund.extend({
   profit_premium_rate: n,
   purchase_limit: n,
@@ -32,12 +44,7 @@ const detail = fund.extend({
   redeem_status: z.string().nullish(),
   report_date: z.string().nullish(),
   holding_quarter: z.string().nullish(),
-  holdings: z
-    .array(
-      z.object({ code: z.string(), name: z.string(), weight: n, ratio: n }),
-    )
-    .nullish()
-    .catch(undefined),
+  holdings: z.array(holding).nullish().catch(undefined),
 });
 const points = z.array(
   z
@@ -937,6 +944,9 @@ function feeLabel(value?: number | null) {
   return value == null || value < 0 ? "—" : decimal(value, 4) + "%";
 }
 type DetailProps = {
+  revision?: number;
+  baseline?: string | null;
+  listWarning?: string;
   row: Fund;
   close: () => void;
   star: ReactNode;
@@ -945,7 +955,15 @@ type DetailProps = {
 export function Detail(props: DetailProps) {
   return <FundDetail key={props.row.code} {...props} />;
 }
-function FundDetail({ row, close, star, estimated }: DetailProps) {
+function FundDetail({
+  row,
+  close,
+  star,
+  estimated,
+  revision,
+  baseline,
+  listWarning,
+}: DetailProps) {
   const [attempt, retry] = useState(0);
   const shortcuts = useRef<HTMLDivElement>(null);
   function jump(selector: string) {
@@ -963,6 +981,10 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
     [error, fail] = useState("");
   useEffect(() => {
     const c = new AbortController();
+    if (publicMarket) {
+      set(undefined);
+      fail("");
+    }
     request("funds/" + row.code, { signal: c.signal })
       .then((r) => {
         const item = detail.parse(r.data);
@@ -999,8 +1021,24 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
         if (!c.signal.aborted) fail(message(e));
       });
     return () => c.abort();
-  }, [row.code, attempt]);
-  const f = info ?? row;
+  }, [row.code, attempt, revision]);
+  const mismatch =
+    publicMarket &&
+    info &&
+    (priceDay(info) !== priceDay(row) ||
+      (info.price_time &&
+        row.price_time &&
+        Date.parse(info.price_time) < Date.parse(row.price_time)) ||
+      info.price !== row.price ||
+      info.nav !== row.nav ||
+      info.nav_date !== row.nav_date ||
+      info.premium_rate !== row.premium_rate);
+  const f = mismatch ? row : (info ?? row);
+  const note =
+    publicMarket &&
+    (quoteNote(row) ||
+      quoteNote(f) ||
+      (baseline && priceDay(f) !== baseline ? "非当期价格" : ""));
   return (
     <Modal title={f.name} close={close}>
       <div className="line">
@@ -1028,6 +1066,13 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
       {!info && !error && (
         <small role="status">正在更新详情，暂显示列表快照</small>
       )}
+      {listWarning && <p role="alert">{listWarning}，请核对行情日期。</p>}
+      {note && <p role="status">{note} · 请分别核对价格日与净值日</p>}
+      {mismatch && (
+        <p role="alert">
+          详情与列表报价不一致，价格与净值暂按列表显示。请刷新行情核对。
+        </p>
+      )}
       {error && (
         <p role="alert">
           {error}，仅显示列表快照。{" "}
@@ -1044,9 +1089,21 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
       <dl>
         {Object.entries({
           场内价: decimal(f.price, 3),
-          交易日: f.trade_date,
+          [publicMarket ? "价格日" : "交易日"]: publicMarket
+            ? (priceDay(f) ?? "未知")
+            : f.trade_date,
+          ...(publicMarket && {
+            场内状态: marketState(f),
+            报价时间: time(f.price_time),
+          }),
           确认净值: decimal(f.nav, 4),
           净值日期: f.nav_date,
+          ...(publicMarket &&
+            info?.latest_nav_date &&
+            info.latest_nav != null && {
+              最新披露净值: decimal(info.latest_nav, 4),
+              最新净值日: info.latest_nav_date,
+            }),
           确认折溢价: pct(f.premium_rate),
           三日均溢价: pct(f.avg_premium_3d),
           ...(!publicMarket && {
@@ -1056,16 +1113,24 @@ function FundDetail({ row, close, star, estimated }: DetailProps) {
           持仓报告日: info?.report_date ?? "未知，仅供参考",
           ...(!publicMarket && { 估算折溢价: pct(f.est_premium_rate) }),
           成交额: money(f.amount),
-          申购:
-            f.purchase_status === "open"
+          申购: publicMarket
+            ? purchaseState(f)
+            : f.purchase_status === "open"
               ? "开放申购"
               : f.purchase_status === "restricted"
                 ? "限额申购"
                 : f.purchase_status === "suspended" || f.can_purchase === false
                   ? "暂停申购"
                   : f.purchase_status,
-          赎回:
-            info?.redeem_status === "open"
+          赎回: publicMarket
+            ? info?.can_redeem === false || info?.redeem_status === "suspended"
+              ? "暂停赎回"
+              : info?.redeem_status === "restricted"
+                ? "限额赎回"
+                : info?.can_redeem === true && info.redeem_status === "open"
+                  ? "开放赎回"
+                  : "赎回状态未知"
+            : info?.redeem_status === "open"
               ? "开放赎回"
               : info?.redeem_status === "suspended"
                 ? "暂停赎回"
@@ -1111,15 +1176,7 @@ function Holdings({ info }: { info: z.infer<typeof detail> }) {
     quarter: z.string().nullish(),
     report_date: z.string().nullish(),
     no_holdings_reason: z.string().nullish(),
-    holdings: z.array(
-      z.object({
-        name: z.string(),
-        code: z.string(),
-        weight: n,
-        ratio: n,
-        change_pct: n,
-      }),
-    ),
+    holdings: z.array(holding),
   });
   useEffect(() => {
     if (!loaded || data) return;
@@ -1140,7 +1197,11 @@ function Holdings({ info }: { info: z.infer<typeof detail> }) {
       className="holdingList"
       onToggle={(e) => set(e.currentTarget.open)}
     >
-      <summary>重仓明细 {data?.quarter ?? info.holding_quarter}</summary>
+      <summary>
+        重仓明细{" "}
+        {(data ? data.quarter : info.holding_quarter) ??
+          (publicMarket ? "报告期未知" : "")}
+      </summary>
       {loaded && (
         <>
           {(data?.report_date || (!data && info.report_date)) && (
@@ -1154,6 +1215,11 @@ function Holdings({ info }: { info: z.infer<typeof detail> }) {
             </p>
           )}
           {data?.no_holdings_reason && <p>{data.no_holdings_reason}</p>}
+          {publicMarket && !!items?.length && (
+            <small>
+              仅列已披露的部分持仓。涨跌幅报价时点未知，不代表报告期表现。
+            </small>
+          )}
           {!data && !error && <p role="status">正在更新持仓…</p>}
           {items?.length ? (
             <div
@@ -1178,9 +1244,9 @@ function Holdings({ info }: { info: z.infer<typeof detail> }) {
                         <small>{h.code}</small>
                       </th>
                       <td>
-                        {(h.weight ?? h.ratio) == null
+                        {(h.pct ?? h.weight ?? h.ratio) == null
                           ? "—"
-                          : decimal(h.weight ?? h.ratio) + "%"}
+                          : decimal(h.pct ?? h.weight ?? h.ratio) + "%"}
                       </td>
                       <td>
                         {pct(
