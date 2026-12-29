@@ -42,6 +42,12 @@ try {
       viewport: { width, height: 970 },
       hasTouch: width < 500,
     });
+    await page.addInitScript(() => {
+      window.cspEvents = [];
+      document.addEventListener("securitypolicyviolation", (e) => {
+        window.cspEvents.push([e.effectiveDirective, e.blockedURI]);
+      });
+    });
     const resources = [],
       errors = [],
       denied = [];
@@ -161,6 +167,7 @@ try {
       ]),
       [0, 0, ""],
     );
+    assert.deepEqual(await page.evaluate(() => window.cspEvents), []);
     const axe = await readFile(require.resolve("axe-core/axe.min.js"), "utf8");
     await page.evaluate(axe);
     const failures = await page.evaluate(async () =>

@@ -1,4 +1,6 @@
 import { z } from "zod";
+// Set before constructing any schema. The CSP forbids the dynamic code probe.
+z.config({ jitless: true });
 const date = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/)
