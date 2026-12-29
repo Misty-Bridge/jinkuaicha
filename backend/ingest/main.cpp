@@ -41,6 +41,11 @@ int run(int argc,char** argv) {
                    "           --run  (continuous writer; requires explicit handover)\n";
         return 0;
     }
+#ifdef JKC_HISTORIC_CLI
+    // This executable is solely for the read-only, synthetic pre-calendar fixtures.
+    if (View(argv[1])=="--run" || View(argv[1])=="--takeover") throw FeedError("fixture_read_only");
+    for (int i=2;i<argc;++i) if (View(argv[i])=="--apply") throw FeedError("fixture_read_only");
+#endif
     const char* dsn=std::getenv("JKC_DATABASE_URL");
     const char* host=std::getenv("PGHOST");
     if ((!dsn || !*dsn) && (!host || !*host)) throw FeedError("database_required");

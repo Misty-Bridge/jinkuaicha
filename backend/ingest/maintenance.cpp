@@ -1,3 +1,6 @@
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+#include "certified.hpp"
+#endif
 #include "jkc/ingest/worker.hpp"
 #ifdef JKC_CALENDAR_MODULE_ENABLED
 #include "calendar_host.hpp"
@@ -32,10 +35,20 @@ Json calendar(Connection& db,const string& day) {
     )",{day});
     auto today=result.maybe(0,"trading");
     int count=std::stoi(result.get(0,"days")),opened=std::stoi(result.get(0,"open"));
-    return {{"trading",today?Json(*today=="t"):Json(nullptr)},
+    Json status={{"trading",today?Json(*today=="t"):Json(nullptr)},
             {"calendar_missing",std::stoi(result.get(0,"missing"))},{"next_year_days",count},
             {"next_year_open",opened},{"next_year_ok",result.get(0,"days")==result.get(0,"year_days") && opened>=200 && opened<=260},
             {"partition_ok",result.get(0,"covered")=="t"}};
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    auto proof=attest(db,day,true);
+    status["calendar_certified"]=proof.ok();
+    status["calendar_issue"]=proof.fault;
+    status["upcoming_calendar"]=proof.upcoming;
+    if (!proof.ok())status["trading"]=nullptr;
+    if (!proof.upcoming.empty())status["next_year_ok"]=proof.upcoming=="verified";
+    status.update(month_coverage(db,day));
+#endif
+    return status;
 }
 Json slow_file(Second now) {
     // Read the existing aggregate only. Never open raw database logs.
@@ -77,8 +90,15 @@ Outcome run_maintenance(Context& ctx,const Job& j) {
 #ifdef JKC_CALENDAR_MODULE_ENABLED
     synchronized=check_exchange_calendar(ctx,j,receipt);
 #endif
-    auto db=ctx.pool.acquire();
-    auto result=calendar(db,j.day);
+    Json result;
+    {
+        auto db=ctx.pool.acquire();
+        result=calendar(db,j.day);
+    }
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    synchronized=synchronized && result.at("calendar_certified")==true;
+    if (synchronized)maintain_months(ctx,j,result);
+#endif
     result.update(receipt);
     bool ok=synchronized && result.at("calendar_missing")==0 && result.at("partition_ok")==true &&
         (j.day.substr(5,2)!="12" || result.at("next_year_ok")==true);
@@ -98,7 +118,8 @@ Json read_plan(Pool& pool,const string& day) {
     std::optional<bool> trading;
     if (record.at("trading").is_boolean()) trading=record.at("trading").get<bool>();
     Json rows=Json::array();
-    for (auto& j:plan_day(day,trading)) rows.push_back({{"kind",j.kind},{"slot",j.slot},
+    if (record.value("calendar_certified",true))
+      for (auto& j:plan_day(day,trading)) rows.push_back({{"kind",j.kind},{"slot",j.slot},
          {"due_at",iso_time(j.due)},{"deadline",iso_time(j.deadline)},{"budget",j.budget}});
     tx.commit();
     return {{"day",day},{"calendar",record},{"planned",std::move(rows)}};

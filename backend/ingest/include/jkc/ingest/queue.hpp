@@ -37,7 +37,7 @@ public:
     explicit Queue(Pool& pool,const std::string& writer={},bool archives=true)
         :pool_(pool),writer_(writer),archives_(archives) {}
     void adopt(Second now);
-    void seed(Second now);
+    bool seed(Second now);
     std::map<std::string,Second> wakeups();
     std::optional<Job> claim(std::string_view lane, Second now);
     void finish(const Job&, Second now, const Outcome&);
@@ -47,7 +47,7 @@ public:
 
 // All feed mutations call this within the write transaction. A timed-out worker
 // must not complete or overwrite the next owner's attempt.
-void seed_jobs(Connection&,Second now,bool archives);
+bool seed_jobs(Connection&,Second now,bool archives);
 void limit_waits(Connection&,int statement_ms,int lock_ms);
 void fence(Connection&, const Job&, Second now);
 void signal(Connection&, std::string_view day, std::string_view code, std::string_view reason);

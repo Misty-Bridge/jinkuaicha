@@ -1,3 +1,6 @@
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+#include "certified.hpp"
+#endif
 #include "jkc/ingest/trade.hpp"
 #include "jkc/ingest/worker.hpp"
 #include <algorithm>
@@ -183,7 +186,7 @@ Json inspect_startup(Pool& pool,const std::string& day,bool archives) {
                 EXISTS(SELECT FROM universe WHERE code !~ '^[15][0-9]{5}$') malformed,
                 EXISTS(SELECT FROM universe u JOIN fund_daily d USING(code) JOIN prior USING(trade_date)
                        WHERE )"+dated_trade_sql+R"() baseline,
-                EXISTS(SELECT FROM archive_daily WHERE trade_date BETWEEN $1::date-7 AND $1::date
+                EXISTS(SELECT FROM archive_daily WHERE trade_date BETWEEN $1::date-30 AND $1::date
                          AND state IN ('queued','running')) legacy_busy,
                 has_any_column_privilege('public.jkc_archive_revision','INSERT') AS archive_acl,
                 EXISTS(SELECT FROM jkc_archive_authority WHERE $1::date BETWEEN first_day AND last_day) authorized,
@@ -204,6 +207,21 @@ Json inspect_startup(Pool& pool,const std::string& day,bool archives) {
             {"invalid_codes",yes("malformed")},{"archive_authorized",yes("authorized")},{"archive_acl",yes("archive_acl")},
             {"legacy_busy",yes("legacy_busy")},{"worker_busy",yes("worker_busy")},{"runner_active",yes("runner_active")},
             {"market_ready",ready}});
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+        auto proof=attest(db,day,true);
+        bool registered=!db.exec("SELECT FROM public.jkc_ingest_cutover WHERE singleton").empty();
+        if (!registered && day.ends_with("-12-31") && proof.upcoming=="calendar_unavailable")
+            proof.fault="calendar_upcoming";
+        out["calendar_certified"]=proof.ok();
+        out["calendar_issue"]=proof.fault;
+        out["upcoming_calendar"]=proof.upcoming;
+        out.update(month_coverage(db,day));
+        out["previous_archive_ok"]=recorded_prior_ok(db,day);
+        out["registered"]=registered;
+        if(!proof.ok() || !out.at("partition_current_ok").get<bool>() ||
+           !out.at("previous_archive_ok").get<bool>() ||
+           (!out.at("registered").get<bool>() && out.at("partition_ok")!=true))out["market_ready"]=false;
+#endif
         tx.commit();
     }
     if (out.at("database_read_only")==true) {out["mode"]="read_only_connection";return out;}
@@ -223,6 +241,20 @@ Json inspect_startup(Pool& pool,const std::string& day,bool archives) {
     if (out.at("runner_active")==true) {out["mode"]="writer_running";return out;}
     if (out.at("legacy_busy")==true) {out["mode"]="legacy_busy";return out;}
     if (out.at("trading").is_null()) {out["mode"]="calendar_missing";return out;}
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    if (out.at("calendar_certified")!=true) {
+        out["mode"]=out.at("calendar_issue");
+        out["calendar_ok"]=false;
+        out["trading"]=nullptr;
+        out["previous_trade"]=nullptr;
+        return out;
+    }
+    if (out.at("previous_archive_ok")!=true) {out["mode"]="cutover_archive_conflict";return out;}
+    if (out.at("partition_current_ok")!=true) {out["mode"]="partition_current_missing";return out;}
+    if (out.at("registered")!=true && out.at("partition_ok")!=true) {
+        out["mode"]="partition_next_missing";return out;
+    }
+#endif
     // A provisioned empty roster may warm up through the ordinary scan,
     // info and K-line jobs. Publication still requires an active cohort.
     out["mode"]=out.at("market_ready")==true ? "ready":"warming";

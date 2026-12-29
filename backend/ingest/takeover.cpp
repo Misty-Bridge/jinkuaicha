@@ -1,3 +1,6 @@
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+#include "certified.hpp"
+#endif
 #include "jkc/ingest/takeover.hpp"
 #include <map>
 #include <set>
@@ -39,6 +42,12 @@ Json build(Connection& db,const string& day) {
     auto row=db.exec("SELECT is_trading FROM trade_calendar WHERE trade_date=$1::date",{day});
     require(row.size()==1 && row.maybe(0,"is_trading").has_value(),"cutover_calendar");
     bool trading=row.get(0,"is_trading")=="t";
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    auto proof=attest(db,day,true);
+    require(proof.ok() && proof.trading==trading &&
+            !(day.ends_with("-12-31") && proof.upcoming=="calendar_unavailable"),"cutover_calendar_conflict");
+    require(month_coverage(db,day).at("partition_ok")==true,"cutover_partition");
+#endif
     Json jobs=Json::array();
     for (auto& j:plan_day(day,trading)) jobs.push_back({{"kind",j.kind},{"slot",j.slot},
         {"due_at",iso_time(j.due)},{"deadline",iso_time(j.deadline)},{"budget",j.budget}});
@@ -147,7 +156,7 @@ Prior prior_state(Connection& db,const string& day) {
         SELECT m.d,
           (SELECT count(*) FROM trade_calendar WHERE trade_date BETWEEN m.d AND $1::date)
              =($1::date-m.d+1) AS calendar_ok,
-          coalesce(r.state,a.state) state,
+          coalesce(r.state,a.state) state,a.state AS original,
           NOT EXISTS(SELECT FROM archive_daily x WHERE x.trade_date BETWEEN $1::date-30 AND $1::date
                     AND x.state IN ('queued','running')) AS drained
         FROM market m LEFT JOIN recent r ON r.trade_date=m.d
@@ -156,7 +165,15 @@ Prior prior_state(Connection& db,const string& day) {
     require(row.size()==1 && row.maybe(0,"calendar_ok")=="t","cutover_calendar");
     require(row.get(0,"drained")=="t","cutover_archive_busy");
     auto state=row.maybe(0,"state");
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    // Keep an independently verified partial repair attached to the original
+    // terminal manual decision. The receipt and both rosters are checked below.
+    if (state=="partial" && row.maybe(0,"original")=="manual")state=string("manual");
+#endif
     require(state=="complete" || state=="manual","cutover_archive_unsettled");
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    require(recorded_prior_ok(db,day),"cutover_archive_conflict");
+#endif
     return {row.get(0,"d"),*state};
 }
 void check_stopped(Connection& db,const Packet& packet) {
@@ -269,6 +286,9 @@ Json take_over(Pool& pool,const string& day,View bytes,const Clock& clock,
     require(last>=now,"cutover_clock");
     input.fresh(last);
     check_stopped(db,input);
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    require(prior_state(db,day)==prior && build(db,day)==plan,"cutover_changed");
+#endif
     if (expected) writer_fence(db,epoch,false);
     auto committing=clock();
     require(committing>=last,"cutover_clock");
@@ -293,6 +313,10 @@ void require_cutover(Pool& pool,const string& epoch,View expected,Second now,boo
     )",{day_of(now),string(expected),std::to_string(now)});
     require(r.size()==1,"cutover_required");
     registered_legacy_check(db);
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    require(attest(db,day_of(now),true).ok(),"cutover_calendar_conflict");
+    require(recorded_prior_ok(db,day_of(now)),"cutover_archive_conflict");
+#endif
     retained_ok(db);
     writer_fence(db,epoch,archives);
     tx.commit();

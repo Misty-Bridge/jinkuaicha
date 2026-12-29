@@ -14,11 +14,11 @@ struct Plan {
     Json proof = Json::object();
     Json reasons = Json::object();
     Json excluded = Json::object();
-    Json previous = Json::object();
+    std::string history_hash;
     Json reviewed = Json::object();
     Json legacy = Json::object();
     Json close = Json::object();
-    Codes roster, expected, missing, prior, previous_saved, prices, zeros, pending, nav_only;
+    Codes roster, expected, missing, prior, previous_saved, previous_prices, prices, zeros, pending, nav_only;
     std::string problem;
     std::string fingerprint;
     bool writable() const;

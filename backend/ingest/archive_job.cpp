@@ -1,3 +1,6 @@
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+#include "certified.hpp"
+#endif
 #include "jkc/ingest/source.hpp"
 #include "jkc/archive.hpp"
 #include <set>
@@ -25,6 +28,9 @@ Outcome run_archive(Context& ctx,const Job& j) {
     if (!j.writer_epoch.empty()) {
         auto fresh=ctx.pool.acquire(std::chrono::milliseconds{150});
         if (!writer_current(fresh,j.writer_epoch,j.archive_enabled))throw WriterLost();
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+        require_day(fresh,j); // fresh snapshot outside REPEATABLE READ
+#endif
         require_owned_close(fresh,j); // cheap preflight before any business writes
     }
     auto receipt=archive::submit_leased(db,j.day,j.id,j.attempt,ctx.now);
@@ -93,6 +99,9 @@ Outcome run_archive(Context& ctx,const Job& j) {
     if (!j.writer_epoch.empty()) {
         auto fresh=ctx.pool.acquire(std::chrono::milliseconds{150});
         if (!writer_current(fresh,j.writer_epoch,j.archive_enabled))throw WriterLost();
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+        require_day(fresh,j); // fresh snapshot outside REPEATABLE READ
+#endif
     }
     tx.commit();
     outcome.finalized=true;

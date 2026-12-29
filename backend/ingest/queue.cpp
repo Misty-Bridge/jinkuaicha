@@ -1,3 +1,6 @@
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+#include "certified.hpp"
+#endif
 #include "jkc/ingest/queue.hpp"
 #include "jkc/ingest/trade.hpp"
 #include "jkc/ingest/basic.hpp"
@@ -115,23 +118,32 @@ void Queue::adopt(Second now) {
     tx.commit();
 }
 
-void Queue::seed(Second now) {
+bool Queue::seed(Second now) {
     auto db = pool_.acquire();
     Transaction tx(db);
     writer_fence(db,writer_,archives_);
-    seed_jobs(db,now,archives_);
+    auto ready=seed_jobs(db,now,archives_);
     writer_fence(db,writer_,archives_);
     tx.commit();
+    return ready;
 }
 
-void seed_jobs(Connection& db,Second now,bool archives) {
+bool seed_jobs(Connection& db,Second now,bool archives) {
     if (!db.in_transaction()) throw std::logic_error("seed_transaction");
     auto day = day_of(now);
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    auto proof=attest(db,day);
+    bool ready=proof.ok();
+    auto tasks=plan_day(day,ready?proof.trading:std::nullopt);
+#else
+    bool ready=true;
     auto trading = db.exec("SELECT is_trading FROM trade_calendar WHERE trade_date=$1::date",{day});
     auto tasks = plan_day(day, trading.empty() ? std::nullopt :
                           std::optional<bool>(trading.get(0,"is_trading")=="t"));
+#endif
     Json rows = Json::array();
     for (auto& j : tasks) {
+        if (!ready && j.kind!="maintenance")continue;
         if (j.deadline <= now || (!archives && j.kind=="archive")) continue;
         rows.push_back({{"kind",j.kind},{"day",day},{"slot",j.slot},{"due",j.due},
                         {"expiry",j.deadline},{"budget",j.budget}});
@@ -149,13 +161,23 @@ void seed_jobs(Connection& db,Second now,bool archives) {
     )",{rows.dump()});
     // Reconstruct a missed dispatch only for witnessed market days in the
     // explicit authority interval. Do not fan out over a fresh database.
-    if (archives) db.exec(R"(
+    auto through=day;
+    bool prior_allowed=ready;
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    // A disputed new year must not suppress an already witnessed close of
+    // the previous (independently verified) year on the next calendar day.
+    if (archives && !ready && day_of(now-7*86400).substr(0,4)!=day.substr(0,4)) {
+        through=day.substr(0,4)+"-01-01";
+        prior_allowed=attest(db,day_of(midnight(through)-86400)).ok();
+    }
+#endif
+    if (archives && prior_allowed) db.exec(R"(
         INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget)
         SELECT 'archive',d,30600,
               (d+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai',
               (d+8+TIME '00:00') AT TIME ZONE 'Asia/Shanghai',4
         FROM (SELECT DISTINCT day AS d FROM jkc_ingest_roster
-              WHERE day >= $1::date-7 AND day<$1::date) w
+              WHERE day >= $1::date-7 AND day<$2::date) w
         JOIN trade_calendar c ON c.trade_date=w.d AND c.is_trading
         WHERE EXISTS(SELECT FROM jkc_archive_authority a WHERE w.d BETWEEN a.first_day AND a.last_day)
           AND w.d>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
@@ -163,8 +185,9 @@ void seed_jobs(Connection& db,Second now,bool archives) {
           AND NOT EXISTS(SELECT FROM archive_daily l WHERE l.trade_date=w.d)
           AND NOT EXISTS(SELECT FROM jkc_ingest_job j WHERE j.kind='archive' AND j.day=w.d AND slot=30600)
         ON CONFLICT(kind,day,slot) DO NOTHING
-    )",{day});
+    )",{day,through});
     expire(db,now,archives);
+    return ready;
 }
 
 namespace {
@@ -250,6 +273,10 @@ std::optional<Job> Queue::claim(std::string_view lane, Second now) {
     j.deadline=std::stoll(rows.get(0,"expiry"));
     j.attempt=std::stoi(rows.get(0,"attempt"))+1;
     j.budget=std::stoi(rows.get(0,"budget"));
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    // Fail before incrementing the attempt counter, including a stale seed.
+    if (!permitted(db,j)) {tx.commit();return {};}
+#endif
     db.exec(R"(
         UPDATE jkc_ingest_attempt SET state='abandoned',finished_at=to_timestamp($2::bigint)
         WHERE job_id=$1 AND state='running'
@@ -277,6 +304,9 @@ std::optional<Job> Queue::claim(std::string_view lane, Second now) {
                 {j.day,to_string(now)});
     }
     writer_fence(db,writer_,archives_);
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    if (!permitted(db,j)) return {}; // rollback a mid-claim change
+#endif
     tx.commit();
     return j;
 }
@@ -307,6 +337,9 @@ void fence(Connection& db, const Job& j, Second now) {
           AND deadline>to_timestamp($3::bigint) RETURNING id
     )",{to_string(j.id),to_string(j.attempt),to_string(now),to_string(now+lease(j.kind))});
     if (current.empty()) throw std::runtime_error("lease_lost");
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    require_day(db,j);
+#endif
     if (!j.writer_epoch.empty() && !writer_current(db,j.writer_epoch,j.archive_enabled)) throw WriterLost();
 }
 
@@ -400,6 +433,9 @@ void Queue::finish(Connection& db,const Job& j,Second now,const Outcome& outcome
         WHERE job_id=$1 AND attempt=$2 AND state='running'
     )",{to_string(j.id),to_string(j.attempt),outcome.state,encoded,to_string(now)});
     if (attempt.affected()!=1) throw std::runtime_error("attempt_lost");
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    if (outcome.state!="failed")require_day(db,j);
+#endif
     writer_fence(db,j.writer_epoch,j.archive_enabled);
 }
 
@@ -434,6 +470,12 @@ void signal(Connection& db,std::string_view day,std::string_view code,std::strin
                   AND coalesce(p.receipt->'candidate_missing',p.receipt->'missing_codes') ? $2::text)
             OR ($3='daily' AND p.state IN ('manual','failed','partial','complete')
                   AND p.receipt->'zero_codes' ? $2::text)
+            -- A held price-to-zero change has a zero candidate, so it is
+            -- absent from candidate_missing. Only a new positive bar can repair it.
+            OR ($3='daily' AND p.state='failed' AND p.receipt->>'reason'='prior_price_lost'
+                  AND p.receipt->'reasons'->>($2::text)='prior_price_lost'
+                  AND p.receipt->'protected_codes' ? $2::text
+                  AND EXISTS(SELECT FROM recent))
          )
           AND $1::date>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date) AND (
             ($3='daily' AND EXISTS(SELECT FROM fund_daily d WHERE d.code=$2 AND d.trade_date=$1
@@ -487,12 +529,25 @@ void Queue::recheck(Second now) {
             FROM gaps g LEFT JOIN fund_info f ON f.code=g.code
             WHERE g.no_name AND NOT coalesce(f.name ~ '[^[:space:]]',false)
           ON CONFLICT DO NOTHING
+        ), lost_prices AS MATERIALIZED (
+          SELECT r.trade_date,r.recorded_at,m.code
+            FROM recent r JOIN jkc_archive_authority a ON r.trade_date BETWEEN a.first_day AND a.last_day
+            CROSS JOIN LATERAL jsonb_each_text(
+                 CASE WHEN r.state='failed' AND r.receipt->>'reason'='prior_price_lost'
+                        AND jsonb_typeof(r.receipt->'reasons')='object'
+                      THEN r.receipt->'reasons' ELSE '{}'::jsonb END) m(code,why)
+           WHERE m.why='prior_price_lost' AND m.code ~ '^[15][0-9]{5}$'
+             AND r.receipt->'protected_codes' ? m.code
+        ), price_gaps AS (
+          SELECT trade_date,recorded_at,code FROM gaps WHERE NOT no_name
+          UNION
+          SELECT trade_date,recorded_at,code FROM lost_prices
         ), signals AS (
           SELECT g.trade_date,g.code,'name' reason FROM gaps g JOIN fund_info f ON f.code=g.code
            WHERE g.no_name AND f.name ~ '[^[:space:]]'
           UNION ALL
-          SELECT g.trade_date,g.code,'daily' FROM gaps g JOIN fund_daily d USING(code,trade_date)
-           WHERE NOT g.no_name AND d.updated_at>g.recorded_at AND d.volume>0 AND )"+dated_trade_sql+R"(
+          SELECT g.trade_date,g.code,'daily' FROM price_gaps g JOIN fund_daily d USING(code,trade_date)
+           WHERE d.updated_at>g.recorded_at AND d.volume>0 AND )"+dated_trade_sql+R"(
              AND d.data_source IN ('tencent_kline','eastmoney_kline')
              AND EXISTS(SELECT FROM jkc_ingest_observation o
                         CROSS JOIN LATERAL jsonb_array_elements(
@@ -506,7 +561,12 @@ void Queue::recheck(Second now) {
             JOIN jkc_ingest_quote q ON q.day=z.day AND q.phase='closing' AND q.batch_id=z.batch_id
         )
         INSERT INTO jkc_ingest_recheck(day,code,reason)
-        SELECT trade_date,code,reason FROM signals ON CONFLICT DO NOTHING
+        SELECT trade_date,code,reason FROM signals
+        ON CONFLICT(day,code,reason) DO UPDATE
+           SET claimed_at=NULL,detected_at=clock_timestamp()
+         WHERE excluded.reason='daily' AND jkc_ingest_recheck.claimed_at IS NOT NULL
+           AND EXISTS (SELECT FROM lost_prices p WHERE p.trade_date=excluded.day
+                       AND p.code=excluded.code AND p.recorded_at>jkc_ingest_recheck.detected_at)
     )",{day_of(now)});
     // Detect late arrival from a different process, including the old info writer.
     db.exec(R"(

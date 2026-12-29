@@ -63,15 +63,20 @@ if [ -x "$BUILD/ingest/jkc_ingest_ownership" ]; then
     run_fixture "$BUILD/ingest/jkc_ingest_ownership" "$base"
 fi
 run_fixture "$BUILD/ingest/jkc_ingest_tests" --synthetic "$base"
-if [ -x "$BUILD/ingest/jkc_worker" ]; then
+test_cli="$BUILD/ingest/jkc_worker"
+if [ -x "$BUILD/ingest/jkc_worker_fixture" ]; then
+    test_cli="$BUILD/ingest/jkc_worker_fixture"
+    echo "Using historical fixtures only. Test the certified worker separately."
+fi
+if [ -x "$test_cli" ]; then
     cli() {
         JKC_DATABASE_URL="host=$base port=25434 user=test_ingest dbname=test_ingest" \
-            JKC_INGEST_ENABLED=0 JKC_INGEST_ARCHIVE_ENABLED=1 "$BUILD/ingest/jkc_worker" "$@"
+            JKC_INGEST_ENABLED=0 JKC_INGEST_ARCHIVE_ENABLED=1 "$test_cli" "$@"
     }
     "${pg[@]}" -d postgres -c "CREATE DATABASE test_empty"
     inspect_empty() {
         JKC_DATABASE_URL="host=$base port=25434 user=test_ingest dbname=test_empty" \
-            JKC_INGEST_ENABLED=0 "$BUILD/ingest/jkc_worker" --preflight 2024-12-24
+            JKC_INGEST_ENABLED=0 "$test_cli" --preflight 2024-12-24
     }
     inspect_empty | grep -q '"mode":"unprovisioned"'
     "${pg[@]}" -d test_empty -f ../storage/schema.sql

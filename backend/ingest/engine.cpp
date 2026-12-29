@@ -28,7 +28,7 @@ Outcome execute(Context& ctx,const Job& j) {
 }
 string reason(View code) {
     for (View literal:{"deadline","stopping","activity_window","invalid_roster","activity_baseline",
-                      "history_window","zero_window","no_accepted_close","calendar_gap","not_open",
+                      "history_window","zero_window","no_accepted_close","calendar_gap","calendar_hold","not_open",
                       "estimate_timeout","estimate_superseded","estimate_window","estimate_busy",
                       "evidence_budget","proof_conflict","estimate_slice_readback","zero_evidence",
                       "source_digest","realtime_readback","history_readback","adjusted_readback",
@@ -51,7 +51,7 @@ Json safe_counts(const Json& result) {
                   "unattempted","source_failed","covered","required","blocked_sources","rejected",
                   "same_day_priced","absent_categories","valid_active","tradable_active","fallback",
                   "calendar_missing","calendar_sync_failed","calendar_registered","calendar_inserted",
-                  "slow_ok","partition_ok","assets_saved","reason"}) {
+                  "slow_ok","partition_ok","partition_created","assets_saved","reason"}) {
         auto it=result.find(key);
         if (it==result.end()) continue;
         if (it->is_number_integer() || it->is_boolean()) out[key]=*it;
@@ -229,7 +229,7 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
             }
             const auto now=ctx.now();
             if (now>=refresh || now<refresh-60) {
-                queue.seed(now);
+                if (!queue.seed(now))sink(error_event("calendar_hold"));
                 refresh=std::min(now+60,midnight(day_of(now))+86400);
                 inspect=0;
             }

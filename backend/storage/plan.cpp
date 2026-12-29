@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <limits>
 
 namespace jkc::archive {
 namespace {
@@ -38,6 +39,25 @@ void retain(Plan& p, const Json& r) {
     if (all.size()!=saved.size()+missing.size() || r.at("expected")!=all.size() ||
         r.at("saved")!=saved.size() || all.empty())
         throw std::invalid_argument("inconsistent prior receipt");
+    if (r.value("trade_date",p.day)!=p.day ||
+        (r.contains("expected_codes") && codes(r.at("expected_codes"))!=all))
+        throw std::invalid_argument("inconsistent prior identities");
+    // Before zero receipts existed every saved member represented a price.
+    // Only an explicit, backed zero can be exempted from price retention.
+    const auto zeros=r.contains("zero_codes")?codes(r.at("zero_codes")):Codes{};
+    if (!std::includes(saved.begin(),saved.end(),zeros.begin(),zeros.end()) ||
+        (!zeros.empty() && (!r.contains("price_saved") || !r.contains("zero_evidence"))) ||
+        (r.contains("price_saved") && r.at("price_saved").dump()!=std::to_string(saved.size()-zeros.size())))
+        throw std::invalid_argument("inconsistent prior prices");
+    if (r.contains("zero_evidence")) {
+        const auto& proof=r.at("zero_evidence");
+        if (!proof.is_object() || proof.size()!=zeros.size())
+            throw std::invalid_argument("inconsistent prior zero evidence");
+        for (const auto& key:zeros)
+            if (!proof.contains(key) || !proof.at(key).is_object() || proof.at(key).empty())
+                throw std::invalid_argument("missing prior zero evidence");
+    }
+    for (const auto& code:saved) if (!zeros.contains(code)) p.previous_prices.insert(code);
     p.prior.insert(all.begin(),all.end());
     p.previous_saved.insert(saved.begin(),saved.end());
     std::size_t count=all.size();
@@ -69,6 +89,16 @@ void read_prior(Connection& db, Plan& p) {
                 p.problem="legacy_writer_active";
             auto receipt=row.json(0,"receipt");
             if (!receipt.is_null()) {
+                if (receipt.contains("prior_receipts")) {
+                    const auto& history=receipt.at("prior_receipts");
+                    if (!history.is_array() || history.size()>2)
+                        throw std::invalid_argument("invalid legacy history");
+                    for (const auto& past:history) {
+                        if (past.contains("prior_receipts"))
+                            throw std::invalid_argument("nested legacy history");
+                        retain(p,past);
+                    }
+                }
                 retain(p,receipt);
                 if (std::to_string(receipt.at("expected").get<int>())!=row.get(0,"expected") ||
                     std::to_string(receipt.at("saved").get<int>())!=row.get(0,"saved"))
@@ -84,16 +114,37 @@ void read_prior(Connection& db, Plan& p) {
         }
     }
     if (has(db,"jkc_archive_revision")) {
-        auto latest=db.exec("SELECT revision,receipt FROM jkc_archive_revision "
-                            "WHERE trade_date=$1 ORDER BY revision DESC LIMIT 1",day);
-        if (!latest.empty()) {
-            p.revision=std::stoi(latest.get(0,"revision"))+1;
-            p.previous=latest.json(0,"receipt");
-            if (p.previous.at("expected")!=0) retain(p,p.previous);
-            if (p.previous.contains("protected_codes")) {
-                auto protected_set=codes(p.previous.at("protected_codes"));
-                p.previous_saved.insert(protected_set.begin(),protected_set.end());
+        // Failed revisions carry protected_codes but old versions did not
+        // distinguish prices from zeros there. Replay this day only, using
+        // bounded pages of the (trade_date, revision) primary key.
+        for (;;) {
+            auto rows=db.exec(R"SQL(
+                SELECT revision,receipt,batch_id,state,expected,price_saved,saved,evidence_hash
+                FROM jkc_archive_revision WHERE trade_date=$1 AND revision>=$2::int
+                ORDER BY revision LIMIT 4
+            )SQL",{p.day,std::to_string(p.revision)});
+            for (std::size_t i=0;i<rows.size();++i) {
+                const auto receipt=rows.json(i,"receipt");
+                const bool failed=rows.get(i,"state")=="failed";
+                if (p.revision==std::numeric_limits<int>::max() ||
+                    rows.get(i,"revision")!=std::to_string(p.revision) ||
+                    receipt.at("trade_date")!=p.day || receipt.at("batch_id")!=rows.get(i,"batch_id") ||
+                    receipt.at("fingerprint")!=rows.get(i,"evidence_hash") ||
+                    receipt.at("state")!=rows.get(i,"state") || receipt.at("verified")!=(!failed) ||
+                    (failed && rows.get(i,"saved")!="0"))
+                    throw std::invalid_argument("inconsistent archive history");
+                for (auto field:{"revision","expected","price_saved","saved"})
+                    if (receipt.at(field).dump()!=rows.get(i,field))
+                        throw std::invalid_argument("inconsistent revision counts");
+                if (receipt.at("expected")!=0) retain(p,receipt);
+                if (receipt.contains("protected_codes")) {
+                    const auto protected_set=codes(receipt.at("protected_codes"));
+                    p.previous_saved.insert(protected_set.begin(),protected_set.end());
+                }
+                p.history_hash=sha256(p.history_hash+receipt.dump());
+                ++p.revision;
             }
+            if (rows.size()<4) break;
         }
     }
 }
@@ -346,10 +397,15 @@ Plan load_plan(Connection& db, const Json& batch) {
     if (p.expected.empty()) p.problem="empty_roster";
     else if (p.prices.size()*100<p.expected.size()*95) p.problem="price_coverage";
     for (const auto& code:p.previous_saved)
-        if (p.missing.contains(code)) p.problem="prior_record_lost";
+        if (!p.prices.contains(code) && !p.zeros.contains(code)) p.problem="prior_record_lost";
+    for (const auto& code:p.previous_prices)
+        if (p.zeros.contains(code)) {
+            p.problem="prior_price_lost";
+            p.reasons[code]=p.problem;
+        }
     check_declarations(batch,p);
     p.fingerprint=sha256(Json::array({p.day,p.batch,p.revision,p.records,p.origin,p.proof,p.reasons,p.excluded,
-                                     p.legacy,p.reviewed,p.previous.value("fingerprint",""),p.close}).dump());
+                                     p.legacy,p.reviewed,p.history_hash,p.close}).dump());
     return p;
 }
 
