@@ -169,6 +169,39 @@ class PublicHTTP(unittest.TestCase):
 
 
 class Recovery(unittest.TestCase):
+    def test_publication_requires_the_current_successful_attempt(self):
+        with local_market() as api:
+            db = api.box
+            accepted_close(db)
+            attacks = [
+                "DELETE FROM jkc_ingest_cutover",
+                "UPDATE jkc_ingest_cutover SET packet_sha256=repeat('d',64)",
+                "UPDATE jkc_ingest_cutover SET imported_at=expires_at",
+                "UPDATE jkc_ingest_job SET attempt=2",
+                "UPDATE jkc_ingest_job SET state='retained'",
+                "UPDATE jkc_ingest_attempt SET state='failed'",
+                "UPDATE jkc_ingest_attempt SET finished_at=NULL",
+                "UPDATE jkc_ingest_attempt SET result='{}'",
+                "UPDATE jkc_ingest_quote SET published_at=generated_at-interval '1s'",
+                "UPDATE jkc_ingest_job SET result=result-'writer_epoch'; "
+                "UPDATE jkc_ingest_attempt SET result=result-'writer_epoch'",
+            ]
+            for mutation in attacks:
+                with self.subTest(mutation=mutation):
+                    response = db.sql("BEGIN; " + mutation + "; "
+                                      "SELECT count(*) FROM public.jkc_market_release; ROLLBACK;")
+                    self.assertEqual(response, "0")
+            db.sql("DELETE FROM jkc_ingest_cutover")
+            for path in (list_path("lof"), ROOT+"/160009", ROOT+"/batch?codes=160009"):
+                document = api.request(path).json()
+                self.assertIsNone(document["meta"]["batch_id"])
+                self.assertIsNone(document["meta"]["source_time"])
+                data = document["data"]
+                row = data if isinstance(data, dict) else next(r for r in data if r["code"] == "160009")
+                self.assertTrue(row["is_stale"])
+                self.assertIsNone(row["price_time"])
+                self.assertIsNone(row["premium_rate"])
+
     def test_unready_then_quote_then_loss_and_recovery(self):
         with local_market(with_data=False) as api:
             db=api.box

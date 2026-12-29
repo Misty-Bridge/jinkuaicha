@@ -20,8 +20,16 @@ struct Stream {
     std::map<std::string,Json> previous;
     explicit Stream(std::shared_ptr<std::atomic<int>> counter) : active(std::move(counter)) {}
     ~Stream() { --*active; }
-    std::string frame(const Board& board) {
+    std::string frame(const PublicMarket& market) {
+        std::string encoded;
+        market->respond([&](const std::shared_ptr<const Board>& board) {
+            encoded=render(*board);
+        });
+        return encoded;
+    }
+    std::string render(const Board& board) {
         Json changes=Json::array();
+        std::map<std::string,Json> next;
         for (const auto& [code,item]:board.funds) {
             const auto& row=item.data;
             const auto& time=field(row,"price_time");
@@ -33,15 +41,17 @@ struct Stream {
             for (auto k:{"realtime_price","change_pct","volume","turnover_rate","batch_id",
                          "suspension_status","is_suspended","price_date","price_time","amount"})
                 current[k]=field(row,k);
+            next.emplace(code,current);
             if (found!=previous.end() && current==found->second) continue;
-            previous[code]=current;
             changes.push_back({{"code",code},{"fields",std::move(current)}});
         }
         Json event={{"type",changes.empty()?"heartbeat":"realtime"},{"ts",utc_now()},
                     {"latest_trading_date",board.meta.at("latest_trading_date")},
                     {"source_time",board.meta.at("source_time")}};
         if (!changes.empty()) event["changes"]=std::move(changes);
-        return "retry: 15000\ndata: "+event.dump()+"\n\n";
+        auto body="retry: 15000\ndata: "+event.dump()+"\n\n";
+        if (board.current()) previous=std::move(next);
+        return body;
     }
 };
 }
@@ -57,14 +67,15 @@ void register_stream(Server& server,const PublicMarket& market) {
             throw Error(503,"行情流已满，请稍后重试");
         }
         auto stream=std::make_shared<Stream>(active);
-        const auto first=stream->frame(*market->snapshot());
+        // Check availability before sending headers, but select the generation
+        // when the sink is ready. No buffered first frame can cross the bell.
+        (void)market->snapshot();
         res.set_header("X-Accel-Buffering","no");
         res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-            [market,stream,first,closed=req.is_connection_closed,frames=0]
-            (std::size_t offset,httplib::DataSink& sink) mutable {
+            [market,stream,closed=req.is_connection_closed,frames=0]
+            (std::size_t,httplib::DataSink& sink) mutable {
                 if (frames>=20 || stopping()) { sink.done(); return true; }
-                if (offset==0) { ++frames; return sink.write(first.data(),first.size()); }
-                for (int i=0;i<120;++i) {
+                for (int i=0;frames && i<120;++i) {
                     if (stopping() || closed() || !sink.is_writable()) {
                         sink.done();
                         return true;
@@ -72,7 +83,7 @@ void register_stream(Server& server,const PublicMarket& market) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 }
                 try {
-                    auto event=stream->frame(*market->snapshot());
+                    auto event=stream->frame(market);
                     ++frames;
                     return sink.write(event.data(),event.size());
                 } catch (...) {

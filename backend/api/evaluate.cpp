@@ -180,6 +180,7 @@ void evaluate_at(const Features& f,const std::string& stamp,const Board* live) {
             }
         }
         cursor=page.get(page.size()-1,"id");
+        if (live && !live->current()) return;
         tx.commit();
         f->detector->recorded+=recorded;
         if (page.size()<50 || cursor==upper) break;

@@ -221,7 +221,8 @@ void register_health(Server& server,Pool* market,Pool* identity,Pool* modules) {
         if (market) {
             auto db=market->acquire();
             auto state=db.exec(R"SQL(
-                SELECT (SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND trade_date<=current_date) AS day,
+                SELECT (SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND
+                    trade_date<=current_date-CASE WHEN localtime<time '09:30' THEN 1 ELSE 0 END) AS day,
                     EXISTS(SELECT 1 FROM fund_category c JOIN fund_info i USING(code)
                            WHERE c.category IN ('LOF','ETF') AND btrim(i.name)<>'') AS roster,
                     EXISTS(SELECT 1 FROM fund_daily d WHERE trade_date<=current_date AND

@@ -4,6 +4,7 @@ from contextlib import closing,contextmanager
 import http.client
 import unittest
 from fixtures import TUE
+from release_fixture import CLOSE_BATCH
 from market_http import HOST,ROOT,ORIGINS,accepted_close,local_market
 from public_contract import decode,instant
 
@@ -55,7 +56,7 @@ class EventStream(unittest.TestCase):
                 self.assertNotIn("160012",changes)
                 self.assertEqual(len(changes),len(event["changes"]))
                 for row in changes.values():
-                    self.assertEqual(row["batch_id"],"qa-close")
+                    self.assertEqual(row["batch_id"],CLOSE_BATCH)
                     self.assertEqual(row["price_date"],TUE)
                     self.assertEqual(str(instant(row["price_time"]).date()),TUE)
                     self.assertGreater(row["volume"],0)

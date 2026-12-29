@@ -1,5 +1,6 @@
 #pragma once
 #include "service.hpp"
+#include <chrono>
 #include <map>
 
 namespace jkc::api {
@@ -21,6 +22,7 @@ struct Board {
     std::map<std::string,Fund> funds;
     Json meta;
     const Fund& find(const std::string& code) const;
+    bool current() const noexcept;
 };
 
 // Only public, identity-independent values are cached. Searches, permission
@@ -31,7 +33,17 @@ class Market {
     std::shared_ptr<const Board> board_;
     std::chrono::steady_clock::time_point expires_{};
 public:
-    explicit Market(Pool& pool):pool_(pool){}
+    explicit Market(Pool& pool);
+    // Retry a read if a clock boundary passed while selecting or encoding
+    // rows. Never publish the completed response from the previous window.
+    template<class Render> void respond(Render render) {
+        for (int i=0;i<2;++i) {
+            const auto board=snapshot();
+            render(board);
+            if (board->current()) return;
+        }
+        throw Error(503,"行情时段已切换，请重试");
+    }
     std::shared_ptr<const Board> snapshot();
     void invalidate();
     Pool& pool() const { return pool_; }
@@ -45,7 +57,8 @@ Json rounded(double value,int precision=4);
 Json premium(const Json& price,const Json& nav);
 bool stored_price(const Json& row);
 long long clock_us(std::string_view stamp,std::string_view day);
-Json chart(Pool&,const std::string& code,int days);
+const std::string& release_pin();
+Json chart(Pool&,const std::string& code,int days,const std::string& day);
 Json holdings(Pool&,const std::string& code);
 Json profit(const Request&,const Json& fund);
 Json estimate(Pool&,const Json& fund);

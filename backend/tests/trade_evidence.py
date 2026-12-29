@@ -139,7 +139,7 @@ def archive_projection(executable, *, closing=False, gate=False):
         roster = symbols + controls
         seed(db, TUE, n=len(roster), zero_count=0, witnessed=0, ordered_codes=roster)
         if closing:
-            closing_inputs(db, roster)
+            closing_inputs(db, roster, served=False)
         else:
             install_bars(db, TUE)
         packet = db.home / "daily-bars.json"
@@ -219,9 +219,10 @@ QUOTES = {
 SYMBOLS = [str(160210 + i) for i in range(len(QUOTES))]
 
 
-def closing_inputs(db, universe):
+def closing_inputs(db, universe, *, served):
     idle = SYMBOLS[list(QUOTES).index("unpriced_zero")]
-    snap = bundle(TUE, universe, [idle], "q1")
+    from release_fixture import CLOSE_BATCH, release_close
+    snap = bundle(TUE, universe, [idle], CLOSE_BATCH if served else "q1")
     snap["meta"]["tradable_active"] = len(universe) - 1
     sql = ["BEGIN;"]
     for code, (label, (_, fields)) in zip(SYMBOLS, QUOTES.items()):
@@ -236,17 +237,21 @@ def closing_inputs(db, universe):
             attrs = "close=NULL,volume=NULL,amount=NULL,data_source=NULL"
         sql.append(f"""UPDATE fund_daily SET nav=1,nav_date=trade_date,nav_type='confirmed',
             suspension_status='trading',{attrs} WHERE code='{code}' AND trade_date='{TUE}';""")
-    sql.append(f"""DELETE FROM jkc_ingest_quote WHERE day='{TUE}';
-        INSERT INTO jkc_ingest_quote(day,phase,batch_id,generated_at,quotes,meta)
-        VALUES ('{TUE}','closing','q1','{TUE}T15:05:04+08:00',
-        {sql_json(snap["quotes"])},{sql_json(snap["meta"])}); COMMIT;""")
-    db.sql("\n".join(sql))
+    db.sql("\n".join([*sql, "COMMIT;"]))
+    if served:
+        release_close(db, snap)
+    else:
+        # The independent archive CLI also works on older schemas with no reader role.
+        db.sql(f"""BEGIN; DELETE FROM jkc_ingest_quote WHERE day='{TUE}';
+            INSERT INTO jkc_ingest_quote(day,phase,batch_id,generated_at,quotes,meta)
+            VALUES ('{TUE}','closing','q1','{TUE}T15:05:04+08:00',
+            {sql_json(snap["quotes"])},{sql_json(snap["meta"])}); COMMIT;""")
 
 
 def closing_projections():
     from market_http import ETF, LOF
     with local_market(port=28107, worker_tables=True) as api:
-        closing_inputs(api.box, LOF + ETF)
+        closing_inputs(api.box, LOF + ETF, served=True)
         board = {r["code"]: r for r in get(api, list_path("lof"))}
         batch = {r["code"]: r for r in get(api, ROOT + "/batch?codes=" + ",".join(SYMBOLS))}
         seen = {}

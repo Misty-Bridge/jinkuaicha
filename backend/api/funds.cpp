@@ -47,68 +47,69 @@ void list(const PublicMarket& market,Pool* identity,const Request& req,Response&
         {"amount",number(req,"amount_min"),number(req,"amount_max")},
         {"turnover_rate",number(req,"turnover_min"),{}}
     }};
-    const auto board=market->snapshot();
-    std::vector<const Fund*> result;
-    result.reserve(board->funds.size());
-    int positive_count=0,negative_count=0,flat=0;
-    double sum=0;
-    for (const auto& [code,fund]:board->funds) {
-        if ((mode=="etf" && !fund.etf) || (mode=="lof" && !fund.lof)) continue;
-        if (subset && !subset->contains(code)) continue;
-        const auto& row=fund.data;
-        if ((!show_missing && row.at("premium_rate").is_null()) ||
-            (!show_suspended && row.at("is_suspended")==true) ||
-            (!show_unpurchasable && row.at("can_purchase")==false)) continue;
-        if (!search.empty() && code.find(search)==std::string::npos &&
-            row.at("name").get_ref<const std::string&>().find(search)==std::string::npos) continue;
-        if (!type.empty() && row.at("fund_type")!=type) continue;
-        const auto& rate=row.at("premium_rate");
-        if (ranking && (rate.is_null() || row.at("is_suspended")==true || row.at("can_purchase")==false)) continue;
-        const bool skip=std::any_of(ranges.begin(),ranges.end(),[&](const Range& r){
-            const auto& v=row.at(r.key);
-            return (r.low && (!finite_number(v) || v<*r.low)) ||
-                   (r.high && (!finite_number(v) || v>*r.high));
-        });
-        if (skip) continue;
-        if (finite_number(rate)) {
-            sum+=rate.get<double>();
-            if (rate>0) ++positive_count;
-            else if (rate<0) ++negative_count;
-            else ++flat;
+    market->respond([&](const std::shared_ptr<const Board>& board) {
+        std::vector<const Fund*> result;
+        result.reserve(board->funds.size());
+        int positive_count=0,negative_count=0,flat=0;
+        double sum=0;
+        for (const auto& [code,fund]:board->funds) {
+            if ((mode=="etf" && !fund.etf) || (mode=="lof" && !fund.lof)) continue;
+            if (subset && !subset->contains(code)) continue;
+            const auto& row=fund.data;
+            if ((!show_missing && row.at("premium_rate").is_null()) ||
+                (!show_suspended && row.at("is_suspended")==true) ||
+                (!show_unpurchasable && row.at("can_purchase")==false)) continue;
+            if (!search.empty() && code.find(search)==std::string::npos &&
+                row.at("name").get_ref<const std::string&>().find(search)==std::string::npos) continue;
+            if (!type.empty() && row.at("fund_type")!=type) continue;
+            const auto& rate=row.at("premium_rate");
+            if (ranking && (rate.is_null() || row.at("is_suspended")==true || row.at("can_purchase")==false)) continue;
+            const bool skip=std::any_of(ranges.begin(),ranges.end(),[&](const Range& r){
+                const auto& v=row.at(r.key);
+                return (r.low && (!finite_number(v) || v<*r.low)) ||
+                       (r.high && (!finite_number(v) || v>*r.high));
+            });
+            if (skip) continue;
+            if (finite_number(rate)) {
+                sum+=rate.get<double>();
+                if (rate>0) ++positive_count;
+                else if (rate<0) ++negative_count;
+                else ++flat;
+            }
+            result.push_back(&fund);
         }
-        result.push_back(&fund);
-    }
-    // Codes are ascending before stable_sort. Ties and unknown values are deterministic.
-    std::stable_sort(result.begin(),result.end(),[&](const Fund* a,const Fund* b) {
-        const auto& x=a->data.at(sort);
-        const auto& y=b->data.at(sort);
-        if (x.is_null() || y.is_null()) return !x.is_null() && y.is_null();
-        return order=="asc"?x<y:x>y;
+        // Codes are ascending before stable_sort. Ties and unknown values are deterministic.
+        std::stable_sort(result.begin(),result.end(),[&](const Fund* a,const Fund* b) {
+            const auto& x=a->data.at(sort);
+            const auto& y=b->data.at(sort);
+            if (x.is_null() || y.is_null()) return !x.is_null() && y.is_null();
+            return order=="asc"?x<y:x>y;
+        });
+        Json meta=board->meta;
+        meta.update({{"page",page},{"size",size},{"total",result.size()},
+            {"total_pages",(result.size()+size-1)/size},
+            {"summary",{{"premium_count",positive_count},{"discount_count",negative_count},{"flat_count",flat}}}});
+        const auto count=positive_count+negative_count+flat;
+        meta["kpi"]=meta["summary"];
+        meta["kpi"]["avg_premium_rate"]=count?rounded(sum/count):Json(nullptr);
+        const auto first=static_cast<std::size_t>(page-1)*size;
+        const auto last=std::min(result.size(),first+size);
+        std::string body;
+        if (first<last) body.reserve((last-first)*1500);
+        body=R"({"code":0,"message":"ok","data":[)";
+        for (auto i=first;i<last;++i) {
+            if (i!=first) body.push_back(',');
+            if (mode=="etf" && result[i]->lof) {
+                auto row=result[i]->data;
+                row["category"]="ETF";
+                body+=row.dump();
+            } else body+=result[i]->encoded;
+        }
+        body+=R"(],"meta":)";
+        body+=meta.dump();
+        body.push_back('}');
+        res.set_content(std::move(body),"application/json; charset=utf-8");
     });
-    Json meta=board->meta;
-    meta.update({{"page",page},{"size",size},{"total",result.size()},
-        {"total_pages",(result.size()+size-1)/size},
-        {"summary",{{"premium_count",positive_count},{"discount_count",negative_count},{"flat_count",flat}}}});
-    const auto count=positive_count+negative_count+flat;
-    meta["kpi"]=meta["summary"];
-    meta["kpi"]["avg_premium_rate"]=count?rounded(sum/count):Json(nullptr);
-    const auto first=static_cast<std::size_t>(page-1)*size;
-    const auto last=std::min(result.size(),first+size);
-    std::string body;
-    if (first<last) body.reserve((last-first)*1500);
-    body=R"({"code":0,"message":"ok","data":[)";
-    for (auto i=first;i<last;++i) {
-        if (i!=first) body.push_back(',');
-        if (mode=="etf" && result[i]->lof) {
-            auto row=result[i]->data;
-            row["category"]="ETF";
-            body+=row.dump();
-        } else body+=result[i]->encoded;
-    }
-    body+=R"(],"meta":)";
-    body+=meta.dump();
-    body.push_back('}');
-    res.set_content(std::move(body),"application/json; charset=utf-8");
 }
 }
 
@@ -146,40 +147,42 @@ void register_funds(Server& server,const PublicMarket& market,Pool* identity) {
     });
     server.Get("/api/v1/funds/batch",[market](const Request& req,Response& res) {
         const auto codes=parse_codes(query(req,"codes",{},1024));
-        auto board=market->snapshot();
-        Json rows=Json::array();
-        for (const auto& code:codes) {
-            auto found=board->funds.find(code);
-            if (found!=board->funds.end()) rows.push_back(found->second.data);
-        }
-        auto meta=board->meta;
-        meta["total"]=rows.size();
-        ok(res,rows,meta);
+        market->respond([&](const std::shared_ptr<const Board>& board) {
+            Json rows=Json::array();
+            for (const auto& code:codes) {
+                auto found=board->funds.find(code);
+                if (found!=board->funds.end()) rows.push_back(found->second.data);
+            }
+            auto meta=board->meta;
+            meta["total"]=rows.size();
+            ok(res,rows,meta);
+        });
     });
     server.Get(R"(/api/v1/funds/([0-9]{6}))",[market](const Request& req,Response& res){
-        const auto board=market->snapshot();
-        const auto code=req.matches[1].str();
-        auto data=board->find(code).data;
-        auto db=market->pool().acquire();
-        auto extra=db.exec("SELECT holdings,quarter FROM fund_holdings WHERE code=$1 AND report_date<=current_date",{code});
-        if (!extra.empty()) {
-            const auto items=extra.json(0,"holdings");
-            if (!items.is_array() || items.size()>2000) throw Error(503,"持仓数据不完整");
-            data["holdings"]=Json::array();
-            for (const auto& entry:items) {
-                const auto& key=field(entry,"code");
-                if (!key.is_string() || key.get_ref<const std::string&>().size()>12) continue;
-                Json item={{"code",key},{"name",field(entry,"name").is_string()?field(entry,"name"):Json(nullptr)}};
-                for (auto name:{"weight","pct","ratio","shares","market_value"})
-                    if (finite_number(field(entry,name))) item[name]=entry.at(name);
-                data.at("holdings").push_back(std::move(item));
+        market->respond([&](const std::shared_ptr<const Board>& board) {
+            const auto code=req.matches[1].str();
+            auto data=board->find(code).data;
+            auto db=market->pool().acquire();
+            auto extra=db.exec("SELECT holdings,quarter FROM fund_holdings WHERE code=$1 AND report_date<=current_date",{code});
+            if (!extra.empty()) {
+                const auto items=extra.json(0,"holdings");
+                if (!items.is_array() || items.size()>2000) throw Error(503,"持仓数据不完整");
+                data["holdings"]=Json::array();
+                for (const auto& entry:items) {
+                    const auto& key=field(entry,"code");
+                    if (!key.is_string() || key.get_ref<const std::string&>().size()>12) continue;
+                    Json item={{"code",key},{"name",field(entry,"name").is_string()?field(entry,"name"):Json(nullptr)}};
+                    for (auto name:{"weight","pct","ratio","shares","market_value"})
+                        if (finite_number(field(entry,name))) item[name]=entry.at(name);
+                    data.at("holdings").push_back(std::move(item));
+                }
+                if (auto quarter=extra.maybe(0,"quarter")) data["holding_quarter"]=*quarter;
             }
-            if (auto quarter=extra.maybe(0,"quarter")) data["holding_quarter"]=*quarter;
-        }
-        auto meta=board->meta;
-        meta["total"]=1;
-        data["meta"]=meta;
-        ok(res,data,meta);
+            auto meta=board->meta;
+            meta["total"]=1;
+            data["meta"]=meta;
+            ok(res,data,meta);
+        });
     });
 }
 } // namespace jkc::api

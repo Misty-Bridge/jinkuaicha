@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <cstdlib>
 
 namespace jkc::api {
 const Json& field(const Json& row,const char* key) {
@@ -71,25 +72,34 @@ long long clock_us(std::string_view t,std::string_view day) {
     }
     return value;
 }
+const std::string& release_pin() {
+    static const auto pin=[] {
+        const char* raw=std::getenv("JKC_MARKET_CUTOVER_SHA256");
+        if (!raw) return std::string{};
+        std::string value(raw);
+        if (value.size()!=64 || value.find_first_not_of("0123456789abcdef")!=std::string::npos)
+            throw std::invalid_argument("invalid market release pin");
+        return value;
+    }();
+    return pin;
+}
+Market::Market(Pool& pool):pool_(pool) { (void)release_pin(); }
+
 namespace {
-// A validated generation can be reused only inside the same clock window.
-// Check DB visibility even when no new trading day has started. Caches never
-// hide a database outage past their two-second read interval.
-Visibility visibility(const Result& clock,const std::string& now,const std::string& day) {
+// Snapshot times and calendar decisions share the same PG transaction.
+// Before the bell today's wall date and the last priced day normally differ.
+// Cap even on holidays or a replica without a reusable MVCC visibility token.
+Visibility visibility(const Result& clock,const std::string& now) {
     Visibility result;
     result.date=now.substr(0,10);
     result.since=clock_us(now,result.date);
-    result.created=std::chrono::steady_clock::now();
-    if (result.since<0 || !clock.maybe(0,"visible")) return result;
-    result.token=clock.get(0,"visible");
-    result.before=86400*second;
-    if (result.date==day) {
-        for (auto boundary:{34200,41400,46800,54000})
-            if (result.since<boundary*second) {
-                result.before=boundary*second;
-                break;
-            }
-    }
+    if (result.since<0) throw Error(503,"行情时间不可用");
+    if (auto token=clock.maybe(0,"visible")) result.token=*token;
+    for (auto boundary:{33900,34200,41400,43200,46800,54000,54600,57600,58200,86400})
+        if (result.since<boundary*second) {
+            result.before=boundary*second;
+            break;
+        }
     return result;
 }
 bool reusable(const Board& board,const Visibility& current,const std::string& day) {
@@ -109,18 +119,18 @@ Quotes accepted(Connection& db,const std::string& day,const std::string& now,Vis
     const auto today=now.substr(0,10);
     const auto time=clock_us(now,today);
     const bool live=day==today && time>=34200*second && time<54000*second;
-    if (db.exec("SELECT to_regclass('jkc_ingest_quote') IS NOT NULL AS present").get(0,"present")!="t")
-        return {};
-    auto batch=db.exec("SELECT quotes,meta,batch_id,generated_at<=current_timestamp AS published "
-                       "FROM jkc_ingest_quote WHERE day=$1 AND phase=$2",
-                       {day,live?"intraday":"closing"});
-    if (batch.empty()) return {};
-    if (batch.get(0,"published")!="t") {cache.before=0;return {};}
+    auto batch=db.exec(R"SQL(
+        SELECT payload AS quotes,meta,batch_id,
+               to_char(generated_at,'YYYY-MM-DD"T"HH24:MI:SS.US"+08:00"') AS row_time
+        FROM public.jkc_market_release
+        WHERE day=$1 AND phase=$2 AND ($3::text='' OR packet_sha256=$3)
+    )SQL",{day,live?"intraday":"closing",release_pin()});
+    if (batch.size()!=1) return {};
     auto rows=batch.json(0,"quotes");
     const auto meta=batch.json(0,"meta");
     const auto stamp=clock_us(text(meta,"generated_at"),day);
     const auto id=batch.get(0,"batch_id");
-    if (stamp<0 || (today==day && stamp>time) || id.empty() || text(meta,"batch_id")!=id ||
+    if (stamp<0 || stamp!=clock_us(batch.get(0,"row_time"),day) || (today==day && stamp>time) || id.empty() || text(meta,"batch_id")!=id ||
         text(meta,"phase")!=(live?"intraday":"closing") || text(meta,"trade_date")!=day ||
         field(meta,"count")!=rows.size() || !rows.is_object() || rows.empty() || rows.size()>10000)
         return {};
@@ -139,7 +149,7 @@ Quotes accepted(Connection& db,const std::string& day,const std::string& now,Vis
         if (live) {
             if (!((ts>=33900*second && ts<=41400*second) ||
                   (ts>=46800*second && ts<54000*second)) || anchor-ts>360*second) continue;
-            if (anchor==time) cache.before=std::min(cache.before,ts+360*second+1);
+            if (time<41400*second || time>=46800*second) cache.before=std::min(cache.before,ts+360*second+1);
         } else if (ts<54000*second || ts>54600*second) continue;
         // One bad instrument cannot invalidate its batch peers or advance
         // the batch's last usable source time.
@@ -286,24 +296,23 @@ void normalize(Json& row,const Quotes& quotes,const std::string& day) {
 void overlay_estimates(Connection& db,Board& snapshot,const std::string& day,const std::string& now) {
     // The accepted cohort is atomic. Only expose public aggregate columns on
     // boards; holding-level detail remains a bounded, single-code lookup.
-    if (db.exec("SELECT coalesce(has_any_column_privilege(to_regclass('jkc_ingest_estimate'),'SELECT'),false) AS allowed")
-            .get(0,"allowed")!="t") return;
+    if (day!=now.substr(0,10)) return;
     auto batch=db.exec(R"SQL(
-        SELECT batch_id,meta,generated_at<=current_timestamp AS published,
+        SELECT batch_id,meta,
           to_char(generated_at,'YYYY-MM-DD"T"HH24:MI:SS.US"+08:00"') AS row_time,
           (SELECT jsonb_object_agg(code,jsonb_build_object(
              'nav',v->'nav','nav_date',v->'nav_date','est_nav',v->'est_nav',
              'est_change_pct',v->'est_change_pct','coverage',v->'coverage','quality',v->'quality',
              'latest_source_at',v->'latest_source_at','earliest_source_at',v->'earliest_source_at',
-             'generated_at',v->'generated_at')) FROM jsonb_each(data) AS e(code,v)) AS items
-        FROM jkc_ingest_estimate WHERE day=$1
-    )SQL",{day});
-    if (batch.empty()) return;
-    if (batch.get(0,"published")!="t") {snapshot.visibility.before=0;return;}
+             'generated_at',v->'generated_at')) FROM jsonb_each(payload) AS e(code,v)) AS items
+        FROM public.jkc_market_release WHERE day=$1 AND phase='estimate'
+          AND ($2::text='' OR packet_sha256=$2)
+    )SQL",{day,release_pin()});
+    if (batch.size()!=1) return;
     const auto meta=batch.json(0,"meta"),items=batch.json(0,"items");
     const auto stamp=text(meta,"generated_at");
     auto generated=clock_us(stamp,day);
-    const auto time=day==now.substr(0,10)?clock_us(now,day):86400*second;
+    const auto time=clock_us(now,day);
     if (field(meta,"all_confirmed")!=false || text(meta,"trade_date")!=day ||
         text(meta,"source_version")!="holdings-qt-v1" || text(meta,"unit")!="CNY/percent" ||
         text(meta,"batch_id")!=batch.get(0,"batch_id") || !items.is_object() ||
@@ -311,7 +320,8 @@ void overlay_estimates(Connection& db,Board& snapshot,const std::string& day,con
         generated!=clock_us(batch.get(0,"row_time"),day)) return;
     const auto anchor=time>=54000*second?54000*second:time>=41400*second && time<46800*second?
         41400*second:time;
-    if (generated<anchor-360*second || (time>=46800*second && generated<46800*second)) return;
+    if (generated<anchor-360*second || (time>=46800*second && generated<46800*second) ||
+        (time>=54000*second && generated<54000*second)) return;
     for (const auto& [code,e]:items.items()) {
         auto it=snapshot.funds.find(code);
         if (it==snapshot.funds.end()) continue;
@@ -326,9 +336,16 @@ void overlay_estimates(Connection& db,Board& snapshot,const std::string& day,con
             !finite_number(field(e,"est_change_pct")) ||
             (field(e,"est_nav")==field(e,"nav") && field(e,"est_change_pct")==0) ||
             first<33900*second || last<first || last>generated+30*second ||
-            first<anchor-360*second || last>58200*second) continue;
-        if (anchor==time) snapshot.visibility.before=std::min(
-            snapshot.visibility.before,std::min(first,generated)+360*second+1);
+            first<anchor-360*second || last>58200*second ||
+            (time>=46800*second && first<46800*second) ||
+            (time>=54000*second && first<54000*second)) continue;
+        if (last>time) {
+            snapshot.visibility.before=std::min(snapshot.visibility.before,last);
+            continue;
+        }
+        if (time<41400*second || (time>=46800*second && time<54000*second))
+            snapshot.visibility.before=std::min(snapshot.visibility.before,
+                                                 std::min(first,generated)+360*second+1);
         r["est_batch_id"]=meta.at("batch_id");
         r["est_nav"]=e.at("est_nav");
         r["est_change_pct"]=e.at("est_change_pct");
@@ -357,6 +374,11 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
                 pg_postmaster_start_time()::text || '/' || pg_current_snapshot()::text
             END AS visible,
             EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class c
+                WHERE c.oid=to_regclass('public.jkc_market_release') AND c.relkind='v'
+                  AND has_table_privilege(c.oid,'SELECT')
+            ) AS releases,
+            EXISTS (
                 SELECT 1 FROM pg_catalog.pg_index i
                 JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
                 JOIN pg_catalog.pg_am m ON m.oid=c.relam
@@ -369,14 +391,15 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
     )SQL");
     if (!clock.maybe(0,"day")) throw Error(503,"交易日历未就绪");
     const auto day=clock.get(0,"day"), now=clock.get(0,"stamp");
-    auto revision=visibility(clock,now,day);
+    auto revision=visibility(clock,now);
     revision.created=started;
     if (previous && reusable(*previous,revision,day)) {
         cap_expiry(expiry,previous->visibility,revision);
         tx.commit();
         return previous;
     }
-    auto quotes=accepted(db,day,now,revision);
+    const bool releases=clock.get(0,"releases")=="t";
+    auto quotes=releases?accepted(db,day,now,revision):Quotes{};
     // The recent slice bounds routine reads. Keep the keyed path on older
     // schemas that cannot seek by day. Costs for unexecuted lateral fallbacks
     // can trigger expensive JIT compilation, especially on a cold process.
@@ -395,7 +418,7 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
         snapshot->funds.emplace(std::move(code),
             Fund{std::move(row),std::move(encoded),rows.get(i,"lof")=="t",rows.get(i,"etf")=="t"});
     }
-    overlay_estimates(db,*snapshot,day,now);
+    if (releases) overlay_estimates(db,*snapshot,day,now);
     cap_expiry(expiry,snapshot->visibility,snapshot->visibility);
     tx.commit();
     const bool realtime=used && quotes.realtime;
@@ -406,15 +429,28 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
 }
 }
 
+bool Board::current() const noexcept {
+    // The monotonic start was sampled before BEGIN. Time in PostgreSQL,
+    // encoding or the refresh queue counts against the same hard deadline.
+    return std::chrono::steady_clock::now() < visibility.created+
+        std::chrono::microseconds(visibility.before-visibility.since);
+}
 std::shared_ptr<const Board> Market::snapshot() {
     std::lock_guard guard(mutex_);
-    const auto now=std::chrono::steady_clock::now();
-    if (!board_ || now>=expires_) {
+    for (int i=0;i<3;++i) {
+        const auto now=std::chrono::steady_clock::now();
+        if (board_ && now<expires_ && board_->current()) return board_;
         auto expiry=now+std::chrono::seconds(2);
-        board_=load(pool_,board_,expiry);
+        auto candidate=load(pool_,board_,expiry);
+        if (!candidate->current()) {
+            board_.reset();
+            continue;
+        }
+        board_=std::move(candidate);
         expires_=expiry;
+        return board_;
     }
-    return board_;
+    throw Error(503,"行情时段已切换，请重试");
 }
 void Market::invalidate() {
     std::lock_guard guard(mutex_);

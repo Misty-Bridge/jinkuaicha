@@ -33,16 +33,10 @@ SELECT count(*)=1 AND bool_and(NOT rolsuper AND NOT rolcreaterole AND NOT rolcre
                  float_share,total_share,turnover_rate,change_pct,suspension_status)
         ON public.fund_daily TO :"target_role";
     GRANT SELECT(trade_date,is_trading) ON public.trade_calendar TO :"target_role";
-    SELECT to_regclass('public.jkc_ingest_quote') IS NOT NULL AS quotes,
-           to_regclass('public.jkc_ingest_estimate') IS NOT NULL AS estimates,
+    SELECT to_regclass('public.jkc_market_release') IS NOT NULL AS releases,
            to_regclass('public.jkc_ingest_job') IS NOT NULL AS jobs \gset
-    \if :quotes
-        GRANT SELECT(day,phase,batch_id,generated_at,quotes,meta)
-            ON public.jkc_ingest_quote TO :"target_role";
-    \endif
-    \if :estimates
-        GRANT SELECT(day,batch_id,generated_at,data,meta)
-            ON public.jkc_ingest_estimate TO :"target_role";
+    \if :releases
+        GRANT SELECT ON public.jkc_market_release TO :"target_role";
     \endif
     \if :public_api
         GRANT SELECT(fetch_batch_id) ON public.fund_daily TO :"target_role";

@@ -100,14 +100,14 @@ Json holdings(Pool& pool,const std::string& code) {
     return result;
 }
 
-Json chart(Pool& pool,const std::string& code,int days) {
+Json chart(Pool& pool,const std::string& code,int days,const std::string& day) {
     auto db=pool.acquire();
     auto rows=db.exec(R"SQL(
         WITH series AS NOT MATERIALIZED (
             SELECT trade_date,open,high,low,close,data_source,nav,nav_date,nav_type,volume,amount,change_pct,
                    float_share,turnover_rate,suspension_status FROM fund_daily WHERE code=$1
         ), window_days AS MATERIALIZED (
-            SELECT * FROM series WHERE trade_date<=current_date
+            SELECT * FROM series WHERE trade_date<=$3::date
             ORDER BY trade_date DESC LIMIT $2
         ), before_window AS (
             SELECT * FROM series d
@@ -128,7 +128,7 @@ Json chart(Pool& pool,const std::string& code,int days) {
         ) r
         LEFT JOIN LATERAL (
             SELECT est_nav,est_change_pct,nav AS base_nav,snapshot_time FROM fund_est_nav a
-            WHERE a.code=$1 AND a.trade_date=d.trade_date AND a.snapshot_time::date=d.trade_date
+            WHERE a.code=$1 AND a.trade_date=d.trade_date AND a.trade_date<$3::date AND a.snapshot_time::date=d.trade_date
               AND a.snapshot_time::time BETWEEN time '15:00' AND time '15:10'
               AND a.snapshot_time<=current_timestamp AND a.est_nav>0 AND a.est_nav<'Infinity'::numeric
               AND a.nav=(SELECT nav FROM fund_est_nav f WHERE f.code=$1 AND f.trade_date=a.trade_date
@@ -136,7 +136,7 @@ Json chart(Pool& pool,const std::string& code,int days) {
             ORDER BY a.snapshot_time DESC LIMIT 1
         ) e ON d.show
         ORDER BY d.trade_date
-    )SQL",{code,std::to_string(days)});
+    )SQL",{code,std::to_string(days),day});
     Json points=Json::array();
     std::deque<Json> window;
     for (std::size_t i=0;i<rows.size();++i) {
@@ -182,20 +182,24 @@ Json chart(Pool& pool,const std::string& code,int days) {
 Json estimate(Pool& pool,const Json& fund) {
     if (fund.at("is_stale")!=false || fund.at("nav_lagged")!=true ||
         field(fund,"latest_nav_date")==fund.at("price_date")) return nullptr;
-    auto db=pool.acquire();
     if (field(fund,"est_batch_id").is_string()) {
+        auto db=pool.acquire();
         auto accepted=db.exec(R"SQL(
-            SELECT data->$1::text AS item FROM jkc_ingest_estimate
-            WHERE day=$2 AND batch_id=$3 AND data ? $1::text
+            SELECT payload->$1::text AS item FROM public.jkc_market_release
+            WHERE day=$2 AND batch_id=$3 AND payload ? $1::text AND phase='estimate'
+              AND ($4::text='' OR packet_sha256=$4)
               AND generated_at<=current_timestamp AND meta->'all_confirmed'='false'::jsonb
               AND meta->>'batch_id'=batch_id AND meta->>'source_version'='holdings-qt-v1'
               AND meta->>'unit'='CNY/percent' AND meta->>'trade_date'=day::text
         )SQL",{fund.at("code").get<std::string>(),fund.at("price_date").get<std::string>(),
-               fund.at("est_batch_id").get<std::string>()});
+               fund.at("est_batch_id").get<std::string>(),release_pin()});
         if (accepted.empty()) throw Error(503,"估算批次已更新，请重新读取");
         auto item=accepted.json(0,"item");
         if (field(item,"generated_at")!=fund.at("est_generated_at") || field(item,"nav")!=fund.at("nav") ||
-            field(item,"est_nav")!=fund.at("est_nav")) throw Error(503,"估算批次无法核实");
+            field(item,"est_nav")!=fund.at("est_nav") || field(item,"quality")!="estimated" ||
+            field(item,"coverage")!=fund.at("est_coverage") || field(item,"nav_date")!=fund.at("nav_date") ||
+            field(item,"est_change_pct")!=fund.at("est_change_pct") ||
+            field(item,"latest_source_at")!=fund.at("est_latest_source_at")) throw Error(503,"估算批次无法核实");
         Json result={{"code",fund.at("code")},{"trade_date",fund.at("price_date")},
                      {"est_premium_rate",fund.at("est_premium_rate")},{"est_nav_time",fund.at("est_generated_at")}};
         for (auto key:{"nav","nav_date","est_nav","est_change_pct","generated_at","holdings_contrib",
@@ -204,37 +208,9 @@ Json estimate(Pool& pool,const Json& fund) {
             result[key]=field(item,key);
         return result;
     }
-    // A current cohort supersedes legacy slices, even when an item is absent,
-    // stale, rejected, or every NAV has since been officially disclosed.
-    if (db.exec("SELECT to_regclass('jkc_ingest_estimate') IS NOT NULL AS present").get(0,"present")=="t" &&
-        !db.exec("SELECT 1 FROM jkc_ingest_estimate WHERE day=$1",
-                 {fund.at("price_date").get<std::string>()}).empty()) return nullptr;
-    auto rows=db.exec(R"SQL(
-        SELECT to_jsonb(t) AS point FROM (
-            SELECT code,trade_date,est_nav,est_change_pct,holdings_contrib,index_contrib,coverage,
-                   nav AS base_nav,snapshot_time
-            FROM fund_est_nav e
-            WHERE code=$1 AND trade_date=$2 AND nav=$3 AND snapshot_time::date=trade_date
-             AND snapshot_time<=current_timestamp AND est_nav>0 AND est_nav<'Infinity'::numeric
-             AND ((snapshot_time::time BETWEEN time '15:00' AND time '15:10')
-                  OR (trade_date=current_date AND localtime<time '15:00'
-                      AND (snapshot_time::time BETWEEN time '09:25' AND time '11:30'
-                          OR snapshot_time::time>=time '13:00')
-                      AND snapshot_time>=(CASE WHEN localtime>=time '11:30' AND localtime<time '13:00'
-                          THEN current_date+time '11:30' ELSE current_timestamp END)-interval '6 minutes'))
-            ORDER BY snapshot_time DESC LIMIT 1
-        ) t
-    )SQL",{fund.at("code").get<std::string>(),fund.at("price_date").get<std::string>(),fund.at("nav").dump()});
-    if (rows.empty()) return nullptr;
-    auto e=rows.json(0,"point");
-    if (!meaningful(e)) return nullptr;
-    e["nav"]=e.at("base_nav");
-    e["nav_date"]=fund.at("nav_date");
-    e["est_nav_time"]=e.at("snapshot_time");
-    e["est_premium_rate"]=premium(fund.at("price"),e.at("est_nav"));
-    e["holding_details"]=Json::array();
-    e["source"]="fund_est_nav";
-    return e;
+    // Historical slices have no current execution receipt. A missing,
+    // expired or unconfirmed generation must not fall back to those slices.
+    return nullptr;
 }
 
 Json profit(const Request& req,const Json& f) {
@@ -291,19 +267,21 @@ void register_details(Server& server,const PublicMarket& market) {
         [market](const Request& req,Response& res){
             const auto code=req.matches[1].str();
             const auto action=req.matches[2].str();
-            const auto board=market->snapshot();
-            const auto& fund=board->find(code).data;
-            if (action=="chart") ok(res,chart(market->pool(),code,integer(req,"days",30,1,365)));
-            else if (action=="holdings") ok(res,holdings(market->pool(),code));
-            else if (action=="profit") ok(res,profit(req,fund));
-            else {
-                auto point=estimate(market->pool(),fund);
-                if (point.is_null()) {
-                    const auto reason=fund.at("price_date")==fund.at("latest_nav_date") &&
-                        !fund.at("price_date").is_null()?"当日净值已披露":"暂缺同日有效估算";
-                    send_json(res,{{"code",0},{"data",nullptr},{"message",reason}});
-                } else ok(res,point);
-            }
+            market->respond([&](const std::shared_ptr<const Board>& board) {
+                const auto& fund=board->find(code).data;
+                if (action=="chart") ok(res,chart(market->pool(),code,integer(req,"days",30,1,365),
+                                          board->meta.at("latest_trading_date").get<std::string>()));
+                else if (action=="holdings") ok(res,holdings(market->pool(),code));
+                else if (action=="profit") ok(res,profit(req,fund));
+                else {
+                    auto point=estimate(market->pool(),fund);
+                    if (point.is_null()) {
+                        const auto reason=fund.at("price_date")==fund.at("latest_nav_date") &&
+                            !fund.at("price_date").is_null()?"当日净值已披露":"暂缺同日有效估算";
+                        send_json(res,{{"code",0},{"data",nullptr},{"message",reason}});
+                    } else ok(res,point);
+                }
+            });
         });
 }
 } // namespace jkc::api

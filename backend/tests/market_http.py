@@ -148,10 +148,8 @@ def seed_http(db, *, worker_tables=True):
 
 def accepted_close(db):
     # Leave a quote-only code with an explicit positive trade, next to a zero-turnover reference.
-    rows = bundle(TUE, LOF + ETF, ["160012"], "qa-close")
-    db.sql(f"""INSERT INTO jkc_ingest_quote(day,phase,batch_id,generated_at,quotes,meta)
-      VALUES ('{TUE}','closing','qa-close','{TUE}T15:05:04+08:00',
-              {sql_json(rows["quotes"])},{sql_json(rows["meta"])})""")
+    from release_fixture import CLOSE_BATCH, release_close
+    release_close(db, bundle(TUE, LOF + ETF, ["160012"], CLOSE_BATCH))
 
 
 @dataclass
