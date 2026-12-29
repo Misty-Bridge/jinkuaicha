@@ -1,3 +1,4 @@
+#include "jkc/ingest/qt.hpp"
 #include "jkc/ingest/history.hpp"
 #include "jkc/ingest/realtime.hpp"
 #include <algorithm>
@@ -23,20 +24,23 @@ Json quotes_daily(const Json& rows,const string& today,bool adjusted) {
         if (!iso_day(day) || day<=previous || day>today) throw FeedError("bar_date");
         previous=day;
         Json row=Json::array({day});
+        auto missing=[](const Json& v){return v.is_null() || v=="" || v=="-" || v=="--";};
         for (int j=1;j<=4;++j) {
+            if (!adjusted && j!=2 && missing(src[j])) {row.push_back(nullptr);continue;}
             auto v=numeric(src[j]);
             if (!v || *v<=0 || *v>=100000000) throw FeedError("bar_price");
             auto token=src[j].is_string()?str(src[j]):src[j].dump();
             fixed_decimal(token,adjusted?16:12,adjusted?6:4);
             row.push_back(*v);
         }
-        if (row[4]>row[1] || row[4]>row[2] || row[3]<row[1] || row[3]<row[2])
+        if (!in_ohlc_range(row[2].get<double>(),numeric(row[1]),numeric(row[3]),numeric(row[4])))
             throw FeedError("bar_range");
-        if (src[5].is_null()) row.push_back(nullptr);
+        if (src[5].is_null() || (!adjusted && missing(src[5]))) row.push_back(nullptr);
         else {
-            auto v=numeric(src[5]);
-            if (!v || *v<0 || *v>9e15 || std::trunc(*v)!=*v) throw FeedError("bar_volume");
-            row.push_back(static_cast<std::int64_t>(*v));
+            auto token=src[5].is_string()?str(src[5]):src[5].dump();
+            auto lots=std::stoll(fixed_decimal(token,16,0));
+            if (lots>9000000000000000LL) throw FeedError("bar_volume");
+            row.push_back(lots);
         }
         if (i+keep>=rows.size()) bars.push_back(std::move(row));
     }
@@ -53,15 +57,26 @@ Json parse_fallback(const Json& doc,const string& code,const string& today) {
         auto cells=split(str(v),',');
         if (cells.size()<7) throw FeedError("fallback_shape");
         Json row=Json::array();
-        for (int i=0;i<6;++i) row.push_back(string(cells[i]));
+        for (int i=0;i<6;++i) {
+            if (i==5 && (cells[i].empty() || cells[i]=="-" || cells[i]=="--")) row.push_back(nullptr);
+            else row.push_back(string(cells[i]));
+        }
         raw.push_back(std::move(row));
-        auto amount=decimal(cells[6]);
-        if (!amount || *amount<0 || *amount>=1e14) throw FeedError("fallback_amount");
-        amounts.push_back(std::round(*amount*100)/100);
+        if (cells[6].empty() || cells[6]=="-" || cells[6]=="--") amounts.push_back(nullptr);
+        else {
+            // Yuan with at most two decimals. Do not round a finer or
+            // malformed observation to a false zero before checking volume.
+            auto original=fixed_decimal(cells[6],16,2);
+            auto amount=decimal(original);
+            if (!amount || *amount>=1e14 || fixed_decimal(Json(*amount).dump(),16,2)!=original)
+                throw FeedError("fallback_amount");
+            amounts.push_back(*amount);
+        }
     }
     auto bars=quotes_daily(raw,today,false);
     for (std::size_t i=0;i<bars.size();++i) {
-        if (bars[i][5]==0 && amounts[i]!=0) throw FeedError("volume_conflict");
+        if (!amounts[i].is_null() && ((bars[i][5]==0)!=(amounts[i]==0)))
+            throw FeedError("volume_conflict");
         bars[i].push_back(amounts[i]);
     }
     return bars;
@@ -180,8 +195,8 @@ std::size_t store_bars(Connection& db,const Job& j,const Collected& c) {
         SELECT count(*) AS n FROM fund_daily d JOIN jsonb_array_elements($2::jsonb) v
           ON d.trade_date=(v->>0)::date AND d.code=$1
          WHERE d.fetch_batch_id=$4 AND d.data_source=$3 AND d.close=(v->>2)::numeric
-           AND d.volume IS NOT DISTINCT FROM (v->>5)::bigint AND d.open=(v->>1)::numeric
-           AND d.high=(v->>3)::numeric AND d.low=(v->>4)::numeric
+           AND d.volume IS NOT DISTINCT FROM (v->>5)::bigint AND d.open IS NOT DISTINCT FROM (v->>1)::numeric
+           AND d.high IS NOT DISTINCT FROM (v->>3)::numeric AND d.low IS NOT DISTINCT FROM (v->>4)::numeric
            AND d.amount IS NOT DISTINCT FROM (v->>6)::numeric
     )",p);
     if (std::stoul(checked.get(0,"n"))!=inserted.size()) throw FeedError("history_readback");

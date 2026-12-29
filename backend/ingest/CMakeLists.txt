@@ -1,4 +1,4 @@
-add_library(jkc_ingest STATIC basic.cpp plan.cpp queue.cpp source.cpp info.cpp info_parse.cpp realtime.cpp history.cpp zero.cpp archive_job.cpp nav.cpp scan.cpp asset.cpp estimate.cpp engine.cpp maintenance.cpp preflight.cpp)
+add_library(jkc_ingest STATIC basic.cpp plan.cpp queue.cpp source.cpp info.cpp info_parse.cpp realtime.cpp qt.cpp history.cpp zero.cpp archive_job.cpp nav.cpp scan.cpp asset.cpp estimate.cpp engine.cpp maintenance.cpp preflight.cpp)
 target_include_directories(jkc_ingest PUBLIC include)
 target_link_libraries(jkc_ingest PUBLIC jkc_core CURL::libcurl PkgConfig::HIREDIS)
 target_compile_options(jkc_ingest PRIVATE -Wall -Wextra -Wpedantic)

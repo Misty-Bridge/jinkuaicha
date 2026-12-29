@@ -1,3 +1,4 @@
+#include "jkc/ingest/qt.hpp"
 #include "jkc/ingest/estimate.hpp"
 #include <algorithm>
 #include <charconv>
@@ -60,9 +61,12 @@ AssetSet parse_assets(const string& raw,const std::set<string>& requested,Second
         auto f=split(View(row).substr(p+2,row.size()-p-3),'~');
         if (f.size()<33) continue;
         if (f[2]!=View(sym).substr(2)) throw FeedError("asset_identity");
-        auto price=decimal(f[3]),prior=decimal(f[4]),volume=decimal(f[6]),change=decimal(f[32]);
-        if (!price || !prior || !change || *price<=0 || *price>=100000000 || *prior<=0 ||
-            *change<=-100 || *change>=1000000 || (!is_index(sym) && (!volume || *volume<=0 || *volume>=1e14 || std::trunc(*volume)!=*volume))) continue;
+        QtTrade trade;
+        try { trade=qt_trade(f); } catch (const FeedError&) { continue; }
+        auto price=trade.price,prior=decimal(f[4]),change=decimal(f[32]);
+        if (!price || !prior || !change || !in_ohlc_range(*price,trade.open,trade.high,trade.low) || *prior<=0 ||
+            *change<=-100 || *change>=1000000 || (!is_index(sym) &&
+              (!trade.lots || *trade.lots<=0 || *trade.lots>=100000000000000LL))) continue;
         Second stamp;
         try { stamp=quote_time(f[30]); } catch(const std::exception&) {continue;}
         if (!current_asset(sym,stamp,now)) continue;
@@ -72,15 +76,15 @@ AssetSet parse_assets(const string& raw,const std::set<string>& requested,Second
         if (!is_index(sym) && sym.size()==8 && asset_symbol(View(sym).substr(2))==sym &&
             second_of(stamp)>=at(15) && second_of(stamp)<=at(15,10) && stamp<=now) {
             try {
-                // Field 37 is ten thousand CNY. Preserve its decimal shape
-                // until PG performs the exact unit conversion. No FX guesses.
-                Json turnover=nullptr;
-                if (f.size()>37 && !f[37].empty() && f[37]!="-" && f[37]!="--")
-                    turnover=fixed_decimal(f[37],16,6);
+                // Preserve both wire units for audit. Never promote a
+                // coarsely rounded zero to a measured turnover amount.
+                Json turnover=trade.wan?Json(*trade.wan):Json(nullptr);
+                Json yuan=trade.yuan?Json(*trade.yuan):Json(nullptr);
                 if (!original) original=sha256(raw);
                 quote.closing={{"code",sym.substr(2)},{"market",sym.substr(0,2)},
                     {"close",fixed_decimal(f[3],12,4)},{"change_pct",*change},
                     {"volume",fixed_decimal(f[6],14,0)},{"ten_thousands",turnover},
+                    {"amount_source",trade.amount_source},{"amount_35_cny",yuan},
                     {"at",iso_time(stamp)},{"captured",iso_time(now)},{"sha",*original}};
             } catch (const FeedError&) {
                 // An unrepresentable daily field cannot promote a partial bar.

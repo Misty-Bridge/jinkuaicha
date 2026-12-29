@@ -77,8 +77,19 @@ std::optional<double> limit(std::string raw) {
 }
 }
 
-Json parse_fee(View bytes) {
+Json parse_fee(View bytes,View expected) {
     auto html=decode_page(bytes);
+    if (!expected.empty()) {
+        auto at=html.find("<title>"), end=html.find("</title>");
+        if (!valid_code(expected) || at>16384 || end==View::npos || end<at+7 || end-at>2048)
+            throw FeedError("fee_identity");
+        auto title=compact(html.substr(at+7,end-at-7));
+        auto i=title.find("基金费率");
+        if (i==View::npos) throw FeedError("fee_identity");
+        View label=View(title).substr(0,i);
+        if (!label.ends_with("("+std::string(expected)+")") && !label.ends_with("（"+std::string(expected)+"）"))
+            throw FeedError("fee_identity");
+    }
     Json result=Json::object();
     for (auto [label,key]:{std::pair{"申购费率","purchase"},std::pair{"赎回费率","redemption"}}) {
         Json scale;
@@ -138,7 +149,7 @@ Json basic_fields(const Basic& b,const std::string& day) {
     return result;
 }
 
-Json parse_holdings(View bytes,const std::string& day) {
+Json parse_holdings(View bytes,const std::string& day,View expected) {
     auto text=decode_page(bytes);
     auto start=text.find("content");
     if (start==View::npos || (start=text.find(':',start+7))==View::npos ||
@@ -153,6 +164,13 @@ Json parse_holdings(View bytes,const std::string& day) {
     if (!std::regex_search(content,m,report)) {
         if (content.find("暂无")!=View::npos) return {{"status","undisclosed"}};
         throw FeedError("no_quarter");
+    }
+    if (!expected.empty()) {
+        constexpr View prefix="//fund.eastmoney.com/";
+        auto lead=View(content).substr(0,m.position());
+        auto id=lead.find(prefix);
+        if (!valid_code(expected) || id>4096 || !lead.substr(id+prefix.size()).starts_with(std::string(expected)+".html"))
+            throw FeedError("holding_identity");
     }
     const char* ends[]={"","03-31","06-30","09-30","12-31"};
     auto q=m[3].str(), year=m[1].str(), date=year+"-"+ends[q[0]-'0'];

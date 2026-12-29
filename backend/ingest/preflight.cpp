@@ -1,3 +1,4 @@
+#include "jkc/ingest/trade.hpp"
 #include "jkc/ingest/worker.hpp"
 #include <algorithm>
 #include <string>
@@ -156,13 +157,11 @@ Json inspect_startup(Pool& pool,const std::string& day,bool archives) {
                 (SELECT count(*) FROM fund_category WHERE category='ETF') etf,
                 (SELECT count(*) FROM fund_category WHERE category='LOF') lof,
                 EXISTS(SELECT FROM universe WHERE code !~ '^[15][0-9]{5}$') malformed,
-                EXISTS(SELECT FROM universe u JOIN fund_daily f USING(code) JOIN prior USING(trade_date)
-                       WHERE f.close>0 AND f.close<'Infinity'::numeric AND f.volume IS DISTINCT FROM 0
-                         AND (f.data_source IS DISTINCT FROM 'qt_close' OR f.volume>0)
-                         AND f.data_source IS DISTINCT FROM 'fallback') baseline,
+                EXISTS(SELECT FROM universe u JOIN fund_daily d USING(code) JOIN prior USING(trade_date)
+                       WHERE )"+dated_trade_sql+R"() baseline,
                 EXISTS(SELECT FROM archive_daily WHERE trade_date BETWEEN $1::date-7 AND $1::date
                          AND state IN ('queued','running')) legacy_busy,
-                has_table_privilege('jkc_archive_revision','INSERT') AS archive_acl,
+                has_any_column_privilege('public.jkc_archive_revision','INSERT') AS archive_acl,
                 EXISTS(SELECT FROM jkc_archive_authority WHERE $1::date BETWEEN first_day AND last_day) authorized,
                 EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND granted
                     AND database=(SELECT oid FROM pg_database WHERE datname=current_database())

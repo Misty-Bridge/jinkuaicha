@@ -1,3 +1,6 @@
+#include "jkc/ingest/qt.hpp"
+#include "jkc/price_evidence.hpp"
+#include "jkc/ingest/trade.hpp"
 #include "jkc/ingest/realtime.hpp"
 #include <algorithm>
 #include <cmath>
@@ -11,7 +14,7 @@ using View=std::string_view;
 Json field(const std::vector<View>& fields,std::size_t i) {
     if (i>=fields.size() || fields[i].empty() || fields[i]=="-" || fields[i]=="--") return nullptr;
     auto parsed=decimal(fields[i]);
-    if (!parsed && (i==3 || i==4 || i==6 || i==37)) throw FeedError("quote_number");
+    if (!parsed && i==4) throw FeedError("quote_number");
     if (!parsed) return nullptr;
     return *parsed;
 }
@@ -94,19 +97,42 @@ struct ClosingProof {
             ++kept;
         }
         meta["original"]={{"source","tencent_quote"},{"source_version","qt-v1"},
-            {"unit","CNY/lots/amount_10000_CNY"},{"zone","Asia/Shanghai"},{"parts",std::move(parts)}};
+            {"unit","CNY/lots/amount_10000_CNY"},{"amount_35_unit","CNY"},{"amount_37_unit","10000 CNY"},
+            {"zone","Asia/Shanghai"},{"parts",std::move(parts)}};
         meta["raw_retained"]=kept;
         auto skipped=meta.at("original").at("parts").size()-kept;
         meta["raw_skipped"]=skipped;
         return skipped;
     }
 };
-bool usable_prior(const Json& prior,const Job& j) {
+bool usable_prior(const Json& prior,const Job& j,const Roster& roster) {
     if (!prior.is_object()) return false;
     const auto& m=prior.at("meta");
-    return m.at("phase")=="closing" && m.at("trade_date")==j.day &&
-        m.at("count")==prior.at("quotes").size() &&
-        meets95(m.at("tradable_active").get<std::size_t>(),m.at("expected").get<std::size_t>());
+    const auto& quotes=prior.at("quotes");
+    if (m.at("phase")!="closing" || m.at("trade_date")!=j.day || m.at("count")!=quotes.size() ||
+        !meets95(m.at("tradable_active").get<std::size_t>(),m.at("expected").get<std::size_t>()))
+        return false;
+    std::size_t still_traded=0;
+    for (const auto& code:roster.active) {
+        auto q=quotes.find(code);
+        if (q!=quotes.end() && traded(*q)) ++still_traded;
+    }
+    return meets95(still_traded,roster.active.size());
+}
+// A mixed version transition can replace whole-wan amounts by the better
+// yuan column. A change smaller than one coarse unit is then inconclusive;
+// a decrease of a whole unit or in equally precise values is still a loss.
+bool amount_regression(const Json& prior,const Json& next,trade::Evidence old) {
+    const auto& before=trade::field(prior,"realtime_amount");
+    const auto& after=trade::field(next,"realtime_amount");
+    if (!trade::number(before) || old==trade::Evidence::rounded) return false;
+    if (!trade::number(after)) return true;
+    if (after>=before) return false;
+    const auto& source=trade::field(prior,"amount_source");
+    const bool coarse=source=="qt_37_wan" ||
+        (source.is_null() && trade::field(prior,"fetch_source")=="tencent");
+    return !coarse || trade::field(next,"amount_source")!="qt_35_cny" ||
+           before.get<double>()-after.get<double>()>=10000;
 }
 }
 
@@ -169,10 +195,7 @@ Roster observe(Context& ctx,const Job& j) {
             (coalesce(f.name,'') NOT LIKE '%货币%' AND coalesce(f.fund_type,'') NOT LIKE '货币%'
              AND (l.listed_on IS NULL OR l.listed_on<=$1::date)) eligible,
             EXISTS(SELECT FROM fund_daily d JOIN prior p USING(trade_date)
-              WHERE d.code=k.code AND d.volume IS DISTINCT FROM 0
-              AND (d.data_source IS DISTINCT FROM 'qt_close' OR d.volume>0)
-              AND d.close>0 AND d.close<'Infinity'::numeric
-              AND d.data_source IS DISTINCT FROM 'fallback') active
+              WHERE d.code=k.code AND )"+dated_trade_sql+R"() active
           FROM known k LEFT JOIN fund_info f ON f.code=k.code
           LEFT JOIN jkc_ingest_listing l ON l.code=k.code ORDER BY k.code
     )",{j.day});
@@ -211,7 +234,7 @@ Outcome run_roster(Context& ctx,const Job& j) {
     return {partial?"partial":"complete",std::move(counts),partial};
 }
 
-bool traded(const Json& q) {return positive(q,"realtime_price") && positive(q,"volume");}
+bool traded(const Json& q) {return trade::priced(trade::inspect(q,true));}
 
 Json qt_rows(View bytes,const std::set<string>& requested) {
     auto raw=decode_page(bytes);
@@ -225,26 +248,31 @@ Json qt_rows(View bytes,const std::set<string>& requested) {
         if (!requested.contains(code) || expr.substr(2,8)!=market_symbol(code) || rows.contains(code))
             throw FeedError("quote_symbol");
         auto cells=split(View(expr).substr(12,expr.size()-13),'~');
-        if (cells.size()<33) continue;
-        if (cells[2]!=code) throw FeedError("quote_identity");
+        if (cells.size()>=3 && cells[2]!=code) throw FeedError("quote_identity");
+        QtTrade trade;
+        Json prior;
+        try {
+            if (cells.size()<33) throw FeedError("quote_short");
+            trade=qt_trade(cells);
+            prior=field(cells,4);
+        } catch (const FeedError&) {
+            // A syntactically identified bad record counts as a response,
+            // never as an eligible price or a verified absence of trades.
+            rows[code]={{"code",code},{"market",fund_market(code)},{"fetch_source","tencent"},
+                        {"rejected",true}};
+            continue;
+        }
+        auto maybe=[](const auto& value)->Json {return value?Json(*value):Json(nullptr);};
         Json q={{"code",code},{"market",fund_market(code)},{"name",trim(cells[1])},
-            {"fetch_source","tencent"},{"realtime_price",field(cells,3)},{"prev_close",field(cells,4)},
-            {"open",field(cells,5)},{"volume",field(cells,6)},{"change_pct",field(cells,32)},
-            {"high",field(cells,33)},{"low",field(cells,34)},{"realtime_amount",field(cells,37)},
+            {"fetch_source","tencent"},{"realtime_price",maybe(trade.price)},{"prev_close",prior},
+            {"open",maybe(trade.open)},{"volume",maybe(trade.lots)},{"change_pct",field(cells,32)},
+            {"high",maybe(trade.high)},{"low",maybe(trade.low)},{"realtime_amount",trade.amount()},
+            {"amount_source",trade.amount_source},{"amount_35_cny",maybe(trade.yuan)},
+            {"amount_37_wan",maybe(trade.wan)},
             {"turnover_rate",field(cells,38)},{"amplitude",field(cells,43)},
             {"float_market_cap",field(cells,44)},{"total_market_cap",field(cells,45)},
             {"limit_up",field(cells,47)},{"limit_down",field(cells,48)},{"volume_ratio",field(cells,49)},
             {"realtime_nav",nullptr},{"float_share",nullptr},{"outer_volume",nullptr},{"inner_volume",nullptr}};
-        if (q["volume"].is_number()) {
-            auto v=q["volume"].get<double>();
-            if (v<0 || v>9e15 || std::trunc(v)!=v) throw FeedError("invalid_volume");
-            q["volume"]=static_cast<std::int64_t>(v);
-        }
-        if (q["realtime_amount"].is_number()) {
-            auto wan=q["realtime_amount"].get<double>();
-            if (wan<0 || wan>=1e10) throw FeedError("invalid_amount");
-            q["realtime_amount"]=std::round(wan*1e6)/100;
-        }
         if (positive(q,"volume") && positive(q,"turnover_rate"))
             q["float_share"]=std::round(q["volume"].get<double>()*100/q["turnover_rate"].get<double>())/100;
         if (!positive(q,"realtime_price")) {
@@ -263,8 +291,9 @@ Json qt_rows(View bytes,const std::set<string>& requested) {
             q["timestamp"]=nullptr;
             q["trade_date"]=nullptr;
         }
-        q["is_suspended"]=traded(q) ? Json(false) : Json(nullptr);
-        q["suspension_status"]=traded(q)?"trading":"unknown";
+        bool transaction=traded(q);
+        q["is_suspended"]=transaction ? Json(false) : Json(nullptr);
+        q["suspension_status"]=transaction?"trading":"unknown";
         rows[code]=std::move(q);
     }
     return rows;
@@ -276,7 +305,7 @@ QuoteReview review_quotes(const Job& j,const Roster& r,Json raw,Second generated
     const bool closing=j.slot>=at(15);
     m={{"batch_id",j.batch_id()},{"trade_date",j.day},{"generated_at",iso_time(generated)},
        {"phase",closing?"closing":"intraday"},{"requested",r.all.size()},{"expected",r.active.size()},
-       {"received",raw.size()},{"absent_categories",r.absent_categories}};
+       {"received",raw.size()},{"absent_categories",r.absent_categories},{"amount_rule","qt-35-37-v2"}};
     if (j.kind!="realtime" || generated<j.due || generated>=j.deadline || now>=j.deadline ||
         generated>now+30 || now-generated>360 || day_of(now)!=j.day || day_of(generated)!=j.day ||
         !raw.is_object() || r.active.empty() || r.all.empty() || raw.size()>r.all.size() ||
@@ -284,7 +313,7 @@ QuoteReview review_quotes(const Job& j,const Roster& r,Json raw,Second generated
         out.reason="manifest";
         return out;
     }
-    std::size_t received=0,valid=0,valid_active=0,traded_active=0;
+    std::size_t received=0,valid=0,valid_active=0,traded_active=0,rejected=0;
     Second oldest=generated+31,newest=0;
     for (auto& [code,q]:raw.items()) {
         if (!r.all.contains(code) || !q.is_object() || q.at("code")!=code ||
@@ -294,13 +323,19 @@ QuoteReview review_quotes(const Job& j,const Roster& r,Json raw,Second generated
         }
         bool active=r.active.contains(code);
         if (active) ++received;
+        auto evidence=trade::inspect(q,true);
+        if (q.value("rejected",false) || evidence==trade::Evidence::conflict) {++rejected;continue;}
+        if (evidence==trade::Evidence::rounded) {
+            q["realtime_amount"]=nullptr;
+            q["amount_source"]="qt_37_rounded_zero";
+        }
         if (!r.eligible.contains(code) || q.at("trade_date")!=j.day || !q.at("timestamp").is_string()) continue;
         auto stamp=parse_time(q.at("timestamp").get<string>());
         if (!source_ok(stamp,j,generated,now)) continue;
         if (positive(q,"realtime_price")) {
             ++valid;
             valid_active+=active;
-            traded_active+=active && traded(q);
+            traded_active+=active && trade::priced(evidence);
         }
         q["batch_id"]=j.batch_id();
         oldest=std::min(oldest,stamp);
@@ -309,6 +344,7 @@ QuoteReview review_quotes(const Job& j,const Roster& r,Json raw,Second generated
     }
     m["count"]=out.quotes.size();
     m["received_active"]=received;
+    m["rejected"]=rejected;
     m["valid"]=valid;
     m["valid_active"]=valid_active;
     m["tradable_active"]=traded_active;
@@ -331,11 +367,16 @@ string prior_conflict(const QuoteReview& next,const Json& prior,const Json& m) {
     for (auto& [code,q]:prior.items()) {
         auto point=next.quotes.find(code);
         if (m.at("phase")=="closing") {
-            if (point==next.quotes.end() || (traded(q) && !traded(*point)) ||
-                (positive(q,"realtime_price") && !positive(*point,"realtime_price"))) return "closing_loss";
-            for (auto k:{"volume","realtime_amount"})
-                if (q.contains(k) && q.at(k).is_number() && (!point->contains(k) || !point->at(k).is_number() ||
-                    q.at(k)>point->at(k))) return "closing_loss";
+            auto old=trade::inspect(q,true);
+            if (old!=trade::Evidence::conflict) {
+                if (point==next.quotes.end() || (trade::priced(old) && !traded(*point)) ||
+                    (positive(q,"realtime_price") && !positive(*point,"realtime_price")))
+                    return "closing_loss";
+                const auto& before=trade::field(q,"volume");
+                const auto& after=trade::field(*point,"volume");
+                if ((trade::number(before) && (!trade::number(after) || before>after)) ||
+                    amount_regression(q,*point,old)) return "closing_loss";
+            }
         }
         if (point!=next.quotes.end() && q.at("timestamp")>point->at("timestamp"))
             return "source_regression";
@@ -382,7 +423,7 @@ Outcome run_realtime(Context& ctx,const Job& j) {
     if (out.accepted() && prior.is_object())
         out.reason=prior_conflict(out,prior.at("quotes"),prior.at("meta"));
     if (!out.accepted()) {
-        bool retained=usable_prior(prior,j);
+        bool retained=usable_prior(prior,j,roster);
         out.meta["reason"]=out.reason;
         out.meta["published"]=0;
         out.meta["retained"]=retained;
@@ -395,7 +436,7 @@ Outcome run_realtime(Context& ctx,const Job& j) {
     }
     auto stamp=out.meta.at("generated_at").get<string>();
     auto phase=out.meta.at("phase").get<string>();
-    const bool partial=roster.absent_categories || failed;
+    const bool partial=roster.absent_categories || failed || out.meta.at("rejected")!=0;
     const bool limited=phase=="closing" && originals.persist(db,j,out.meta)>0;
     auto quotes=out.quotes.dump(), meta=out.meta.dump();
     Params params={j.day,phase,j.batch_id(),stamp,quotes,meta};

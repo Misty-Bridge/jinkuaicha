@@ -1,4 +1,5 @@
 #include "jkc/ingest/history.hpp"
+#include "jkc/ingest/trade.hpp"
 #include "jkc/ingest/realtime.hpp"
 #include "../storage/proof.hpp"
 #include <algorithm>
@@ -119,9 +120,7 @@ Inputs load(Connection& db,const string& day) {
         )
         SELECT r.code,to_jsonb(k) AS daily,
          (SELECT d.close FROM fund_daily d JOIN recent USING(trade_date)
-          WHERE d.code=r.code AND d.volume IS DISTINCT FROM 0 AND d.close>0 AND d.close<'Infinity'::numeric
-            AND (d.data_source IS DISTINCT FROM 'qt_close' OR d.volume>0)
-            AND d.data_source IS DISTINCT FROM 'fallback' ORDER BY trade_date DESC LIMIT 1) prev
+          WHERE d.code=r.code AND )"+dated_trade_sql+R"( ORDER BY trade_date DESC LIMIT 1) prev
         FROM (SELECT DISTINCT code FROM jkc_ingest_roster WHERE day=$1) r
         JOIN fund_info f ON f.code=r.code
         LEFT JOIN jkc_ingest_listing l ON l.code=r.code

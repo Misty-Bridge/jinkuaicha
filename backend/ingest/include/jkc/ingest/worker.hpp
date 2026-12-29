@@ -13,7 +13,7 @@ Json parse_slow_summary(std::string_view input,Second now);
 void validate_writer(Pool&,bool archives=true);
 // The CLI keeps this pool alive for the complete lifetime of one writer.
 std::string enter_writer(Pool&);
-enum class WriterState { held, busy, unknown, lost };
-WriterState probe_writer(Pool&,const std::string& claim);
+enum class WriterState { held, busy, unknown, lost, scope };
+WriterState probe_writer(Pool&,const std::string& claim,bool archives=true);
 void supervise(Context&,const ReceiptSink&,const std::string& epoch={},bool archives=true);
 } // namespace jkc::ingest

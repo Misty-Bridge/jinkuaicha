@@ -1,4 +1,5 @@
 #include "market.hpp"
+#include "jkc/price_evidence.hpp"
 #include "../storage/proof.hpp"
 #include <algorithm>
 #include <set>
@@ -146,8 +147,10 @@ void data_query(Pool& pool,const Request& req,Response& res,const std::string& t
     for (std::size_t i=0;i<rows.size();++i) {
         auto row=rows.json(i,"row");
         if (fund) {
+            const auto evidence=trade::inspect(row);
             if (!stored_price(row)) row["close"]=nullptr;
-            if (row.at("adjusted")==true) {
+            if (evidence==trade::Evidence::rounded) row["amount"]=nullptr;
+            if (evidence==trade::Evidence::conflict || row.at("adjusted")==true) {
                 for (auto k:{"open","high","low","volume","amount","turnover_rate","change_pct"}) row[k]=nullptr;
             }
             if (!positive(row.at("nav")) || row.at("nav_type")!="confirmed" ||

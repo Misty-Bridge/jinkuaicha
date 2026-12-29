@@ -91,7 +91,7 @@ void disconnect(Connection& fixture) {
           WHERE locktype='advisory' AND granted AND classid=1246446381 AND objid=3 AND objsubid=2
             AND database=(SELECT oid FROM pg_database WHERE datname=current_database()
                            AND datname='test_ownership')
-            AND pid IN (SELECT pid FROM pg_stat_activity WHERE usename='test_ingest'
+            AND pid IN (SELECT pid FROM pg_stat_activity WHERE usename='test_market'
                          AND datname='test_ownership' AND client_addr IS NULL)
     )");
     check(r.size()==1 && r.get(0,"ok")=="t","exactly one injected disconnect");
@@ -131,7 +131,7 @@ void starvation(Connection& fixture,const string& dsn) {
     auto a=std::async(std::launch::async,occupy);
     auto b=std::async(std::launch::async,occupy);
     until([&]{return taken==2;},1s,"two slow statements entered");
-    check(probe_writer(writer,epoch)==WriterState::busy,"saturation is not a lost epoch");
+    check(probe_writer(writer,epoch,false)==WriterState::busy,"saturation is not a lost epoch");
     std::atomic<Second> clock=first;
     Quotes provider;
     Watch w;
@@ -140,7 +140,7 @@ void starvation(Connection& fixture,const string& dsn) {
     check(!w.lost && provider.hits==0 && fixture.exec("SELECT FROM jkc_ingest_attempt").empty(),"no claim during starvation");
     clock=first+6;
     a.get();b.get();supervisor.get();
-    check(w.complete && !w.lost && provider.hits==1 && probe_writer(writer,epoch)==WriterState::held,
+    check(w.complete && !w.lost && provider.hits==1 && probe_writer(writer,epoch,false)==WriterState::held,
           "supervisor resumed its first closing slot");
     verify(fixture,1);
     std::cout<<"pool_starvation connections=2 busy_ms=5600 restarts=0 first_close_attempt=1 published=1\n";
@@ -162,13 +162,13 @@ void interrupted_fetch(Connection& fixture,const string& dsn) {
     {
         Pool successor(dsn,2);
         auto other=enter_writer(successor);
-        check(other!=epoch && probe_writer(successor,epoch)==WriterState::lost,"successor cannot validate a stale epoch");
+        check(other!=epoch && probe_writer(successor,epoch,false)==WriterState::lost,"successor cannot validate a stale epoch");
         next.run(successor,fresh,other,clock);
         check(next.complete && !next.lost && fresh.hits==1,"fresh fetch after premature disconnect");
         until([&]{return previous.lost.load();},4s,"old supervisor notices confirmed loss");
         stale.hold=false;
         stalled.get();
-        check(!previous.complete && probe_writer(old,epoch)==WriterState::lost,"new pooled backend does not heal lost ownership");
+        check(!previous.complete && probe_writer(old,epoch,false)==WriterState::lost,"new pooled backend does not heal lost ownership");
         verify(fixture,2);
     }
     Pool restart(dsn,2);
@@ -226,6 +226,74 @@ void interrupted_commit(Connection& fixture,const string& dsn) {
     verify(fixture,2);
     std::cout<<"disconnect_during_commit takeover_wait=1 stale_quotes=0 stale_raw=0 next_attempt=2\n";
 }
+void authority_drift(Connection& fixture,const string& dsn) {
+    Pool worker(dsn,2);
+    auto epoch=enter_writer(worker);
+    reset(fixture,worker,epoch);
+    Queue market(worker,epoch,false);
+    auto denied=[&](const string& grant,const string& revoke) {
+        fixture.exec(grant);
+        auto startup=inspect_startup(worker,day,false);
+        check(startup.at("mode")=="writer_scope" && startup.at("can_start")==false,
+              "privilege drift must disable the market-only worker");
+        check(probe_writer(worker,epoch,false)==WriterState::scope,"live grant recheck");
+        bool refused=false;
+        try {market.claim("realtime",first);} catch(const WriterScope&) {refused=true;}
+        check(refused && fixture.exec("SELECT FROM jkc_ingest_attempt").empty(),
+              "reject a new claim on an over-privileged connection");
+        fixture.exec(revoke);
+        check(probe_writer(worker,epoch,false)==WriterState::held,"exact grants restored");
+    };
+    for (string rule:{"INSERT ON jkc_archive_revision","INSERT(batch_id) ON jkc_archive_revision",
+         "UPDATE(state) ON jkc_archive_revision","INSERT(day) ON jkc_archive_excerpt_release",
+         "UPDATE(first_day) ON jkc_archive_authority","UPDATE(state) ON archive_daily",
+         "UPDATE(activated_at) ON archive_activation","TRIGGER ON jkc_archive_revision"}) {
+        denied("GRANT "+rule+" TO test_market","REVOKE "+rule+" FROM test_market");
+    }
+    denied("GRANT INSERT(receipt) ON jkc_archive_revision TO PUBLIC",
+           "REVOKE INSERT(receipt) ON jkc_archive_revision FROM PUBLIC");
+    Pool other(dsn,1);
+    int pid=0;
+    {
+        auto conn=other.acquire();
+        pid=std::stoi(conn.exec("SELECT pg_backend_pid() id").get(0,"id"));
+    }
+    check(fixture.exec(R"(
+        SELECT pg_terminate_backend(pid) ok FROM pg_stat_activity
+          WHERE pid=$1 AND usename='test_market' AND datname='test_ownership'
+            AND client_addr IS NULL AND state='idle'
+    )",{std::to_string(pid)}).get(0,"ok")=="t","drop spare synthetic PG session");
+    fixture.exec("GRANT INSERT(receipt) ON jkc_archive_revision TO test_market");
+    auto result=probe_writer(other,epoch,false);
+    if (result==WriterState::unknown) result=probe_writer(other,epoch,false);
+    check(result==WriterState::scope,"a fresh pooled session revalidates privileges");
+    Quotes provider;
+    Context ctx{worker,provider,[]{return first;}};
+    bool scope=false;
+    supervise(ctx,[&](const Json& event) {scope=event.value("stage","")=="writer_scope";},epoch,false);
+    check(scope && provider.hits==0,"supervisor stops without a request on scope drift");
+    fixture.exec("REVOKE INSERT(receipt) ON jkc_archive_revision FROM test_market");
+
+    auto job=market.claim("realtime",first);
+    check(job && !job->archive_enabled,"job carries role mode");
+    fixture.exec("CREATE TRIGGER drift_before_publish BEFORE INSERT ON jkc_ingest_quote "
+                 "FOR EACH ROW EXECUTE FUNCTION pause_first_close()");
+    fixture.exec("SELECT pg_advisory_lock(190002,7)");
+    auto writing=std::async(std::launch::async,[&]{
+        try {execute_claim(ctx,*job);return false;} catch(const WriterScope&) {return true;}
+    });
+    until([&]{return !fixture.exec("SELECT FROM pg_locks WHERE classid=190002 AND objid=7 AND NOT granted").empty();},
+          2s,"intercept write before publication");
+    fixture.exec("GRANT INSERT ON jkc_archive_revision TO test_market");
+    fixture.exec("SELECT pg_advisory_unlock(190002,7)");
+    check(writing.get() && fixture.exec("SELECT FROM jkc_ingest_quote").empty()
+         && fixture.exec("SELECT FROM jkc_ingest_original").empty()
+         && fixture.exec("SELECT FROM jkc_ingest_attempt WHERE state='running'").size()==1,
+         "drift during commit rolls back raw bytes, quote and success receipt");
+    fixture.exec("REVOKE INSERT ON jkc_archive_revision FROM test_market");
+    fixture.exec("DROP TRIGGER drift_before_publish ON jkc_ingest_quote");
+    std::cout<<"role_drift preflights=9 new_claims=0 reconnect=refused raw=0 quotes=0 acknowledgements=0\n";
+}
 } // namespace
 int main(int argc,char** argv) {
     try {
@@ -236,9 +304,10 @@ int main(int argc,char** argv) {
         Pool setup(dsn+"test_fixture",1);
         auto fixture=setup.acquire();
         seed(fixture);
-        starvation(fixture,dsn+"test_ingest");
-        interrupted_fetch(fixture,dsn+"test_ingest");
-        interrupted_commit(fixture,dsn+"test_ingest");
+        starvation(fixture,dsn+"test_market");
+        interrupted_fetch(fixture,dsn+"test_market");
+        interrupted_commit(fixture,dsn+"test_market");
+        authority_drift(fixture,dsn+"test_market");
         std::cout<<"PASS isolated writer ownership\n";
         return 0;
     } catch(const std::exception& e) {std::cerr<<"FAILED: "<<e.what()<<'\n';return 1;}

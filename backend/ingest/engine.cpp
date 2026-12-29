@@ -66,15 +66,12 @@ void validate_writer(Pool& pool,bool archives) {
     auto db=pool.acquire();
     Transaction tx(db);
     db.exec("SET TRANSACTION READ ONLY");
+    if (!archive_access(db,archives)) throw FeedError("writer_scope");
     auto access=db.exec(R"(
         SELECT NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
           AND NOT pg_has_role(current_user,d.datdba,'MEMBER')
           AND NOT EXISTS(SELECT FROM pg_class c WHERE c.relnamespace='public'::regnamespace
             AND c.relkind IN ('r','p','m','v') AND pg_has_role(current_user,c.relowner,'MEMBER'))
-          AND NOT has_table_privilege('jkc_archive_authority','INSERT,UPDATE,DELETE,TRUNCATE')
-          AND NOT has_table_privilege('jkc_archive_revision','UPDATE,DELETE,TRUNCATE')
-          AND NOT has_table_privilege('jkc_archive_excerpt_release','INSERT,UPDATE,DELETE,TRUNCATE')
-          AND NOT has_table_privilege('archive_daily','INSERT,UPDATE,DELETE,TRUNCATE')
           AND has_table_privilege('jkc_ingest_job','SELECT') AND has_table_privilege('jkc_ingest_job','INSERT')
           AND has_column_privilege('jkc_ingest_attempt','result','UPDATE')
           AND has_column_privilege('jkc_ingest_recheck','claimed_at','UPDATE')
@@ -83,11 +80,6 @@ void validate_writer(Pool& pool,bool archives) {
           AND has_column_privilege('jkc_ingest_observation','available_at','UPDATE')
           AND has_table_privilege('jkc_ingest_adjusted_check','INSERT')
           AND has_table_privilege('jkc_ingest_est_slot','INSERT')
-          AND (NOT $1::boolean OR has_table_privilege('jkc_archive_revision','INSERT'))
-          AND NOT has_any_column_privilege('jkc_archive_authority','INSERT,UPDATE')
-          AND NOT has_any_column_privilege('jkc_archive_excerpt_release','INSERT,UPDATE')
-          AND NOT has_any_column_privilege('jkc_archive_revision','UPDATE')
-          AND NOT has_any_column_privilege('archive_daily','INSERT,UPDATE')
           AND NOT has_any_column_privilege('jkc_ingest_original','UPDATE')
           AND NOT has_table_privilege('jkc_ingest_original','DELETE,TRUNCATE')
           AND has_table_privilege('jkc_ingest_original','INSERT')
@@ -95,7 +87,7 @@ void validate_writer(Pool& pool,bool archives) {
           AND has_table_privilege('fund_daily','INSERT')
           AND has_column_privilege('fund_daily','fetch_batch_id','UPDATE') AS allowed
         FROM pg_roles r CROSS JOIN pg_database d WHERE r.rolname=current_user AND d.datname=current_database()
-    )",{archives?"true":"false"});
+    )");
     if (access.size()!=1 || access.get(0,"allowed")!="t") throw FeedError("writer_scope");
     tx.commit();
 }
@@ -106,6 +98,8 @@ Json execute_claim(Context& ctx,const Job& j) {
     Outcome outcome{"failed",Json::object(),true};
     try {
         outcome=execute(ctx,j);
+    } catch(const WriterScope&) {
+        throw;
     } catch(const WriterLost&) {
         throw;
     } catch(const DbError& e) {
@@ -149,11 +143,13 @@ std::string enter_writer(Pool& pool) {
     return epoch;
 }
 
-WriterState probe_writer(Pool& pool,const std::string& epoch) {
+WriterState probe_writer(Pool& pool,const std::string& epoch,bool archives) {
     if (epoch.empty()) return WriterState::lost;
     try {
         auto db=pool.acquire(150ms);
-        return writer_current(db,epoch)?WriterState::held:WriterState::lost;
+        return writer_current(db,epoch,archives)?WriterState::held:WriterState::lost;
+    } catch(const WriterScope&) {
+        return WriterState::scope;
     } catch(const DbError& e) {
         // 53300 includes the local bounded-pool acquire timeout. Neither a
         // pool stall nor a broken TCP session proves another holder exists.
@@ -171,11 +167,12 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
     unsigned errors=0,stalls=0;
     bool initialized=false;
     auto verify_at=std::chrono::steady_clock::now();
-    auto disown=[&] {
-        if (!lost.exchange(true)) sink(error_event("writer_lost"));
+    auto disown=[&](View why="writer_lost") {
+        if (!lost.exchange(true)) sink(error_event(why));
     };
     auto consume=[&](auto& task) {
         try {sink(task.get());}
+        catch(const WriterScope&) {disown("writer_scope");}
         catch(const WriterLost&) {disown();}
         catch(const std::exception&) {sink(error_event("unacknowledged"));}
     };
@@ -194,7 +191,8 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
         }
         if (ctx.stopping()) break;
         if (!epoch.empty() && (!initialized || stalls || std::chrono::steady_clock::now()>=verify_at)) {
-            const auto state=probe_writer(ctx.pool,epoch);
+            const auto state=probe_writer(ctx.pool,epoch,archives);
+            if (state==WriterState::scope) {disown("writer_scope");break;}
             if (state==WriterState::lost) {disown();break;}
             if (state!=WriterState::held) {
                 hold(state==WriterState::busy?"pool_busy":"writer_unknown");
@@ -229,7 +227,8 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
                 tasks.emplace(lane,std::async(std::launch::async,[&ctx,job=*j]{return execute_claim(ctx,job);}));
             }
             errors=stalls=0;
-        } catch (const WriterLost&) {disown();break;}
+        } catch (const WriterScope&) {disown("writer_scope");break;}
+          catch (const WriterLost&) {disown();break;}
           catch (const FeedError&) {throw;}
           catch (const DbError& e) {
             if (e.sqlstate()=="53300" || e.sqlstate()=="55P03") {hold("pool_busy");continue;}

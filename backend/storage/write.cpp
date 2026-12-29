@@ -1,4 +1,5 @@
 #include "archive_plan.hpp"
+#include "jkc/dated_trade.hpp"
 
 namespace jkc::archive {
 namespace {
@@ -54,7 +55,7 @@ AND (d.fetch_batch_id IS NULL OR
 RETURNING code
 )SQL";
 
-constexpr auto readback = R"SQL(
+const auto readback = R"SQL(
 WITH input AS (
     SELECT * FROM jsonb_to_recordset($1::jsonb) AS r(
         code varchar(6), trade_date date, close numeric, volume bigint, amount numeric,
@@ -79,9 +80,8 @@ WHERE nullif(btrim(d.fetch_batch_id),'') IS NOT NULL
         AND d.high IS NULL AND d.low IS NULL AND d.premium_rate IS NULL AND d.change_pct IS NULL
         AND d.volume=0 AND d.amount=0 AND coalesce(d.turnover_rate,0)=0
         AND d.suspension_status='unknown')
-    OR (d.close>0 AND d.close<'Infinity'::numeric
-        AND ((d.data_source IN ('tencent_kline','eastmoney_kline','akshare') AND (d.volume IS NULL OR d.volume>0))
-            OR (d.data_source='qt_close' AND d.volume>0))
+    OR ()SQL"+trade::dated_trade_sql+R"SQL(
+        AND d.data_source IN ('tencent_kline','eastmoney_kline','akshare','qt_close')
         AND d.premium_rate IS NOT DISTINCT FROM round((d.close-d.nav)*100/nullif(d.nav,0),4)))
 )SQL";
 } // namespace

@@ -1,4 +1,6 @@
 #include "market.hpp"
+#include "jkc/price_evidence.hpp"
+#include "jkc/dated_trade.hpp"
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -102,18 +104,15 @@ Json chart(Pool& pool,const std::string& code,int days) {
     auto db=pool.acquire();
     auto rows=db.exec(R"SQL(
         WITH series AS NOT MATERIALIZED (
-            SELECT trade_date,close,data_source,nav,nav_date,nav_type,volume,amount,change_pct,
+            SELECT trade_date,open,high,low,close,data_source,nav,nav_date,nav_type,volume,amount,change_pct,
                    float_share,turnover_rate,suspension_status FROM fund_daily WHERE code=$1
         ), window_days AS MATERIALIZED (
             SELECT * FROM series WHERE trade_date<=current_date
             ORDER BY trade_date DESC LIMIT $2
         ), before_window AS (
-            SELECT * FROM series
+            SELECT * FROM series d
             WHERE trade_date<(SELECT min(trade_date) FROM window_days)
-              AND suspension_status IS DISTINCT FROM 'suspended'
-              AND COALESCE(close>0 AND close<'Infinity'::numeric
-               AND lower(btrim(coalesce(data_source,''))) !~ '(^fallback$|qfq|hfq|前复权|后复权|^复权$|(^|[^a-z])adjusted([^a-z]|$))'
-               AND (volume>0 OR (volume IS NULL AND lower(btrim(coalesce(data_source,''),E' \t\r\n'))<>'qt_close')),false)
+              AND )SQL"+trade::dated_trade_sql+R"SQL(
             ORDER BY trade_date DESC LIMIT 2
         ), daily AS (
             SELECT *,true AS show FROM window_days UNION ALL SELECT *,false AS show FROM before_window
@@ -121,7 +120,7 @@ Json chart(Pool& pool,const std::string& code,int days) {
         SELECT d.show,to_jsonb(r) AS point,to_jsonb(e) AS estimate
         FROM daily d
         CROSS JOIN LATERAL (
-            SELECT d.trade_date AS date,d.close,d.data_source AS price_source,d.nav,d.nav_date,d.nav_type,
+            SELECT d.trade_date AS date,d.open,d.high,d.low,d.close,d.data_source AS price_source,d.nav,d.nav_date,d.nav_type,
                 d.volume,d.amount,d.change_pct,d.float_share,d.turnover_rate,d.suspension_status,
                 CASE WHEN lower(btrim(coalesce(d.data_source,'')))='fallback' THEN 'fallback'
                     WHEN lower(btrim(d.data_source)) ~ '(qfq|hfq|前复权|后复权|^复权$|(^|[^a-z])adjusted([^a-z]|$))'
@@ -144,6 +143,11 @@ Json chart(Pool& pool,const std::string& code,int days) {
         auto r=rows.json(i,"point");
         const auto est=rows.json(i,"estimate");
         const bool traded=stored_price(r);
+        const auto evidence=trade::inspect(r);
+        if (evidence==trade::Evidence::rounded) r["amount"]=nullptr;
+        if (evidence==trade::Evidence::conflict)
+            for (auto k:{"volume","amount","turnover_rate","change_pct"}) r[k]=nullptr;
+        for (auto k:{"open","high","low"}) r.erase(k);
         if (r.at("nav_type")!="confirmed" || !positive(r["nav"]) ||
             !r["nav_date"].is_string() || r["nav_date"]>r["date"]) {
             r["nav"]=nullptr;

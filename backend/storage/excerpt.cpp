@@ -1,4 +1,5 @@
 #include "archive_plan.hpp"
+#include "jkc/dated_trade.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -209,14 +210,10 @@ void add_reviewed(Connection& db,const Json& packet,Plan& p,Json& proofs) {
             SELECT trade_date FROM trade_calendar WHERE is_trading AND trade_date<$1
             ORDER BY trade_date DESC LIMIT 5
         )
-        SELECT DISTINCT ON(k.code) k.code,k.trade_date,k.close,k.volume,k.data_source
-        FROM fund_daily k JOIN recent USING(trade_date)
-        WHERE k.code IN (SELECT jsonb_array_elements_text($2::jsonb)) AND k.close>0
-          AND k.close<'Infinity'::numeric AND (k.volume>0 OR (k.volume IS NULL AND
-          k.data_source IS DISTINCT FROM 'qt_close'))
-          AND lower(btrim(coalesce(k.data_source,''))) !~
-              '(^fallback$|qfq|hfq|前复权|后复权|^复权$|(^|[^a-z])adjusted([^a-z]|$))'
-        ORDER BY k.code,k.trade_date DESC
+        SELECT DISTINCT ON(d.code) d.code,d.trade_date,d.close,d.volume,d.data_source
+        FROM fund_daily d JOIN recent USING(trade_date)
+        WHERE d.code IN (SELECT jsonb_array_elements_text($2::jsonb)) AND )SQL"+trade::dated_trade_sql+R"SQL(
+        ORDER BY d.code,d.trade_date DESC
     )SQL",{p.day,codes.dump()});
     std::map<std::string,std::size_t> previous;
     for (std::size_t i=0;i<prior.size();++i) previous.emplace(prior.get(i,"code"),i);

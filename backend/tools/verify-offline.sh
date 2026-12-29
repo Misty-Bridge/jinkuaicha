@@ -69,6 +69,9 @@ for current in "${profiles[@]}"; do
     cmake --build "$build" --parallel "$jobs"
     flock -x -w 600 9
     ctest --test-dir "$build" --no-tests=error --output-on-failure -j1
+    if [[ "$current" == market ]]; then
+        python3 -I -B tools/verify-market-read.py "$build/jkc_server"
+    fi
     if [[ "$current" == full ]]; then
         BUILD="$build" bash ingest/tests/local.sh
     fi

@@ -1,3 +1,4 @@
+#include "jkc/ingest/trade.hpp"
 #include "jkc/ingest/nav.hpp"
 #include <algorithm>
 #include <map>
@@ -106,25 +107,19 @@ Json save_nav(Connection& db,const Job& j,const Json& items) {
     // Date is authoritative. An LSJZ-only row is explicitly unknown even if
     // an older installation's DEFAULT says trading. Conflict updates never touch trading state.
     auto changed=db.exec(R"(
-        INSERT INTO fund_daily(code,trade_date,nav,nav_date,nav_type,nav_source,premium_rate,suspension_status)
+        INSERT INTO fund_daily AS d(code,trade_date,nav,nav_date,nav_type,nav_source,premium_rate,suspension_status)
         SELECT n.code,n.nav_date,n.nav,n.nav_date,'confirmed','lsjz',NULL,'unknown'
           FROM jsonb_array_elements_text($2::jsonb) c
           JOIN jkc_ingest_nav_order n ON n.code=c.value AND n.batch_id=$1
         ORDER BY n.code
         ON CONFLICT(code,trade_date) DO UPDATE SET
           nav=excluded.nav,nav_date=excluded.nav_date,nav_type='confirmed',nav_source='lsjz',
-          premium_rate=CASE WHEN fund_daily.close>0 AND fund_daily.close<'Infinity'::numeric
-            AND fund_daily.volume IS DISTINCT FROM 0 AND fund_daily.data_source IS DISTINCT FROM 'fallback'
-            AND fund_daily.suspension_status IS DISTINCT FROM 'suspended'
-            AND (fund_daily.data_source IS DISTINCT FROM 'qt_close' OR fund_daily.volume>0)
-            THEN round((fund_daily.close-excluded.nav)/excluded.nav*100,4) END, updated_at=clock_timestamp()
-        WHERE (fund_daily.nav,fund_daily.nav_date,fund_daily.nav_type,fund_daily.nav_source,fund_daily.premium_rate)
+          premium_rate=CASE WHEN )"+dated_trade_sql+R"(
+            THEN round((d.close-excluded.nav)/excluded.nav*100,4) END, updated_at=clock_timestamp()
+        WHERE (d.nav,d.nav_date,d.nav_type,d.nav_source,d.premium_rate)
           IS DISTINCT FROM (excluded.nav,excluded.nav_date,'confirmed'::varchar,'lsjz'::varchar,
-            CASE WHEN fund_daily.close>0 AND fund_daily.close<'Infinity'::numeric
-            AND fund_daily.volume IS DISTINCT FROM 0 AND fund_daily.data_source IS DISTINCT FROM 'fallback'
-            AND fund_daily.suspension_status IS DISTINCT FROM 'suspended'
-            AND (fund_daily.data_source IS DISTINCT FROM 'qt_close' OR fund_daily.volume>0)
-            THEN round((fund_daily.close-excluded.nav)/excluded.nav*100,4) END)
+            CASE WHEN )"+dated_trade_sql+R"(
+            THEN round((d.close-excluded.nav)/excluded.nav*100,4) END)
     )",p);
     auto check=db.exec(R"(
         SELECT count(*) n FROM jsonb_array_elements_text($2::jsonb) c
@@ -132,9 +127,7 @@ Json save_nav(Connection& db,const Job& j,const Json& items) {
         JOIN fund_daily d ON d.code=s.code AND d.trade_date=s.nav_date
          WHERE d.nav_date=d.trade_date AND d.nav=s.nav AND d.nav_type='confirmed' AND d.nav_source='lsjz'
           AND d.premium_rate IS NOT DISTINCT FROM CASE
-            WHEN d.close>0 AND d.close<'Infinity'::numeric AND d.volume IS DISTINCT FROM 0
-             AND d.data_source IS DISTINCT FROM 'fallback' AND d.suspension_status IS DISTINCT FROM 'suspended'
-             AND (d.data_source IS DISTINCT FROM 'qt_close' OR d.volume>0)
+            WHEN )"+dated_trade_sql+R"(
             THEN round((d.close-s.nav)/s.nav*100,4) END
     )",p);
     if (std::stoul(check.get(0,"n"))!=names.size()) throw FeedError("nav_readback");
@@ -145,10 +138,8 @@ Json save_nav(Connection& db,const Job& j,const Json& items) {
             JOIN jkc_ingest_nav_order o ON o.code=c.value AND o.batch_id=$1
             JOIN LATERAL (
               SELECT d.trade_date,d.xmin,d.nav_date FROM fund_daily d
-               WHERE d.code=o.code AND d.trade_date>o.nav_date AND d.close>0 AND d.close<'Infinity'::numeric
-                 AND d.volume IS DISTINCT FROM 0 AND d.data_source IS DISTINCT FROM 'fallback'
-                 AND (d.data_source IS DISTINCT FROM 'qt_close' OR d.volume>0)
-                 AND d.suspension_status IS DISTINCT FROM 'suspended'
+               WHERE d.code=o.code AND d.trade_date>o.nav_date AND d.trade_date<=$3::date
+                 AND )"+dated_trade_sql+R"(
                ORDER BY d.trade_date DESC LIMIT 1
             ) last ON true
             WHERE (last.nav_date IS NULL OR last.nav_date<=o.nav_date)
@@ -161,7 +152,7 @@ Json save_nav(Connection& db,const Job& j,const Json& items) {
         FROM eligible o WHERE d.code=o.code AND d.trade_date=o.td AND d.xmin=o.version
           AND (d.nav,d.nav_date,d.nav_type,d.nav_source,d.premium_rate) IS DISTINCT FROM
               (o.nav,o.nav_date,'confirmed'::varchar,'lsjz'::varchar,round((d.close-o.nav)/o.nav*100,4))
-    )",p);
+    )",{p[0],p[1],j.day});
     db.exec(R"(
         WITH data AS (
           SELECT o.*, jsonb_build_object('nav',o.nav,'purchase_status',o.purchase_status,

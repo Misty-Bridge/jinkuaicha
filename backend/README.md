@@ -15,6 +15,7 @@ bash backend/tools/verify-offline.sh
 - 可在命令末尾追加 `full`、`market` 或 `identity` 单独复现。默认单任务编译，`JKC_BUILD_JOBS` 可设为 1 至 4。测试串行使用同一份检出目录的运行锁。
 - 测试以合成记录新建临时数据库，PostgreSQL 和 Redis 仅用临时 Unix 套接字，HTTP 仅在本机回环。无需提供账户、业务数据库地址或上游配置。脚本清除继承的业务连接变量，不安装依赖，不部署。需要操作系统层的断网保证时，在仅启用回环的隔离环境中执行。
 - 建议以非特权用户运行。临时目录与构建盘须可执行，系统需要可用的 `/tmp` 和回环设备。以 root 执行时，临时数据库会降权至 `nobody`。请确保该用户能访问相关可执行文件及其父目录。
+- 行情版还会在空白 PG14 上验证仅开放所需列的只读角色、Unix peer、无采集表和不完整日期索引。此项保留 1800 毫秒的单条语句时限。
 - 本入口覆盖后端离线验证。浏览器、前端打包、历史备份恢复及上线前与目标系统的兼容检查单独执行。
 
 ## 干净环境依赖
@@ -35,6 +36,8 @@ build="$(mktemp -d)"
 cmake -S backend -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DJKC_SERVER_PROFILE=market
 cmake --build "$build" --target jkc_server --parallel 1
 ~~~
+
+另可在上述行情版构建完成后运行 `python3 -I -B backend/tools/verify-market-read.py "$build/jkc_server" --history`。它会在独立临时 PG14 中构造约 267 万条合成历史行，重启临时库并启动新的行情进程后读取两板。运行前请保证非特权测试进程能执行该文件、临时目录有足够的可用空间，并按上文设置数据库和 Redis 工具路径。它不会清理操作系统缓存，也不会接触既有服务。
 
 编译身份版时在新的构建目录改用 `-DJKC_SERVER_PROFILE=identity`。默认 `full` 可生成完整 HTTP 服务、`jkc_archive`、`jkc_worker`、`jkc_identity_import` 与 `jkc_mail`。只需归档工具时使用
 
@@ -60,6 +63,14 @@ cmake --build "$archive_build" --target jkc_archive --parallel 1
 - 身份使用独立库的 [身份表](identity/schema.sql) 与 [分角色授权](identity/grants.sql)。注册、邮件、头像和管理写操作默认关闭。独立发信程序还需显式指定链接使用的 HTTPS 站点 `JKC_MAIL_PUBLIC_ORIGIN`，并确保站点在 HTTP 服务允许列表中。在回环测试中只构造模拟邮件。不要为了使就绪检查通过而手工解除迁入隔离。
 - 公式与预警使用第三个库的 [模块表](storage/modules.sql)。[服务最小授权模板](storage/service-grants.sql) 使用 psql 变量 `target_role` 和 `profile`。行情只读用 `market`，受限诊断用 `observer`，独立模块核验会话用 `verifier`，规则读写用 `rules`，启用评估须授予 `evaluate` 对应权限。模板仅向既有独立角色追加指定权限，须另查角色继承、PUBLIC 与已有授权。
 - 默认不开预警评估、缓存清除或物化视图刷新。评估需 `JKC_ALERT_EVALUATION=1`，本地事件记录与对外通知分开。受限维护还需管理员权限及独立开关。PostgreSQL 14 并发刷新物化视图所需的 TEMP 权限仅考虑授予独立维护角色。服务不会自动运行采集任务，数据库结构由有权的维护者单独准备。
+
+## 日线与报价的成交口径
+
+- 独立日 K 的成交量或成交额可以缺失。来自报价的收盘价须有正的整手成交量。显式零手、停牌和已核实无成交的记录不计实价。负量额、无效数和收盘或开盘超出已给高低价区间的记录不用于行情、溢价、滚动均值或预警。
+- 腾讯报价字段 35 提供价、手数和元级成交额，字段 37 以万元计。实测零金额与正量矛盾。旧的腾讯日线和报价可能只保留万元取整值。当成交量为正，且 `max(已给的成交价、开盘价、最高价) × (手数 + 1) × 100 < 10000 元`，才允许把该零值按缺额处理。判断使用四位小数价格，边界相等时拒绝。接口返回空金额，保留旧日线原值，不推算成交额。
+- 同一代码的有效独立日线优先于受损报价。无效日线的已确认净值仍可读取，矛盾记录留待核查。归档预演和事务内写后复核使用相同口径。实价覆盖低于 95% 时不写行情。
+- 整板在同一只读快照生成。有以交易日为首列的有效普通 B-tree 索引时，先取不晚于目标日的三个最近入库日期，筛选量价、净值及最近三笔合规成交，证据不足的代码再回查历史。无日期索引时按代码和交易日查找。两个入口保留停牌、零成交和晚到净值语义。仅在这一事务内关闭 JIT，沿用角色的查询时限。无需暖机、建表或提升权限。
+- [JSON 判定](include/jkc/price_evidence.hpp) 与 [日线查询谓词](include/jkc/dated_trade.hpp) 分别处理批次和历史数据库。更改时同步更新 [按日切片](api/board.sql) 与 [按码查询](api/board_by_code.sql)，CMake 检查滚动窗口的谓词是否一致。边界回归见 [交易测试](tests/README.md)。
 
 ## 归档与故障恢复
 

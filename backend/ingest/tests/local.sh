@@ -18,15 +18,16 @@ trap cleanup EXIT
     -o "-h '' -k $base -p 25434 -c timezone=UTC" start >/dev/null
 pg=(psql -v ON_ERROR_STOP=1 -q -X -h "$base" -p 25434 -U test_fixture)
 "${pg[@]}" -d postgres -c "CREATE ROLE test_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
+"${pg[@]}" -d postgres -c "CREATE ROLE test_market LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
 setup_pg() {
-    local dbname=$1 grants=worker-grants.sql
-    if [ "$dbname" = test_ownership ]; then grants=worker-market-grants.sql; fi
+    local dbname=$1 grants=worker-grants.sql role=test_ingest
+    if [[ $dbname = test_ownership || $dbname = test_profile ]]; then grants=worker-market-grants.sql; role=test_market; fi
     "${pg[@]}" -d postgres -c "CREATE DATABASE $dbname"
     "${pg[@]}" -d "$dbname" -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC; REVOKE TEMPORARY ON DATABASE $dbname FROM PUBLIC" \
         -f ../storage/schema.sql -f schema.sql -f worker.sql -f ../storage/archive.sql \
-        -v worker=test_ingest -f "$grants"
+        -v worker="$role" -f "$grants"
     local restricted
-    restricted=$(psql -qAtX -h "$base" -p 25434 -U test_ingest -d "$dbname" -c "
+    restricted=$(psql -qAtX -h "$base" -p 25434 -U "$role" -d "$dbname" -c "
         SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolbypassrls)
           AND NOT has_schema_privilege('public','CREATE')
           AND NOT has_database_privilege(current_database(),'TEMP')
@@ -46,6 +47,7 @@ run_fixture() {
 }
 setup_pg test_ingest
 setup_pg test_recovery
+setup_pg test_profile
 export JKC_TEST_RECOVERY=1
 if [ -x "$BUILD/ingest/jkc_ingest_lease" ]; then
     setup_pg test_lease
@@ -59,7 +61,7 @@ run_fixture "$BUILD/ingest/jkc_ingest_tests" --synthetic "$base"
 if [ -x "$BUILD/ingest/jkc_worker" ]; then
     cli() {
         JKC_DATABASE_URL="host=$base port=25434 user=test_ingest dbname=test_ingest" \
-            JKC_INGEST_ENABLED=0 "$BUILD/ingest/jkc_worker" "$@"
+            JKC_INGEST_ENABLED=0 JKC_INGEST_ARCHIVE_ENABLED=1 "$BUILD/ingest/jkc_worker" "$@"
     }
     "${pg[@]}" -d postgres -c "CREATE DATABASE test_empty"
     inspect_empty() {

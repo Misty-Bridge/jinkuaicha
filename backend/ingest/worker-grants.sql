@@ -72,10 +72,12 @@ DO $guard$
 DECLARE
     target text := current_setting('jkc.ingest_role');
 BEGIN
-    IF has_table_privilege(target,'jkc_archive_authority','INSERT, UPDATE, DELETE, TRUNCATE')
-       OR has_table_privilege(target,'jkc_archive_excerpt_release','INSERT, UPDATE, DELETE, TRUNCATE')
-       OR has_table_privilege(target,'jkc_archive_revision','UPDATE, DELETE, TRUNCATE')
-       OR has_table_privilege(target,'archive_daily','INSERT, UPDATE, DELETE, TRUNCATE')
+    IF has_table_privilege(target,'jkc_archive_authority','INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
+       OR has_table_privilege(target,'jkc_archive_excerpt_release','INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
+       OR has_table_privilege(target,'jkc_archive_revision','UPDATE, DELETE, TRUNCATE, TRIGGER')
+       OR has_table_privilege(target,'archive_daily','INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
+       OR has_table_privilege(target,to_regclass('public.archive_activation'),'DELETE, TRUNCATE, TRIGGER')
+       OR has_any_column_privilege(target,to_regclass('public.archive_activation'),'INSERT, UPDATE')
        OR has_any_column_privilege(target,'jkc_archive_authority','INSERT, UPDATE')
        OR has_any_column_privilege(target,'jkc_archive_excerpt_release','INSERT, UPDATE')
        OR has_any_column_privilege(target,'jkc_archive_revision','UPDATE')

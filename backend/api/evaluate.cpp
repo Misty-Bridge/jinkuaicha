@@ -1,4 +1,5 @@
 #include "alert_rules.hpp"
+#include "jkc/price_evidence.hpp"
 #include <set>
 
 namespace jkc::api {
@@ -53,6 +54,7 @@ void live_inputs(Inputs& out,const Board& board,const std::string& day,long long
             field(row,"price_basis")!="quote" || field(row,"is_suspended")==true ||
             !positive(field(row,"volume")) || !positive(field(row,"realtime_price")) ||
             field(row,"price")!=field(row,"realtime_price")) continue;
+        if (!trade::priced(trade::inspect(row,true))) continue;
         auto time=clock_us(*stamp,day);
         if (time<33900*second || time>now || now-time>360*second ||
             (now>=46800*second && time<46800*second)) continue;
@@ -66,7 +68,7 @@ void settled_inputs(Inputs& out,Pool& pool,const std::string& today,bool prior) 
     auto db=pool.acquire();
     auto result=db.exec(R"SQL(
         SELECT to_jsonb(v) AS item FROM (
-            SELECT d.code,d.trade_date,d.close,d.volume,d.amount,d.turnover_rate,d.change_pct,
+            SELECT d.code,d.trade_date,d.open,d.high,d.low,d.close,d.volume,d.amount,d.turnover_rate,d.change_pct,
                 d.nav,d.nav_date,d.nav_type,d.premium_rate,d.data_source,d.fetch_batch_id
             FROM fund_daily d JOIN fund_info f USING(code) JOIN trade_calendar c USING(trade_date)
             WHERE d.trade_date=$1::date-$2::integer AND c.is_trading AND btrim(f.name)<>''
@@ -82,6 +84,7 @@ void settled_inputs(Inputs& out,Pool& pool,const std::string& today,bool prior) 
         if (!fund_code(code) || !stored_price(row) || !positive(field(row,"volume"))) continue;
         auto day=row.at("trade_date").get<std::string>();
         auto batch=optional_text(row,"fetch_batch_id");
+        if (trade::inspect(row)==trade::Evidence::rounded) row["amount"]=nullptr;
         row["price"]=row.at("close");
         comparable(row,day);
         // A day bar has no intraday timestamp. Do not invent one for the event.

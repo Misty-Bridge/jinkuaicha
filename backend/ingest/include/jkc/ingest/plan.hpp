@@ -32,6 +32,7 @@ struct Job : Plan {
     std::int64_t id{};
     int attempt{};
     std::string writer_epoch;
+    bool archive_enabled = true;
     std::string batch_id() const;
 };
 std::vector<Plan> plan_day(const std::string& day, std::optional<bool> trading);

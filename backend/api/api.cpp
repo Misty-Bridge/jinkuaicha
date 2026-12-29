@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include "jkc/dated_trade.hpp"
 #if !JKC_IDENTITY_ONLY
 #include "market.hpp"
 #endif
@@ -223,7 +224,8 @@ void register_health(Server& server,Pool* market,Pool* identity,Pool* modules) {
                 SELECT (SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND trade_date<=current_date) AS day,
                     EXISTS(SELECT 1 FROM fund_category c JOIN fund_info i USING(code)
                            WHERE c.category IN ('LOF','ETF') AND btrim(i.name)<>'') AS roster,
-                    EXISTS(SELECT 1 FROM fund_daily WHERE trade_date<=current_date AND close>0) AS prices
+                    EXISTS(SELECT 1 FROM fund_daily d WHERE trade_date<=current_date AND
+                            )SQL"+trade::dated_trade_sql+R"SQL() AS prices
             )SQL");
             if (!state.maybe(0,"day") || state.get(0,"roster")!="t" || state.get(0,"prices")!="t")
                 throw Error(503,"行情数据尚未就绪");

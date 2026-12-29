@@ -28,9 +28,11 @@ void rejects(Fn&& fn, const char* detail) {
     throw std::runtime_error(detail);
 }
 #include "estimate.inc"
+#include "turnover.inc"
 #include "recovery.inc"
 void unit() {
     estimate_unit();
+    turnover_unit();
     {
         Readers workers(3);
         std::array<std::thread::id,3> ids;
@@ -101,12 +103,14 @@ struct Fixture : Source {
         }
         if (feed==Feed::fee) {
             if (fail_fee && key=="510011") throw FeedError("timeout");
-            return "<table><tr><td>日累计申购限额</td><td>1.2万元</td></tr></table>"
+            return "<title>合成("+std::string(key)+")基金费率</title>"
+                   "<table><tr><td>日累计申购限额</td><td>1.2万元</td></tr></table>"
                    "申购费率<table><tbody><tr><td><strike>0.8%</strike>0.2%</td></tr></tbody></table>"
                    "赎回费率<table><tbody><tr><td>0.5%</td></tr></tbody></table>";
         }
         if (feed==Feed::holdings)
-            return R"(var apidata={content:"2026年第2季度<table><tr><td>1</td><td>600001</td><td>合成</td><td>0</td><td>0</td><td>0</td><td>2.6%</td></tr></table>",arryear:[]})";
+            return R"(var apidata={content:"<a href='https://fund.eastmoney.com/)"+std::string(key)+
+                   R"(.html'>样本</a>2026年第2季度<table><tr><td>1</td><td>600001</td><td>合成</td><td>0</td><td>0</td><td>0</td><td>2.6%</td></tr></table>",arryear:[]})";
         throw FeedError("unexpected_fixture");
     }
     void pause(int) override {}
@@ -169,7 +173,8 @@ struct Quotes : Source {
             v[2]=std::string(symbol.substr(2));
             v[3]="1.236";v[4]="1.236";v[6]=i<weak?"0":"57";
             v[37]=i<weak?"0":"2.1201";v[30]=stamp;v[32]="0";
-            if (missing && !i) v[6]="";
+            if (missing && !i) {v[6]=""; v[37]="";}
+            if (symbol=="sz160003") {v[35]="1.236/57/7012.36";v[37]="1";}
             bytes+="v_"+std::string(symbol)+"=\"";
             for(std::size_t n=0;n<v.size();++n) bytes+=(n?"~":"")+v[n];
             bytes+="\";\n";
@@ -222,6 +227,9 @@ void realtime_test(Pool& pool,Pool& setup,Second day) {
         auto row=db.exec("SELECT quotes FROM jkc_ingest_quote WHERE phase='closing'").json(0,"quotes");
         check(row["160001"]["volume"].is_null() && row["160001"]["is_suspended"].is_null(),"quantity absent not zero");
         check(row["160002"]["realtime_amount"]==21201 && row["160002"]["volume"]==57,"wan to CNY, lots");
+        check(row["160003"]["realtime_amount"]==7012.36 &&
+              row["160003"]["amount_source"]=="qt_35_cny" && row["160003"]["amount_37_wan"]=="1",
+              "exact amount and coarser source retained on published quote");
         check(close.counts["raw_retained"]==1 && close.counts["raw_skipped"]==0,"accepted closing bytes only");
         check(db.exec(R"(
            SELECT FROM jkc_ingest_original r JOIN jkc_ingest_quote q USING(day)
@@ -534,6 +542,7 @@ void worker_test(Pool& pool,Pool& setup) {
           proof.at("observed_at")==iso_time(now) && repeated.counts.at("raw_skipped")==0,
           "identical bytes keep both the first capture and the current observation");
 }
+#include "profile.inc"
 void database(Pool& pool,Pool& setup) {
     validate_writer(pool);
     rejects([&]{validate_writer(setup);},"never run ingestion as an owner");
@@ -607,6 +616,11 @@ int main(int argc,char** argv) {
                 Pool writer(base+"test_ingest",2);
                 Pool fixture(base+"test_fixture",1);
                 recovery(writer,fixture,base+"test_ingest");
+                auto profile="host="+std::string(argv[2])+" port=25434 dbname=test_profile user=";
+                Pool market(profile+"test_market",2);
+                Pool owner(profile+"test_fixture",1);
+                profile_history(market,owner);
+                turnover_database(market,owner);
             }
         } else if (argc!=1) throw std::runtime_error("invalid arguments");
         std::cout<<"PASS "<<checks<<" ingest checks\n";

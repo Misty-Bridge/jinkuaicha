@@ -2,6 +2,7 @@ struct AssetFixture : Source {
     std::string time="20261229150000";
     int calls=0;
     bool broken=false;
+    bool precise=false;
     std::function<void()> after_read;
     std::string get(Feed f,std::string_view key,int) override {
         if (f!=Feed::assets) throw FeedError("unexpected");
@@ -15,6 +16,7 @@ struct AssetFixture : Source {
             fields[3]=index?"1.01":"1.02"; fields[4]="1.00";
             fields[6]="5";fields[30]=time;fields[32]=index?"1.00":"2.00";
             fields[37]="1.234567";
+            if (precise && symbol=="sh600001") {fields[35]="1.02/5/511.02";fields[37]="0";}
             bytes+="v_"+std::string(symbol)+"=\"";
             for (std::size_t n=0;n<fields.size();++n) bytes+=(n?"~":"")+fields[n];
             bytes+="\";\n";
@@ -64,6 +66,7 @@ void estimate_unit() {
 }
 void estimate_test(Pool& pool,Pool& setup,Second day) {
     AssetFixture src;
+    src.precise=true;
     auto now=day+at(15,5);
     Context ctx{pool,src,[&]{return now;}};
     Queue q(pool);
@@ -95,7 +98,10 @@ void estimate_test(Pool& pool,Pool& setup,Second day) {
         auto db=pool.acquire();
         check(db.exec(R"(
             SELECT FROM asset_daily a JOIN jkc_ingest_fact f ON f.code=a.code AND f.day=a.trade_date
-             WHERE a.code='600001' AND a.trade_date='2026-12-29' AND a.volume=5 AND a.amount=12345.67
+             WHERE a.code='600001' AND a.trade_date='2026-12-29' AND a.volume=5 AND a.amount=511.02
+               AND f.value->>'amount_source'='qt_35_cny'
+               AND (f.value->>'original_amount_10000_CNY')::numeric=0
+               AND (f.value->>'original_amount_CNY')::numeric=511.02
                AND a.close=1.02 AND a.change_pct=2 AND f.kind='asset_daily'
                AND f.source_at='2026-12-29T15:00:00+08:00' AND f.observed_at='2026-12-29T15:05:00+08:00'
         )").size()==1,"daily amount, volume and separate clocks");

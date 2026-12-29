@@ -1,5 +1,8 @@
 #include "archive_plan.hpp"
+#include "jkc/price_evidence.hpp"
+#include "jkc/dated_trade.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 
 namespace jkc::archive {
@@ -148,10 +151,8 @@ Result read_facts(Connection& db, const Plan& p) {
             SELECT trade_date FROM trade_calendar WHERE trade_date<$1 AND is_trading
             ORDER BY trade_date DESC LIMIT 5
         ), active AS MATERIALIZED (
-            SELECT DISTINCT k.code FROM recent JOIN fund_daily k USING(trade_date)
-            WHERE k.close>0 AND k.close<'Infinity'::numeric AND k.volume IS DISTINCT FROM 0
-              AND (k.data_source IS DISTINCT FROM 'qt_close' OR k.volume>0)
-              AND k.data_source IS DISTINCT FROM 'fallback'
+            SELECT DISTINCT d.code FROM recent JOIN fund_daily d USING(trade_date)
+            WHERE )SQL"+trade::dated_trade_sql+R"SQL(
         )
         SELECT r.code, f.name, f.fund_type, )SQL"+listed+R"SQL( AS listed,
                a.code IS NOT NULL AS active, to_jsonb(d) AS daily, to_jsonb(n) AS latest
@@ -192,17 +193,13 @@ bool zero_shape(const Json& d) {
     return true;
 }
 bool valid_daily(const Json& d) {
-    if (d.is_null() || !positive(d.at("close")) || d.at("suspension_status")=="suspended") return false;
+    if (!trade::priced(trade::inspect(d))) return false;
     const auto& source=d.at("data_source");
-    const auto& vol=d.at("volume");
-    if (source=="qt_close") return positive(vol);
-    return (source=="tencent_kline" || source=="eastmoney_kline" || source=="akshare") && (vol.is_null() || positive(vol));
+    return source=="qt_close" || source=="tencent_kline" || source=="eastmoney_kline" || source=="akshare";
 }
 bool traded_quote(const Json& q) {
-    return !q.is_null() && q.contains("volume") && positive(q.at("volume")) &&
-           q.contains("realtime_price") && positive(q.at("realtime_price")) &&
-           q.contains("is_suspended") && q.at("is_suspended")==false &&
-           q.value("suspension_status","")=="trading";
+    return trade::priced(trade::inspect(q,true)) && trade::field(q,"is_suspended")==false &&
+           trade::field(q,"suspension_status")=="trading";
 }
 bool conflict(const Json& d) {
     if (d.is_null()) return false;
@@ -239,7 +236,12 @@ void collect(Plan& p,const Result& result, std::size_t i,const Json& proofs) {
     const bool daily=valid_daily(d), traded=quote && traded_quote(*quote);
     const bool halt=(quote && quote->contains("is_suspended") && quote->at("is_suspended")==true) ||
         (!d.is_null() && d.at("suspension_status")=="suspended" && d.at("data_source")=="exchange");
-    if (!p.prior.contains(code) && !daily && !traded) {
+    // A malformed target observation cannot disappear through the
+    // "inactive" branch or stand in for independently verified zero.
+    // A valid dated bar remains authoritative over a damaged quote.
+    const bool contradictory=trade::inspect(d)==trade::Evidence::conflict ||
+        (!daily && quote && trade::inspect(*quote,true)==trade::Evidence::conflict);
+    if (!p.prior.contains(code) && !daily && !traded && !contradictory) {
         std::string why;
         if (listed && *listed>p.day) why="unlisted";
         else if (name.find("货币")!=std::string::npos || type.starts_with("货币")) why="money_market";
@@ -260,7 +262,7 @@ void collect(Plan& p,const Result& result, std::size_t i,const Json& proofs) {
         return miss("pending_info");
     }
     if (!d.is_null() && d.at("suspension_status")=="trading" && pure_nav(d)) p.nav_only.insert(code);
-    if (halt || conflict(d)) return miss("conflict");
+    if (contradictory || halt || conflict(d)) return miss("conflict");
     Json item={{"code",code},{"trade_date",p.day},{"fetch_batch_id",p.batch}};
     if (daily || traded) {
         if (daily) {
@@ -268,11 +270,20 @@ void collect(Plan& p,const Result& result, std::size_t i,const Json& proofs) {
                           "change_pct","data_source","suspension_status"}) item[k]=d.at(k);
         } else {
             item["close"]=quote->at("realtime_price");
-            item["volume"]=quote->at("volume");
+            // PG's BIGINT JSON input rejects "3.0" despite being integral.
+            // inspect() has checked the range and exact integer value.
+            item["volume"]=quote->at("volume").get<std::int64_t>();
             item["data_source"]="qt_close";
             item["suspension_status"]="trading";
             if (quote->contains("realtime_amount") && positive(quote->at("realtime_amount")))
                 item["amount"]=quote->at("realtime_amount");
+            // Existing OHLC values survive the upsert. Check this combined
+            // row as well as the incoming quote before counting the price.
+            if (!d.is_null()) {
+                auto merged=item;
+                for (auto k:{"open","high","low"}) merged[k]=d.at(k);
+                if (!valid_daily(merged)) return miss("conflict");
+            }
         }
         p.prices.insert(code);
     } else {

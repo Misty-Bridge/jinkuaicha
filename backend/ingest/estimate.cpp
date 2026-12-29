@@ -156,9 +156,13 @@ int save_closes(Connection& db,const Job& j,const AssetSet& quotes) {
     auto saved=db.exec(R"(
         WITH input AS MATERIALIZED (
             SELECT v.code,upper(v.market) market,v.close,v.change_pct,v.volume,v.ten_thousands,
-                   v.ten_thousands*10000 AS amount,v.at,v.captured,v.sha
+                   v.amount_source,v.amount_35_cny,
+                   CASE WHEN v.amount_source='qt_35_cny' THEN v.amount_35_cny
+                        WHEN v.amount_source='qt_37_wan' THEN v.ten_thousands*10000 END AS amount,
+                   v.at,v.captured,v.sha
               FROM jsonb_to_recordset($3::jsonb) v(code text,market text,close numeric,change_pct numeric,
-                volume bigint,ten_thousands numeric,at timestamptz,captured timestamptz,sha text)
+                volume bigint,ten_thousands numeric,amount_source text,amount_35_cny numeric,
+                at timestamptz,captured timestamptz,sha text)
               JOIN asset_master a ON a.code=v.code AND a.asset_type='stock' AND a.market=upper(v.market)
              WHERE v.at BETWEEN (($1::date+time '15:00') AT TIME ZONE 'Asia/Shanghai')
                     AND (($1::date+time '15:10') AT TIME ZONE 'Asia/Shanghai')
@@ -173,7 +177,8 @@ int save_closes(Connection& db,const Job& j,const AssetSet& quotes) {
         SELECT $1::date,'asset_daily',w.code,'tencent_quote','qt-v1',i.at,i.captured,'measured',
              'CNY/percent/lots/amount_CNY',$2,i.sha,
              jsonb_build_object('close',w.close,'change_pct',w.change_pct,'volume',w.volume,
-               'amount',w.amount,'market',i.market,'original_amount_10000_CNY',i.ten_thousands)
+               'amount',w.amount,'market',i.market,'amount_source',i.amount_source,
+               'original_amount_10000_CNY',i.ten_thousands,'original_amount_CNY',i.amount_35_cny)
           FROM written w JOIN input i USING(code)
         RETURNING code
     )",{j.day,j.batch_id(),rows.dump()});
@@ -183,7 +188,10 @@ int save_closes(Connection& db,const Job& j,const AssetSet& quotes) {
              WHERE f.day=$1 AND f.kind='asset_daily' AND f.batch_id=$2 AND f.source_at<=f.observed_at
                AND a.close=(f.value->>'close')::numeric AND a.change_pct=(f.value->>'change_pct')::numeric
                AND a.volume=(f.value->>'volume')::bigint AND a.amount IS NOT DISTINCT FROM (f.value->>'amount')::numeric
-               AND a.amount IS NOT DISTINCT FROM (f.value->>'original_amount_10000_CNY')::numeric*10000
+               AND (a.amount IS NULL OR a.amount>0)
+               AND a.amount IS NOT DISTINCT FROM CASE f.value->>'amount_source'
+                    WHEN 'qt_35_cny' THEN (f.value->>'original_amount_CNY')::numeric
+                    WHEN 'qt_37_wan' THEN (f.value->>'original_amount_10000_CNY')::numeric*10000 END
         )",{j.day,j.batch_id()});
         if (saved.size()!=checked.size()) throw FeedError("asset_readback");
     }

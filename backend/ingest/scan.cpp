@@ -1,3 +1,4 @@
+#include "jkc/ingest/qt.hpp"
 #include "jkc/ingest/source.hpp"
 
 #include <algorithm>
@@ -164,10 +165,12 @@ void probe_batch(SourceList& s,const string& text,const std::set<string>& symbol
         auto cat=classify(name,c);
         if (name.find("货币")!=View::npos || cat.empty()) continue;
         auto t=quote_time(fields[30]);
-        auto amount=decimal(fields[37]), volume=decimal(fields[6]);
-        require(amount && volume && *amount>=0 && *volume>=0 && t<=now);
+        QtTrade trade;
+        try {trade=qt_trade(fields);} catch(const FeedError&) {++s.failed;continue;}
+        require(t<=now);
         s.seen.insert(c);
-        if (t>=now-14*86400 && second_of(t)!=at(9) && *volume>0 && *amount>0)
+        if (t>=now-14*86400 && second_of(t)!=at(9) && trade.lots && *trade.lots>0 &&
+            trade.fen && *trade.fen>0)
             s.entries.emplace(c,Entry{cat,name,{}});
     }
 }

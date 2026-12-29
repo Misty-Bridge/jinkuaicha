@@ -1,4 +1,5 @@
 #pragma once
 namespace jkc::api::sql {
 inline constexpr auto board=R"JKCSQL(@JKC_BOARD_SQL@)JKCSQL";
+inline constexpr auto board_by_code=R"JKCSQL(@JKC_CODE_SQL@)JKCSQL";
 }

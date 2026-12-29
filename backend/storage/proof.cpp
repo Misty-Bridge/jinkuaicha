@@ -1,4 +1,5 @@
 #include "proof.hpp"
+#include "jkc/price_evidence.hpp"
 #include <openssl/sha.h>
 #include <algorithm>
 #include <charconv>
@@ -93,7 +94,8 @@ void check_quote(const Json& q, bool traded) {
     const auto p=number(q.at("realtime_price"),true);
     const auto prev=number(q.at("prev_close"),true);
     if (traded) {
-        require(q.at("suspension_status")=="trading" && q.at("is_suspended")==false);
+        require(q.at("suspension_status")=="trading" && q.at("is_suspended")==false &&
+                trade::priced(trade::inspect(q,true)));
     } else {
         require(p==prev && q.at("suspension_status")=="unknown" && q.at("is_suspended").is_null());
         for (auto key : {"open","high","low","turnover_rate","change_pct"})

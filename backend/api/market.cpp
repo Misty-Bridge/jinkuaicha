@@ -1,4 +1,5 @@
 #include "market.hpp"
+#include "jkc/price_evidence.hpp"
 #include "sql.hpp"
 #include <algorithm>
 #include <cmath>
@@ -34,15 +35,6 @@ std::string text(const Json& obj,const char* key) {
     const auto& v=field(obj,key);
     return v.is_string()?v.get<std::string>():std::string{};
 }
-std::string price_source(const Json& row) {
-    auto source=text(row,"price_source");
-    if (source.empty()) source=text(row,"data_source");
-    const auto first=source.find_first_not_of(" \t\r\n");
-    if (first==std::string::npos) return {};
-    source=source.substr(first,source.find_last_not_of(" \t\r\n")-first+1);
-    for (auto& c:source) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return source;
-}
 std::string basis(const std::string& source) {
     if (source=="fallback") return "fallback";
     if (source=="复权" || source.find("qfq")!=std::string::npos || source.find("hfq")!=std::string::npos ||
@@ -54,10 +46,7 @@ std::string basis(const std::string& source) {
 }
 }
 bool stored_price(const Json& r) {
-    const auto source=price_source(r);
-    return positive(field(r,"close")) && field(r,"suspension_status")!="suspended" &&
-           basis(source)=="stored" && (positive(field(r,"volume")) ||
-           (field(r,"volume").is_null() && source!="qt_close"));
+    return trade::priced(trade::inspect(r)) && basis(trade::source(r))=="stored";
 }
 // Evidence timestamps are normalized by ingestion to explicit Beijing time.
 // Compare fractions at microsecond precision, never silently assume a time zone.
@@ -152,6 +141,11 @@ Quotes accepted(Connection& db,const std::string& day,const std::string& now,Vis
                   (ts>=46800*second && ts<54000*second)) || anchor-ts>360*second) continue;
             if (anchor==time) cache.before=std::min(cache.before,ts+360*second+1);
         } else if (ts<54000*second || ts>54600*second) continue;
+        // One bad instrument cannot invalidate its batch peers or advance
+        // the batch's last usable source time.
+        const auto evidence=trade::inspect(q,true);
+        if (evidence==trade::Evidence::conflict || evidence==trade::Evidence::missing) continue;
+        if (evidence==trade::Evidence::rounded) q["realtime_amount"]=nullptr;
         if (ts>latest) {
             latest=ts;
             result.source=q.at("timestamp");
@@ -164,19 +158,17 @@ Quotes accepted(Connection& db,const std::string& day,const std::string& now,Vis
 }
 
 void normalize(Json& row,const Quotes& quotes,const std::string& day) {
+    // A negative, non-finite or contradictory observation must not turn
+    // into a legitimate old bar with unmeasured volume or turnover.
+    const auto evidence=trade::inspect(row);
+    if (evidence==trade::Evidence::rounded) row["amount"]=nullptr;
     for (auto key:{"close","nav","latest_nav","aum","amount","volume","turnover_rate","change_pct",
                    "float_share","avg_premium_3d","purchase_limit","purchase_fee_rate","redemption_fee_rate"})
         if (!finite_number(row[key])) row[key]=nullptr;
-    // Test the original evidence first. A negative volume is invalid, not
-    // a historical observation with no volume field. A prior day's explicit
-    // halt also cannot become a trade when today's status is reset.
     const auto date=text(row,"trade_date");
-    const auto source=price_source(row);
-    row["price_basis"]=basis(source);
-    if (!stored_price(row)) {
-        if (row.at("price_basis")=="stored" && positive(row.at("close")) &&
-            (row.at("suspension_status")=="suspended" || row.at("volume")==0 ||
-             (row.at("volume").is_null() && source=="qt_close"))) {
+    row["price_basis"]=basis(trade::source(row));
+    if (!trade::priced(evidence) || row.at("price_basis")!="stored") {
+        if (row.at("price_basis")=="stored" && evidence==trade::Evidence::reference) {
             row["reference_price"]=row["close"];
             row["reference_date"]=date;
         }
@@ -198,7 +190,8 @@ void normalize(Json& row,const Quotes& quotes,const std::string& day) {
     row["realtime_price"]=nullptr;
     row["price"]=row["close"];
     const auto quote=quotes.rows.find(row.at("code").get_ref<const std::string&>());
-    if (quote!=quotes.rows.end() && pd!=day) {
+    if (quote!=quotes.rows.end() && pd!=day &&
+        !(date==day && evidence==trade::Evidence::conflict)) {
         const auto& q=*quote;
         row["batch_id"]=quotes.batch;
         const bool halt=field(q,"is_suspended")==true || field(q,"suspension_status")=="suspended";
@@ -363,6 +356,14 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
             CASE WHEN NOT pg_is_in_recovery() THEN
                 pg_postmaster_start_time()::text || '/' || pg_current_snapshot()::text
             END AS visible,
+            EXISTS (
+                SELECT 1 FROM pg_catalog.pg_index i
+                JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
+                JOIN pg_catalog.pg_am m ON m.oid=c.relam
+                JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+                WHERE i.indrelid='fund_daily'::regclass AND i.indisvalid AND i.indisready
+                    AND i.indpred IS NULL AND a.attname='trade_date' AND m.amname='btree'
+            ) AS indexed_day,
             (SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND
                 trade_date<=current_date-CASE WHEN localtime<time '09:30' THEN 1 ELSE 0 END) AS day
     )SQL");
@@ -376,7 +377,11 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
         return previous;
     }
     auto quotes=accepted(db,day,now,revision);
-    auto rows=db.exec(sql::board,{day});
+    // The recent slice bounds routine reads. Keep the keyed path on older
+    // schemas that cannot seek by day. Costs for unexecuted lateral fallbacks
+    // can trigger expensive JIT compilation, especially on a cold process.
+    db.exec("SET LOCAL jit=off");
+    auto rows=db.exec(clock.get(0,"indexed_day")=="t"?sql::board:sql::board_by_code,{day});
     if (rows.empty() || rows.size()>10000) throw Error(503,"行情名单不可用");
     auto snapshot=std::make_shared<Board>();
     snapshot->visibility=std::move(revision);

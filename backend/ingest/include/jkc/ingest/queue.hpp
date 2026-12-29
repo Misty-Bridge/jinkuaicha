@@ -18,8 +18,13 @@ class WriterLost : public std::runtime_error {
 public:
     WriterLost():std::runtime_error("writer_lost") {}
 };
-bool writer_current(Connection&,const std::string& epoch);
-void writer_fence(Connection&,const std::string& epoch);
+class WriterScope : public std::runtime_error {
+public:
+    WriterScope():std::runtime_error("writer_scope") {}
+};
+bool archive_access(Connection&,bool archives);
+bool writer_current(Connection&,const std::string& epoch,bool archives);
+void writer_fence(Connection&,const std::string& epoch,bool archives);
 class Queue {
     Pool& pool_;
     const std::string writer_;

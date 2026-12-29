@@ -1,4 +1,5 @@
 #include "jkc/ingest/info.hpp"
+#include "jkc/ingest/trade.hpp"
 
 #include <algorithm>
 #include <map>
@@ -30,7 +31,7 @@ void plan_info(Context& ctx,const Job& j) {
                 AND i.day BETWEEN $1::date-7 AND $1::date AND i.code=r.code AND i.resolved_at IS NULL) AS missing,
           (EXISTS(SELECT FROM jkc_ingest_addition a WHERE a.code=r.code AND a.day=$1::date)
            OR EXISTS(SELECT FROM fund_daily d JOIN days USING(trade_date) WHERE d.code=r.code
-              AND d.volume>0 AND d.close>0 AND d.close<'Infinity'::numeric
+              AND d.volume>0 AND )"+dated_trade_sql+R"(
               AND d.data_source IN ('tencent_kline','akshare','qt_close','eastmoney_kline'))) AS active
         FROM roster r LEFT JOIN fund_info f ON f.code=r.code
         LEFT JOIN jkc_ingest_listing l ON l.code=r.code
@@ -131,29 +132,58 @@ bool save_basic(Connection& db, const Pending& p, const Json& record) {
     return true;
 }
 
-void save_fee(Connection& db,const string& code,Json fee) {
+void save_fee(Connection& db,const Job& j,const string& code,Json fee,Second observed) {
     if (fee.contains("redeem_days")) {
         db.exec("UPDATE fund_info SET redeem_days=$2::integer WHERE code=$1 AND redeem_days IS NULL",
                 {code,fee.at("redeem_days").dump()});
         fee.erase("redeem_days");
     }
     if (fee.empty()) return;
+    // Save the pre-migration field values before invalidating a legacy scalar.
+    // These are operational snapshots only, not measured historical charges.
+    if ((fee.contains("purchase_fee_terms") && !fee.contains("purchase_fee_rate")) ||
+        (fee.contains("redemption_fee_terms") && !fee.contains("redemption_fee_rate"))) {
+        db.exec(R"(
+            WITH previous AS MATERIALIZED (
+              SELECT jsonb_build_object('purchase_fee_rate',purchase_fee_rate,
+                  'redemption_fee_rate',redemption_fee_rate,'prior_fetched_at',fetched_at) AS val
+              FROM fund_fee WHERE code=$1 AND (
+                 (purchase_fee_rate IS NOT NULL AND $2::jsonb ? 'purchase_fee_terms'
+                      AND NOT ($2::jsonb ? 'purchase_fee_rate')) OR
+                 (redemption_fee_rate IS NOT NULL AND $2::jsonb ? 'redemption_fee_terms'
+                      AND NOT ($2::jsonb ? 'redemption_fee_rate'))) FOR UPDATE
+            )
+            INSERT INTO jkc_ingest_fact(day,kind,code,source,source_version,observed_at,
+                quality,unit,batch_id,digest,value)
+            SELECT $3,'fee_before',$1,'fund_fee','unverified-snapshot-v1',clock_timestamp(),
+                'missing','percent',$4,encode(sha256(convert_to(val::text,'UTF8')),'hex'),val
+            FROM previous ON CONFLICT(day,kind,code,batch_id) DO NOTHING
+        )",{code,fee.dump(),j.day,j.batch_id()});
+    }
     auto row=db.exec(R"(
         INSERT INTO fund_fee(code,purchase_fee_rate,redemption_fee_rate,purchase_limit,
                              purchase_status,redeem_status,fetched_at)
         SELECT $1,($2::jsonb->>'purchase_fee_rate')::numeric,($2::jsonb->>'redemption_fee_rate')::numeric,
                ($2::jsonb->>'purchase_limit')::numeric,$2::jsonb->>'purchase_status',
-               $2::jsonb->>'redeem_status',clock_timestamp()
+               $2::jsonb->>'redeem_status',to_timestamp($3::bigint)
         ON CONFLICT(code) DO UPDATE SET
-          purchase_fee_rate=coalesce(excluded.purchase_fee_rate,fund_fee.purchase_fee_rate),
-          redemption_fee_rate=coalesce(excluded.redemption_fee_rate,fund_fee.redemption_fee_rate),
+          purchase_fee_rate=CASE WHEN $2::jsonb ? 'purchase_fee_terms' THEN excluded.purchase_fee_rate
+                              ELSE fund_fee.purchase_fee_rate END,
+          redemption_fee_rate=CASE WHEN $2::jsonb ? 'redemption_fee_terms' THEN excluded.redemption_fee_rate
+                              ELSE fund_fee.redemption_fee_rate END,
           purchase_limit=CASE WHEN $2::jsonb ? 'purchase_limit' THEN excluded.purchase_limit
                               ELSE fund_fee.purchase_limit END,
-          purchase_status=coalesce(excluded.purchase_status,fund_fee.purchase_status),
-          redeem_status=coalesce(excluded.redeem_status,fund_fee.redeem_status),
-          fetched_at=excluded.fetched_at RETURNING code
-    )",{code,fee.dump()});
-    if (row.size()!=1) throw FeedError("fee_readback");
+          purchase_status=CASE WHEN fund_fee.fetched_at>=excluded.fetched_at THEN fund_fee.purchase_status
+                              ELSE coalesce(excluded.purchase_status,fund_fee.purchase_status) END,
+          redeem_status=CASE WHEN fund_fee.fetched_at>=excluded.fetched_at THEN fund_fee.redeem_status
+                              ELSE coalesce(excluded.redeem_status,fund_fee.redeem_status) END,
+          fetched_at=greatest(excluded.fetched_at,fund_fee.fetched_at)
+        RETURNING (NOT ($2::jsonb ? 'purchase_fee_terms') OR
+                    purchase_fee_rate IS NOT DISTINCT FROM ($2::jsonb->>'purchase_fee_rate')::numeric)
+              AND (NOT ($2::jsonb ? 'redemption_fee_terms') OR
+                    redemption_fee_rate IS NOT DISTINCT FROM ($2::jsonb->>'redemption_fee_rate')::numeric) AS checked
+    )",{code,fee.dump(),std::to_string(observed)});
+    if (row.size()!=1 || row.get(0,"checked")!="t") throw FeedError("fee_readback");
 }
 // Store only new public field values. An identical refresh does not erase the
 // first known availability or turn a late disclosure into a historical fact.
@@ -208,8 +238,8 @@ bool save_holdings(Connection& db,const string& code,const Json& h) {
               AND (asset_master.name,asset_master.market,asset_master.asset_type) IS DISTINCT FROM
                   (excluded.name,excluded.market,excluded.asset_type)
         ), superseded AS (
-          DELETE FROM fund_asset_map m WHERE m.fund_code=$1 AND m.report_date<=$2::date
-            AND (m.report_date<>$2::date OR NOT EXISTS(SELECT FROM positions p WHERE p.code=m.asset_code))
+          DELETE FROM fund_asset_map m WHERE m.fund_code=$1 AND m.report_date=$2::date
+            AND NOT EXISTS(SELECT FROM positions p WHERE p.code=m.asset_code)
         )
         INSERT INTO fund_asset_map(fund_code,asset_code,report_date,weight)
         SELECT $1,code,$2,pct FROM positions ORDER BY code
@@ -260,7 +290,7 @@ void one(Context& ctx,const Job& j,Pending p) {
             auto raw=ctx.fetch(j,Feed::fee,p.code,15000);
             fee_at=ctx.now();
             fee_hash=sha256(raw);
-            fee=parse_fee(raw);
+            fee=parse_fee(raw,p.code);
         } catch (const std::exception&) {}
     }
     if (due(p.holding)) {
@@ -269,7 +299,7 @@ void one(Context& ctx,const Job& j,Pending p) {
             auto raw=ctx.fetch(j,Feed::holdings,p.code,15000);
             holding_at=ctx.now();
             holding_hash=sha256(raw);
-            holdings=parse_holdings(raw,j.day);
+            holdings=parse_holdings(raw,j.day,p.code);
         }
         catch (const std::exception&) {}
     }
@@ -285,7 +315,7 @@ void one(Context& ctx,const Job& j,Pending p) {
             p.basic="existing";
     }
     if (!fee.is_null()) {
-        save_fee(db,p.code,fee);
+        save_fee(db,j,p.code,fee,fee_at);
         bool both=fee.contains("purchase_fee_rate") && fee.contains("redemption_fee_rate");
         bool disclosed=fee.contains("purchase_fee_terms") && fee.contains("redemption_fee_terms");
         p.fee=both?"ok":disclosed?"tiered":"incomplete";
@@ -323,7 +353,7 @@ Json inspect_info(Pool& pool,const string& day,const std::vector<string>& codes)
     auto rows=db.exec(R"(
         WITH roster AS (SELECT DISTINCT code FROM fund_category WHERE category IN ('LOF','ETF'))
         SELECT r.code,coalesce(f.name ~ '[^[:space:]]',false) AS named,
-          coalesce(d.volume>0 AND d.close>0 AND d.close<'Infinity'::numeric AND
+          coalesce(d.volume>0 AND )"+dated_trade_sql+R"( AND
           d.data_source IN ('qt_close','tencent_kline','akshare','eastmoney_kline'),false) AS priced
         FROM roster r LEFT JOIN fund_info f USING(code)
         LEFT JOIN fund_daily d ON d.code=r.code AND d.trade_date=$1
