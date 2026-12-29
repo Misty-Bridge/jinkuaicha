@@ -1,17 +1,24 @@
-name: Manual offline verification
+name: Manual C++ and web verification
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, jkc-isolated]
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Restore locked dependencies from local npm cache
-        run: npm --prefix web ci --ignore-scripts --offline --no-audit --no-fund
-      - name: Run local checks
-        run: node crates/server/tools/verify.ts
+      - name: Verify C++ profiles with disposable local services
+        run: bash backend/tools/verify-offline.sh
+      - name: Verify the web build and local Pages contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          clean=(env -i "PATH=$PATH" "HOME=$HOME" CI=true)
+          "${clean[@]}" npm --prefix web ci --ignore-scripts --offline --no-audit --no-fund
+          "${clean[@]}" npm --prefix web run build
+          "${clean[@]}" node --test qa/pages.test.ts
