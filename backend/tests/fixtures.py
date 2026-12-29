@@ -99,9 +99,12 @@ def codes_for(n):
 
 
 def seed(box, day=MON, *, n=20, zero_count=1, witnessed=1, late=0,
-         legacy=False, authorize=True, unknown_count=0, multiboard=True):
+         legacy=False, authorize=True, unknown_count=0, multiboard=True, ordered_codes=None):
     assert 0 <= witnessed <= zero_count < n and 0 <= late < n-zero_count
-    codes = codes_for(n)
+    codes = codes_for(n) if ordered_codes is None else list(ordered_codes)
+    if len(codes) != n or len(set(codes)) != n or any(
+            len(c) != 6 or not c.isascii() or not c.isdigit() for c in codes):
+        raise ValueError("fixture roster must contain n different six-digit symbols")
     zeros = codes[n-zero_count:]
     saved = codes[:n-zero_count-late]
     pending = codes[n-zero_count-late:n-zero_count]
@@ -152,4 +155,3 @@ def seed(box, day=MON, *, n=20, zero_count=1, witnessed=1, late=0,
     box.sql("\n".join(sql))
     return {"codes": codes, "zeros": zeros, "pending": pending,
             "saved": saved, "witnessed": proof_codes, "day": day}
-

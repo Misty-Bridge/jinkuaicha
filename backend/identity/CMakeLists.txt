@@ -1,0 +1,28 @@
+find_library(JKC_ARGON2_LIBRARY NAMES argon2 REQUIRED)
+find_library(JKC_CRYPT_LIBRARY NAMES crypt REQUIRED)
+find_path(JKC_ARGON2_INCLUDE argon2.h REQUIRED)
+find_package(PNG QUIET)
+add_library(jkc_identity STATIC
+  routes.cpp security.cpp account.cpp profile.cpp avatar.cpp challenges.cpp mail.cpp migration.cpp)
+target_include_directories(jkc_identity PRIVATE ${JKC_ARGON2_INCLUDE})
+target_link_libraries(jkc_identity PUBLIC jkc_core PRIVATE ${JKC_ARGON2_LIBRARY} ${JKC_CRYPT_LIBRARY})
+target_compile_options(jkc_identity PRIVATE -Wall -Wextra -Wpedantic)
+if(PNG_FOUND)
+  target_link_libraries(jkc_identity PRIVATE PNG::PNG)
+  target_compile_definitions(jkc_identity PRIVATE JKC_PNG=1)
+else()
+  message(WARNING "Private avatars unavailable: install libpng development files before enabling avatars")
+endif()
+
+add_executable(jkc_mail smtp_main.cpp)
+target_link_libraries(jkc_mail PRIVATE jkc_identity CURL::libcurl)
+target_compile_options(jkc_mail PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(jkc_identity_import migration_main.cpp)
+target_link_libraries(jkc_identity_import PRIVATE jkc_identity)
+target_compile_options(jkc_identity_import PRIVATE -Wall -Wextra -Wpedantic)
+
+if(BUILD_TESTING)
+  add_executable(jkc_identity_test tests/flows.cpp)
+  target_link_libraries(jkc_identity_test PRIVATE jkc_identity)
+endif()

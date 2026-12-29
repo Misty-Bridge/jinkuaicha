@@ -1,0 +1,46 @@
+#pragma once
+#include "jkc/db.hpp"
+#include "jkc/ingest/plan.hpp"
+#include <functional>
+#include <map>
+
+namespace jkc::ingest {
+using Clock = std::function<Second()>;
+
+struct Outcome {
+    std::string state;
+    Json counts = Json::object();
+    bool retry = false;
+    bool finalized = false; // archive completed its queue acknowledgement in the business transaction
+};
+
+class WriterLost : public std::runtime_error {
+public:
+    WriterLost():std::runtime_error("writer_lost") {}
+};
+bool writer_current(Connection&,const std::string& epoch);
+void writer_fence(Connection&,const std::string& epoch);
+class Queue {
+    Pool& pool_;
+    const std::string writer_;
+    const bool archives_;
+public:
+    explicit Queue(Pool& pool,const std::string& writer={},bool archives=true)
+        :pool_(pool),writer_(writer),archives_(archives) {}
+    void adopt(Second now);
+    void seed(Second now);
+    std::map<std::string,Second> wakeups();
+    std::optional<Job> claim(std::string_view lane, Second now);
+    void finish(const Job&, Second now, const Outcome&);
+    static void finish(Connection&, const Job&, Second now, const Outcome&);
+    void recheck(Second now);
+};
+
+// All feed mutations call this within the write transaction. A timed-out worker
+// must not complete or overwrite the next owner's attempt.
+void limit_waits(Connection&,int statement_ms,int lock_ms);
+void fence(Connection&, const Job&, Second now);
+void signal(Connection&, std::string_view day, std::string_view code, std::string_view reason);
+void issue(Connection&, const Job&, std::string_view code, std::string_view source, std::string_view reason);
+void resolved(Connection&, const Job&, std::string_view code, std::string_view source);
+} // namespace jkc::ingest

@@ -113,10 +113,22 @@ Connection Pool::acquire(std::chrono::milliseconds timeout) {
         auto* conn = connection.get();
         if (!conn || PQstatus(conn) != CONNECTION_OK) throw DbError("08001");
         PQsetNoticeProcessor(conn, discard_notice, nullptr);
-        Result initialized(PQexec(conn,
-            "SET client_encoding='UTF8'; SET TIME ZONE 'Asia/Shanghai'; "
-            "SET datestyle='ISO, YMD'; SET statement_timeout='15s'; "
-            "SET lock_timeout='3s'; SET idle_in_transaction_session_timeout='20s'"));
+        // Role limits and connection options are upper bounds too. pg_settings
+        // exposes all three values in ms regardless of the caller's display unit.
+        // Only tighten unlimited or larger settings. Leave read-only mode intact.
+        Result initialized(PQexec(conn, R"SQL(
+            SET client_encoding='UTF8';
+            SET TIME ZONE 'Asia/Shanghai';
+            SET datestyle='ISO, YMD';
+            SELECT CASE WHEN s.setting::integer=0 OR s.setting::integer>cap.ms
+                     THEN pg_catalog.set_config(s.name,cap.ms::text,false)
+                     ELSE s.setting END
+            FROM pg_catalog.pg_settings s
+            JOIN (VALUES ('statement_timeout',15000),('lock_timeout',3000),
+                         ('idle_in_transaction_session_timeout',20000)) cap(name,ms)
+              ON cap.name=s.name AND s.unit='ms'
+        )SQL"));
+        if (initialized.size()!=3) throw DbError("08001");
         return Connection(state_, connection.release());
     } catch (...) {
         s.release(nullptr);
@@ -126,6 +138,9 @@ Connection Pool::acquire(std::chrono::milliseconds timeout) {
 Connection::Connection(std::shared_ptr<PoolState> state, PGconn* conn)
     : pool_(std::move(state)), conn_(conn) {}
 Connection::~Connection() { pool_->release(conn_); }
+bool Connection::in_transaction() const noexcept {
+    return PQtransactionStatus(conn_)==PQTRANS_INTRANS;
+}
 Result Connection::exec(std::string_view sql, const Params& params) {
     check_text(sql);
     if (params.size() > 65535) throw std::length_error("too many parameters");

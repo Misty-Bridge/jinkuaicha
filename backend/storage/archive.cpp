@@ -32,16 +32,14 @@ Json diagnose(Pool& pool,const std::string& day) {
     return preview(pool,{{"trade_date",day},{"batch_id","archive-"+day}});
 }
 
-Json apply_checked(Pool& pool,const Json& batch,const std::string& fingerprint) {
+namespace {
+Json record(Connection& db,const Json& batch,const std::string& fingerprint) {
     const auto day=batch.at("trade_date").get<std::string>();
     const auto batch_id=batch.at("batch_id").get<std::string>();
     parse_day(day);
     if ((batch.contains("close_bundle") || batch.contains("reviewed_excerpt")) && fingerprint.empty())
         throw std::invalid_argument("offline closing evidence requires reviewed fingerprint");
     const auto request=sha256(batch.dump());
-    auto db=pool.acquire();
-    Transaction tx(db);
-    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
     // Transaction-scoped; no session locks remain on a pooled connection.
     if (db.exec("SELECT pg_try_advisory_xact_lock(1246446371,$1::date-date '2000-01-01') AS held",
                 {day}).get(0,"held")!="t") throw DbError("55P03");
@@ -54,7 +52,6 @@ Json apply_checked(Pool& pool,const Json& batch,const std::string& fingerprint) 
         if (!fingerprint.empty() && receipt.at("fingerprint")!=fingerprint)
             throw std::invalid_argument("batch_id already used; choose a new batch");
         receipt["replayed"]=true;
-        tx.commit();
         return receipt;
     }
     auto p=load_plan(db,batch);
@@ -86,10 +83,47 @@ Json apply_checked(Pool& pool,const Json& batch,const std::string& fingerprint) 
     )SQL",{day,std::to_string(p.revision),batch_id,request,p.fingerprint,out.at("state").get<std::string>(),
            out.at("expected").dump(),out.at("price_saved").dump(),out.at("saved").dump(),out.dump()});
     if (row.json(0,"receipt")!=out) throw std::runtime_error("archive receipt mismatch");
-    tx.commit();
     return out;
 }
-Json submit(Pool& pool,const Json& batch) {
-    return apply_checked(pool,batch,"");
+} // namespace
+
+Json apply_checked(Pool& pool,const Json& batch,const std::string& fingerprint) {
+    const auto id=batch.at("batch_id").get<std::string>();
+    if (fingerprint.size()!=64 || id.starts_with("jkc-"))
+        throw std::invalid_argument("approved non-worker batch required");
+    auto db=pool.acquire();
+    Transaction tx(db);
+    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    auto receipt=record(db,batch,fingerprint);
+    tx.commit();
+    return receipt;
+}
+
+Json submit_leased(Connection& db,const std::string& day,std::int64_t id,int attempt,
+                   const std::function<std::int64_t()>& now) {
+    if (!db.in_transaction() || id<=0 || attempt<=0 || !now)
+        throw std::invalid_argument("an active archive lease transaction is required");
+    parse_day(day);
+    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    const auto job=std::to_string(id), generation=std::to_string(attempt);
+    // Lock both rows before reading any archive inputs. A lease holder paused
+    // before this point cannot write after another attempt has claimed the job.
+    const auto verify=[&] {
+        auto owner=db.exec(R"SQL(
+            SELECT j.id FROM jkc_ingest_job j
+            JOIN jkc_ingest_attempt a ON a.job_id=j.id AND a.attempt=j.attempt
+            WHERE j.id=$1 AND j.kind='archive' AND j.attempt=$2 AND j.day=$3
+              AND j.state='running' AND a.state='running' AND a.finished_at IS NULL
+              AND j.attempt<=j.budget AND j.due_at<=to_timestamp($4::bigint)
+              AND a.started_at<=to_timestamp($4::bigint)
+              AND j.lease_until>to_timestamp($4::bigint) AND j.deadline>to_timestamp($4::bigint)
+            FOR UPDATE OF j,a NOWAIT
+        )SQL",{job,generation,day,std::to_string(now())});
+        if (owner.empty()) throw std::runtime_error("lease_lost");
+    };
+    verify();
+    auto receipt=record(db,{{"trade_date",day},{"batch_id","jkc-"+job+"-"+generation}},"");
+    verify();
+    return receipt;
 }
 } // namespace jkc::archive

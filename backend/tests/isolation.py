@@ -162,4 +162,3 @@ class Sandbox:
                 self.stop_pg()
             finally:
                 self.paths.cleanup()
-

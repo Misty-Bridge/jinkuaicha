@@ -47,6 +47,7 @@ public:
     Connection& operator=(const Connection&) = delete;
     Connection(Connection&&) = delete;
     ~Connection();
+    bool in_transaction() const noexcept;
     Result exec(std::string_view sql, const Params& params = {});
 };
 

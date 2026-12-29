@@ -1,0 +1,434 @@
+#include "jkc/ingest/queue.hpp"
+#include "jkc/ingest/basic.hpp"
+#include <algorithm>
+#include <set>
+#include <stdexcept>
+
+namespace jkc::ingest {
+namespace {
+using std::to_string;
+constexpr int lease(std::string_view kind) {
+    if (kind=="realtime") return 55;
+    if (kind=="archive" || kind=="estimate" || kind=="save_estimate") return 300;
+    return 180;
+}
+void expire(Connection& db, Second now,bool archives) {
+    db.exec(R"(
+        WITH expired AS (
+          UPDATE jkc_ingest_job SET
+            state=CASE WHEN kind='archive' THEN 'manual' ELSE 'expired' END,
+            result=result || '{"reason":"deadline_or_budget"}', lease_until=NULL,
+            updated_at=to_timestamp($1::bigint)
+          WHERE ($2::boolean OR kind NOT IN ('archive','repair'))
+            AND state IN ('running','ready','retry') AND
+            (deadline<=to_timestamp($1::bigint) OR
+             (attempt>=budget AND (state<>'running' OR lease_until<=to_timestamp($1::bigint))))
+          RETURNING id,attempt
+        )
+        UPDATE jkc_ingest_attempt a SET state='expired',finished_at=to_timestamp($1::bigint)
+        FROM expired e WHERE e.id=a.job_id AND a.attempt=e.attempt AND a.state='running'
+    )",{to_string(now),archives?"true":"false"});
+}
+}
+
+bool writer_current(Connection& db,const std::string& epoch) {
+    if (epoch.empty()) return false;
+    // Check both locks in one pg_locks snapshot. A new backend, even in the
+    // same pool, cannot adopt a claim simply by opening a new connection.
+    auto row=db.exec(R"(
+        WITH held AS MATERIALIZED (
+          SELECT pid,classid,objid FROM pg_catalog.pg_locks
+           WHERE locktype='advisory' AND granted AND objsubid=2 AND mode='ExclusiveLock'
+             AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+             AND classid IN (1246446381,1246446382)
+        )
+        SELECT FROM held a JOIN held b USING(pid)
+         WHERE a.classid=1246446381 AND a.objid=3 AND b.classid=1246446382
+           AND b.objid=($1::bigint%2147483647)::oid
+    )",{epoch});
+    return !row.empty();
+}
+
+void writer_fence(Connection& db,const std::string& epoch) {
+    if (epoch.empty()) return;
+    if (!db.in_transaction()) throw std::logic_error("writer_transaction");
+    db.exec("SELECT pg_advisory_xact_lock_shared(1246446381,4)");
+    if (!writer_current(db,epoch)) throw WriterLost();
+}
+
+void Queue::adopt(Second now) {
+    if (writer_.empty()) return;
+    auto db=pool_.acquire(std::chrono::milliseconds(150));
+    Transaction tx(db);
+    // A takeover must wait for the previous writer's last fenced transaction,
+    // never for a network request or the full lease. Do not inherit unguarded
+    // manual attempts. Recovery stays within the maximum attempt budget.
+    if (db.exec("SELECT pg_try_advisory_xact_lock(1246446381,4) ok").get(0,"ok")!="t")
+        throw DbError("55P03");
+    if (!writer_current(db,writer_)) throw WriterLost();
+    limit_waits(db,1500,150);
+    db.exec(R"(
+        UPDATE jkc_ingest_job j SET lease_until=least(lease_until,to_timestamp($2::bigint)),
+              budget=least(12,greatest(budget,j.attempt+1)),updated_at=to_timestamp($2::bigint)
+          FROM jkc_ingest_attempt a
+         WHERE j.state='running' AND a.state='running' AND j.id=a.job_id AND a.attempt=j.attempt
+           AND a.result->>'writer_epoch' IS NOT NULL AND a.result->>'writer_epoch'<>$1
+           AND j.deadline>to_timestamp($2::bigint) AND j.attempt<12
+           AND ($3::boolean OR j.kind NOT IN ('archive','repair'))
+           AND (j.kind<>'archive' OR EXISTS(SELECT FROM jkc_archive_authority p
+                    WHERE j.day BETWEEN p.first_day AND p.last_day))
+    )",{writer_,to_string(now),archives_?"true":"false"});
+    if (!writer_current(db,writer_)) throw WriterLost();
+    tx.commit();
+}
+
+void Queue::seed(Second now) {
+    auto db = pool_.acquire();
+    Transaction tx(db);
+    writer_fence(db,writer_);
+    auto day = day_of(now);
+    auto trading = db.exec("SELECT is_trading FROM trade_calendar WHERE trade_date=$1::date",{day});
+    auto tasks = plan_day(day, trading.empty() ? std::nullopt :
+                          std::optional<bool>(trading.get(0,"is_trading")=="t"));
+    Json rows = Json::array();
+    for (auto& j : tasks) {
+        if (j.deadline <= now || (!archives_ && j.kind=="archive")) continue;
+        rows.push_back({{"kind",j.kind},{"day",day},{"slot",j.slot},{"due",j.due},
+                        {"expiry",j.deadline},{"budget",j.budget}});
+    }
+    db.exec(R"(
+        INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget)
+        SELECT kind,day,slot,to_timestamp(due),to_timestamp(expiry),budget
+        FROM jsonb_to_recordset($1::jsonb) AS x(kind text, day date, slot int, due bigint, expiry bigint, budget int)
+        WHERE (kind<>'archive' OR EXISTS(SELECT FROM jkc_archive_authority a
+                  WHERE x.day BETWEEN a.first_day AND a.last_day))
+          AND NOT EXISTS (SELECT FROM jkc_ingest_job prior
+                    WHERE prior.day=x.day AND prior.kind=x.kind AND prior.slot=x.slot)
+        ON CONFLICT(kind,day,slot) DO NOTHING
+    )",{rows.dump()});
+    // Reconstruct a missed dispatch only for witnessed market days in the
+    // explicit authority interval. Do not fan out over a fresh database.
+    if (archives_) db.exec(R"(
+        INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget)
+        SELECT 'archive',d,30600,
+              (d+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai',
+              (d+8+TIME '00:00') AT TIME ZONE 'Asia/Shanghai',4
+        FROM (SELECT DISTINCT day AS d FROM jkc_ingest_roster
+              WHERE day >= $1::date-7 AND day<$1::date) w
+        JOIN trade_calendar c ON c.trade_date=w.d AND c.is_trading
+        WHERE EXISTS(SELECT FROM jkc_archive_authority a WHERE w.d BETWEEN a.first_day AND a.last_day)
+          AND NOT EXISTS(SELECT FROM jkc_archive_revision v WHERE v.trade_date=w.d)
+          AND NOT EXISTS(SELECT FROM archive_daily l WHERE l.trade_date=w.d)
+          AND NOT EXISTS(SELECT FROM jkc_ingest_job j WHERE j.kind='archive' AND j.day=w.d AND slot=30600)
+        ON CONFLICT(kind,day,slot) DO NOTHING
+    )",{day});
+    expire(db,now,archives_);
+    writer_fence(db,writer_);
+    tx.commit();
+}
+
+namespace {
+std::string lane_of(const std::string& name) {
+    if (name=="estimate" || name=="save_estimate") return "estimate";
+    if (name=="history" || name=="adjusted") return "history";
+    if (name=="scan" || name=="maintenance" || name=="holdings" || name=="info") return "catalog";
+    return name;
+}
+}
+std::map<std::string,Second> Queue::wakeups() {
+    auto db=pool_.acquire();
+    auto jobs=db.exec(R"(
+        SELECT kind, floor(extract(epoch FROM min(CASE WHEN state='running' THEN lease_until ELSE due_at END))) AS wake
+        FROM jkc_ingest_job
+        WHERE state IN ('running','ready','retry') AND attempt<budget
+          AND (kind<>'archive' OR EXISTS(SELECT FROM jkc_archive_authority a
+              WHERE day BETWEEN a.first_day AND a.last_day))
+        GROUP BY kind
+    )");
+    std::map<std::string,Second> out;
+    for (std::size_t i=0;i<jobs.size();++i) {
+        auto lane=lane_of(jobs.get(i,"kind"));
+        if (!archives_ && (lane=="archive" || lane=="repair")) continue;
+        const Second when=std::stoll(jobs.get(i,"wake"));
+        if (!out.contains(lane) || out[lane]>when) out[lane]=when;
+    }
+    return out;
+}
+
+std::optional<Job> Queue::claim(std::string_view lane, Second now) {
+    if (lane!="realtime" && lane!="estimate" && lane!="general" && lane!="archive" && lane!="nav" &&
+        lane!="history" && lane!="roster" && lane!="zero" && lane!="catalog" && lane!="repair")
+        throw std::invalid_argument("invalid_worker_lane");
+    if (!archives_ && (lane=="archive" || lane=="repair" || lane=="general")) return {};
+    auto db = pool_.acquire(writer_.empty()?std::chrono::milliseconds(5000):std::chrono::milliseconds(150));
+    Transaction tx(db);
+    writer_fence(db,writer_);
+    // Serialize the short claim only. Never retain this lock across a fetch.
+    if (db.exec("SELECT pg_try_advisory_xact_lock(1246446381,2) AS held").get(0,"held")!="t") return {};
+    auto rows = db.exec(R"(
+        SELECT id,kind,day,slot,extract(epoch FROM due_at)::bigint due,
+               extract(epoch FROM deadline)::bigint expiry,attempt,budget
+        FROM jkc_ingest_job j
+        WHERE (($1='general' AND kind NOT IN ('estimate','save_estimate','archive','realtime')) OR
+                 (CASE WHEN kind IN ('estimate','save_estimate') THEN 'estimate'
+                       WHEN kind IN ('history','adjusted') THEN 'history'
+                       WHEN kind IN ('scan','maintenance','holdings','info') THEN 'catalog'
+                       ELSE kind END)=$1)
+          AND due_at<=to_timestamp($2::bigint) AND deadline>to_timestamp($2::bigint)
+          AND attempt<budget AND (state IN ('ready','retry') OR
+                (state='running' AND lease_until<=to_timestamp($2::bigint)))
+          AND NOT EXISTS(SELECT FROM jkc_ingest_job b WHERE b.state='running'
+                AND (b.kind=j.kind OR (b.kind IN ('estimate','save_estimate') AND j.kind IN ('estimate','save_estimate')))
+                AND b.id<>j.id AND b.lease_until>to_timestamp($2::bigint))
+        ORDER BY CASE WHEN kind='realtime' THEN 0 WHEN kind='scan' THEN 1
+                      WHEN kind='save_estimate' THEN 2 ELSE 3 END, due_at,id
+        LIMIT 1 FOR UPDATE SKIP LOCKED
+    )",{std::string(lane),to_string(now)});
+    if (rows.empty()) { tx.commit(); return {}; }
+    Job j;
+    j.writer_epoch=writer_;
+    auto id = rows.get(0,"id");
+    j.id=std::stoll(id);
+    j.kind=rows.get(0,"kind");
+    j.day=rows.get(0,"day");
+    j.slot=std::stoi(rows.get(0,"slot"));
+    j.due=std::stoll(rows.get(0,"due"));
+    j.deadline=std::stoll(rows.get(0,"expiry"));
+    j.attempt=std::stoi(rows.get(0,"attempt"))+1;
+    j.budget=std::stoi(rows.get(0,"budget"));
+    db.exec(R"(
+        UPDATE jkc_ingest_attempt SET state='abandoned',finished_at=to_timestamp($2::bigint)
+        WHERE job_id=$1 AND state='running'
+    )",{id,to_string(now)});
+    db.exec(R"(
+        WITH claimed AS (
+            UPDATE jkc_ingest_job SET attempt=attempt+1,state='running',
+              lease_until=to_timestamp($2::bigint),updated_at=to_timestamp($3::bigint)
+            WHERE id=$1 RETURNING id,attempt,updated_at
+        )
+        INSERT INTO jkc_ingest_attempt(job_id,attempt,started_at,result)
+        SELECT id,attempt,updated_at,CASE WHEN $4::text='' THEN '{}'::jsonb
+             ELSE jsonb_build_object('writer_epoch',$4::text) END FROM claimed
+    )",{id,to_string(std::min(j.deadline,now+lease(j.kind))),to_string(now),writer_});
+    if (j.kind=="archive") {
+        // Signals already visible before this claim are included in its
+        // planning snapshot. Retain any signals arriving while it is running.
+        db.exec("UPDATE jkc_ingest_recheck SET claimed_at=to_timestamp($2::bigint) WHERE day=$1 AND claimed_at IS NULL",
+                {j.day,to_string(now)});
+    }
+    writer_fence(db,writer_);
+    tx.commit();
+    return j;
+}
+
+void limit_waits(Connection& db,int statement_ms,int lock_ms) {
+    if (!db.in_transaction() || statement_ms<=0 || lock_ms<=0) throw std::logic_error("invalid_limits");
+    auto result=db.exec(R"(
+      SELECT CASE WHEN s.setting::int=0 OR s.setting::int>cap.ms
+        THEN pg_catalog.set_config(s.name,cap.ms::text,true) ELSE s.setting END
+      FROM pg_catalog.pg_settings s
+      JOIN (VALUES ('statement_timeout',$1::int),('lock_timeout',$2::int)) cap(name,ms)
+        ON s.name=cap.name AND s.unit='ms'
+    )",{to_string(statement_ms),to_string(lock_ms)});
+    if (result.size()!=2) throw DbError("08001");
+}
+
+void fence(Connection& db, const Job& j, Second now) {
+    writer_fence(db,j.writer_epoch);
+    auto current = db.exec(R"(
+        UPDATE jkc_ingest_job SET lease_until=LEAST(deadline,to_timestamp($4::bigint))
+        WHERE id=$1 AND attempt=$2 AND state='running' AND lease_until>to_timestamp($3::bigint)
+          AND deadline>to_timestamp($3::bigint) RETURNING id
+    )",{to_string(j.id),to_string(j.attempt),to_string(now),to_string(now+lease(j.kind))});
+    if (current.empty()) throw std::runtime_error("lease_lost");
+}
+
+void Queue::finish(const Job& j, Second now, const Outcome& outcome) {
+    if (outcome.finalized) return;
+    auto db = pool_.acquire();
+    Transaction tx(db);
+    finish(db,j,now,outcome);
+    tx.commit();
+}
+void Queue::finish(Connection& db,const Job& j,Second now,const Outcome& outcome) {
+    if (outcome.finalized) throw std::logic_error("duplicate_finalize");
+    writer_fence(db,j.writer_epoch);
+    auto retry = outcome.retry ? next_retry(j,now) : std::nullopt;
+    std::string state = retry ? "retry" : outcome.state;
+    if (!retry && j.kind=="archive" && state!="complete" && state!="partial") state="manual";
+    auto row = db.exec(R"(
+        UPDATE jkc_ingest_job SET state=$3,result=$4::jsonb,lease_until=NULL,
+            updated_at=to_timestamp($5::bigint),due_at=coalesce(to_timestamp($6::bigint),due_at)
+        WHERE id=$1 AND state='running' AND attempt=$2 AND lease_until>to_timestamp($5::bigint)
+          AND deadline>to_timestamp($5::bigint)
+        RETURNING id
+    )",{to_string(j.id),to_string(j.attempt),state,outcome.counts.dump(),to_string(now),
+        retry ? std::optional<std::string>(to_string(*retry)) : std::nullopt});
+    if (row.empty()) throw std::runtime_error("lease_lost");
+    auto attempt=db.exec(R"(
+        UPDATE jkc_ingest_attempt SET state=$3,result=$4::jsonb,finished_at=to_timestamp($5::bigint)
+        WHERE job_id=$1 AND attempt=$2 AND state='running'
+    )",{to_string(j.id),to_string(j.attempt),outcome.state,outcome.counts.dump(),to_string(now)});
+    if (attempt.affected()!=1) throw std::runtime_error("attempt_lost");
+    writer_fence(db,j.writer_epoch);
+}
+
+void issue(Connection& db,const Job& j,std::string_view code,std::string_view source,std::string_view reason) {
+    db.exec(R"(
+        INSERT INTO jkc_ingest_issue(day,kind,code,source,reason)
+        VALUES($1,$2,$3,$4,$5)
+        ON CONFLICT(day,kind,code,source) DO UPDATE
+        SET reason=excluded.reason, attempts=jkc_ingest_issue.attempts+1,
+            resolved_at=NULL,updated_at=clock_timestamp()
+    )",{j.day,j.kind,std::string(code),std::string(source),std::string(reason)});
+}
+void resolved(Connection& db,const Job& j,std::string_view code,std::string_view source) {
+    db.exec(R"(
+        UPDATE jkc_ingest_issue SET resolved_at=clock_timestamp()
+        WHERE day=$1 AND kind=$2 AND code=$3 AND source=$4 AND resolved_at IS NULL
+    )",{j.day,j.kind,std::string(code),std::string(source)});
+}
+void signal(Connection& db,std::string_view day,std::string_view code,std::string_view reason) {
+    db.exec(R"(
+        WITH recent AS (
+          SELECT state,receipt FROM jkc_archive_revision WHERE trade_date=$1::date
+           ORDER BY revision DESC LIMIT 1
+        ), prior AS (
+          SELECT * FROM recent UNION ALL
+          SELECT state,receipt FROM archive_daily WHERE trade_date=$1::date AND NOT EXISTS(SELECT FROM recent)
+        )
+        INSERT INTO jkc_ingest_recheck(day,code,reason)
+        SELECT $1::date,$2::text,$3::text FROM prior p
+         WHERE (
+               (p.state IN ('manual','failed','partial')
+                  AND coalesce(p.receipt->'candidate_missing',p.receipt->'missing_codes') ? $2::text)
+            OR ($3='daily' AND p.state IN ('manual','failed','partial','complete')
+                  AND p.receipt->'zero_codes' ? $2::text)
+         ) AND (
+            ($3='daily' AND EXISTS(SELECT FROM fund_daily d WHERE d.code=$2 AND d.trade_date=$1
+                 AND d.close>0 AND d.close<'Infinity'::numeric AND d.suspension_status IS DISTINCT FROM 'suspended'
+                 AND d.data_source IN ('tencent_kline','eastmoney_kline') AND d.volume>0))
+            OR ($3='verified_zero' AND EXISTS(SELECT FROM jkc_ingest_zero z JOIN jkc_ingest_quote q
+                ON q.day=z.day AND q.phase='closing' AND q.batch_id=z.batch_id WHERE z.day=$1 AND z.code=$2))
+         )
+        ON CONFLICT(day,code,reason) DO UPDATE
+          SET claimed_at=NULL,detected_at=clock_timestamp()
+          WHERE excluded.reason='daily' AND jkc_ingest_recheck.claimed_at IS NOT NULL
+    )",{std::string(day),std::string(code),std::string(reason)});
+}
+
+void Queue::recheck(Second now) {
+    auto db = pool_.acquire();
+    Transaction tx(db);
+    writer_fence(db,writer_);
+    db.exec("UPDATE jkc_ingest_fact SET available_at=clock_timestamp() WHERE available_at IS NULL");
+    db.exec("UPDATE jkc_ingest_observation SET available_at=clock_timestamp() WHERE available_at IS NULL");
+    if (!archives_) {writer_fence(db,writer_);tx.commit();return;}
+    // Terminal legacy/CLI receipts are not restart requests. Only a later
+    // matching name, independently verified zero or positive dated bar can
+    // reopen one of their explicitly named gaps. Never scan all fund_daily.
+    db.exec(R"(
+        WITH recent AS MATERIALIZED (
+          SELECT DISTINCT ON (trade_date) trade_date,recorded_at,state,receipt
+            FROM jkc_archive_revision WHERE trade_date BETWEEN $1::date-7 AND $1::date-1
+           ORDER BY trade_date,revision DESC
+        ), latest AS MATERIALIZED (
+          SELECT trade_date,recorded_at,receipt FROM recent WHERE state IN ('manual','failed','partial')
+          UNION ALL
+          SELECT trade_date,updated_at,receipt FROM archive_daily d
+           WHERE trade_date BETWEEN $1::date-7 AND $1::date-1 AND state IN ('manual','failed','partial')
+             AND NOT EXISTS(SELECT FROM recent r WHERE r.trade_date=d.trade_date)
+        ), raw AS (
+          SELECT l.*,coalesce(receipt->'candidate_missing',receipt->'missing_codes') gaps,
+                 coalesce(receipt->'pending_info',receipt->'pending_info_codes') absent
+            FROM latest l JOIN jkc_archive_authority a ON l.trade_date BETWEEN a.first_day AND a.last_day
+        ), gaps AS MATERIALIZED (
+          SELECT DISTINCT r.trade_date,r.recorded_at,v.code,
+                    coalesce(r.absent ? v.code,false) AS no_name
+            FROM raw r CROSS JOIN LATERAL jsonb_array_elements_text(
+                CASE WHEN jsonb_typeof(r.gaps)='array' THEN r.gaps ELSE '[]' END) v(code)
+           WHERE v.code ~ '^[15][0-9]{5}$'
+        ), pending AS (
+          INSERT INTO jkc_ingest_issue(day,kind,code,source,reason)
+          SELECT g.trade_date,'archive',g.code,'name','pending_info'
+            FROM gaps g LEFT JOIN fund_info f ON f.code=g.code
+            WHERE g.no_name AND NOT coalesce(f.name ~ '[^[:space:]]',false)
+          ON CONFLICT DO NOTHING
+        ), signals AS (
+          SELECT g.trade_date,g.code,'name' reason FROM gaps g JOIN fund_info f ON f.code=g.code
+           WHERE g.no_name AND f.name ~ '[^[:space:]]'
+          UNION ALL
+          SELECT g.trade_date,g.code,'daily' FROM gaps g JOIN fund_daily d USING(code,trade_date)
+           WHERE NOT g.no_name AND d.updated_at>g.recorded_at AND d.close>0
+             AND d.close<'Infinity'::numeric AND d.volume>0 AND d.suspension_status IS DISTINCT FROM 'suspended'
+             AND d.data_source IN ('tencent_kline','eastmoney_kline')
+             AND EXISTS(SELECT FROM jkc_ingest_observation o
+                        CROSS JOIN LATERAL jsonb_array_elements(
+                            CASE WHEN jsonb_typeof(o.sample->'rows')='array' THEN o.sample->'rows' ELSE '[]' END) b
+                      WHERE o.code=g.code AND o.source=d.data_source AND o.day BETWEEN g.trade_date AND $1::date
+                        AND o.first_seen_at>g.recorded_at AND b->>0=g.trade_date::text
+                        AND b->2=to_jsonb(d.close) AND b->5=to_jsonb(d.volume))
+          UNION ALL
+          SELECT g.trade_date,g.code,'verified_zero' FROM gaps g
+            JOIN jkc_ingest_zero z ON z.day=g.trade_date AND z.code=g.code AND z.verified_at>g.recorded_at
+            JOIN jkc_ingest_quote q ON q.day=z.day AND q.phase='closing' AND q.batch_id=z.batch_id
+        )
+        INSERT INTO jkc_ingest_recheck(day,code,reason)
+        SELECT trade_date,code,reason FROM signals ON CONFLICT DO NOTHING
+    )",{day_of(now)});
+    // Detect late arrival from a different process, including the old info writer.
+    db.exec(R"(
+        INSERT INTO jkc_ingest_recheck(day,code,reason)
+        SELECT i.day,i.code,'name'
+          FROM jkc_ingest_issue i JOIN fund_info f USING(code)
+         WHERE i.kind='archive' AND i.source='name' AND i.resolved_at IS NULL
+           AND i.day BETWEEN $1::date-7 AND $1::date AND f.name ~ '[^[:space:]]'
+         ON CONFLICT DO NOTHING
+    )",{day_of(now)});
+    db.exec(R"(
+        INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget)
+        SELECT DISTINCT 'archive',r.day,30600,to_timestamp($1::bigint),to_timestamp($1::bigint)+interval '1 day',3
+          FROM jkc_ingest_recheck r
+          JOIN trade_calendar c ON c.trade_date=r.day AND c.is_trading
+          JOIN jkc_archive_authority a ON r.day BETWEEN a.first_day AND a.last_day
+         WHERE r.claimed_at IS NULL AND r.reason IN ('verified_zero','name','daily')
+           AND r.day>=(to_timestamp($1::bigint) AT TIME ZONE 'Asia/Shanghai')::date-7
+           AND to_timestamp($1::bigint)>=(r.day+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai'
+           AND (EXISTS(SELECT FROM jkc_ingest_roster z WHERE z.day=r.day)
+             OR EXISTS(SELECT FROM archive_daily l WHERE l.trade_date=r.day AND l.state IN ('manual','failed','partial'))
+             OR EXISTS(SELECT FROM jkc_archive_revision v WHERE v.trade_date=r.day))
+        ON CONFLICT DO NOTHING
+    )",{to_string(now)});
+    db.exec(R"(
+        INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget)
+        SELECT 'repair',$1::date,0,to_timestamp($2::bigint),
+               ($1::date+1)::timestamp AT TIME ZONE 'Asia/Shanghai',2
+         WHERE EXISTS(SELECT FROM jkc_ingest_issue i JOIN jkc_archive_authority a
+                ON i.day BETWEEN a.first_day AND a.last_day LEFT JOIN fund_info f ON f.code=i.code
+                WHERE i.kind='archive' AND i.source='name' AND i.day BETWEEN $1::date-7 AND $1::date-1
+                  AND i.resolved_at IS NULL AND NOT coalesce(f.name ~ '[^[:space:]]',false))
+        ON CONFLICT DO NOTHING
+    )",{day_of(now),to_string(now)});
+    // A finite new chance per witnessed change, not an unbounded restart loop.
+    // Signals arriving during an in-flight submission remain unclaimed.
+    db.exec(R"(
+        WITH armed AS (
+          UPDATE jkc_ingest_job j SET state='retry',due_at=to_timestamp($1::bigint),
+              budget=GREATEST(budget,attempt+1),
+              deadline=GREATEST(deadline,to_timestamp($1::bigint)+interval '1 hour'),
+              updated_at=to_timestamp($1::bigint)
+           WHERE kind='archive' AND (state IN ('partial','manual','failed','retry','expired')
+                    OR (state='complete' AND EXISTS(SELECT FROM jkc_ingest_recheck n
+                        WHERE n.day=j.day AND n.reason='daily' AND n.claimed_at IS NULL)))
+             AND j.day>=(to_timestamp($1::bigint) AT TIME ZONE 'Asia/Shanghai')::date-7
+             AND attempt<12 AND EXISTS(SELECT FROM jkc_archive_authority a WHERE j.day BETWEEN a.first_day AND a.last_day)
+             AND EXISTS (SELECT FROM jkc_ingest_recheck s WHERE s.day=j.day AND s.claimed_at IS NULL)
+           RETURNING day
+        )
+        UPDATE jkc_ingest_recheck r SET claimed_at=to_timestamp($1::bigint)
+        FROM armed WHERE r.day=armed.day AND r.claimed_at IS NULL
+    )",{to_string(now)});
+    writer_fence(db,writer_);
+    tx.commit();
+}
+} // namespace jkc::ingest

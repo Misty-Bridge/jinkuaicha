@@ -1,0 +1,423 @@
+#include "market.hpp"
+#include "sql.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cctype>
+
+namespace jkc::api {
+const Json& field(const Json& row,const char* key) {
+    static const Json null;
+    auto it=row.find(key);
+    return it==row.end()?null:*it;
+}
+bool finite_number(const Json& v) {
+    return v.is_number() && std::isfinite(v.get<double>());
+}
+bool positive(const Json& v) { return finite_number(v) && v.get<double>()>0; }
+Json rounded(double n,int precision) {
+    const auto scale=std::pow(10.,precision);
+    const auto val=std::round(n*scale)/scale;
+    return std::isfinite(val)?Json(val):Json(nullptr);
+}
+Json premium(const Json& price,const Json& nav) {
+    if (!positive(price) || !positive(nav)) return nullptr;
+    // Source prices/NAV use four decimal places. Round the scaled percentage
+    // half away from zero, including exact ties.
+    const auto p=std::round(price.get<double>()*10000.);
+    const auto n=std::round(nav.get<double>()*10000.);
+    if (!n || p<=0) return nullptr;
+    const long double diff=(static_cast<long double>(p)-n)*1000000.L;
+    return static_cast<double>(std::round(diff/n)/10000.L);
+}
+namespace {
+std::string text(const Json& obj,const char* key) {
+    const auto& v=field(obj,key);
+    return v.is_string()?v.get<std::string>():std::string{};
+}
+std::string price_source(const Json& row) {
+    auto source=text(row,"price_source");
+    if (source.empty()) source=text(row,"data_source");
+    const auto first=source.find_first_not_of(" \t\r\n");
+    if (first==std::string::npos) return {};
+    source=source.substr(first,source.find_last_not_of(" \t\r\n")-first+1);
+    for (auto& c:source) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return source;
+}
+std::string basis(const std::string& source) {
+    if (source=="fallback") return "fallback";
+    if (source=="复权" || source.find("qfq")!=std::string::npos || source.find("hfq")!=std::string::npos ||
+        source.find("前复权")!=std::string::npos || source.find("后复权")!=std::string::npos) return "adjusted";
+    auto letter=[](char c){return 'a'<=c && c<='z';};
+    for (std::size_t x=source.find("adjusted"); x!=std::string::npos; x=source.find("adjusted",x+8))
+        if ((x==0 || !letter(source[x-1])) && (x+8==source.size() || !letter(source[x+8]))) return "adjusted";
+    return "stored";
+}
+}
+bool stored_price(const Json& r) {
+    const auto source=price_source(r);
+    return positive(field(r,"close")) && field(r,"suspension_status")!="suspended" &&
+           basis(source)=="stored" && (positive(field(r,"volume")) ||
+           (field(r,"volume").is_null() && source!="qt_close"));
+}
+// Evidence timestamps are normalized by ingestion to explicit Beijing time.
+// Compare fractions at microsecond precision, never silently assume a time zone.
+constexpr long long second=1000000;
+long long clock_us(std::string_view t,std::string_view day) {
+    if (t.size()<25 || t.size()>32 || !t.ends_with("+08:00") || t.substr(0,10)!=day ||
+        t[10]!='T' || t[13]!=':' || t[16]!=':') return -1;
+    auto part=[&](int i) {
+        if (t[i]<'0'||t[i]>'9'||t[i+1]<'0'||t[i+1]>'9') return 100;
+        return 10*(t[i]-'0')+t[i+1]-'0';
+    };
+    int h=part(11),m=part(14),s=part(17);
+    if (h>23 || m>59 || s>59) return -1;
+    long long value=(h*3600+m*60+s)*second;
+    if (t.size()>25) {
+        if (t.size()==26 || t[19]!='.') return -1;
+        long long factor=second/10;
+        for (std::size_t i=20;i<t.size()-6;++i,factor/=10) {
+            if (t[i]<'0' || t[i]>'9') return -1;
+            value+=(t[i]-'0')*factor;
+        }
+    }
+    return value;
+}
+namespace {
+// A validated generation can be reused only inside the same clock window.
+// Check DB visibility even when no new trading day has started. Caches never
+// hide a database outage past their two-second read interval.
+Visibility visibility(const Result& clock,const std::string& now,const std::string& day) {
+    Visibility result;
+    result.date=now.substr(0,10);
+    result.since=clock_us(now,result.date);
+    result.created=std::chrono::steady_clock::now();
+    if (result.since<0 || !clock.maybe(0,"visible")) return result;
+    result.token=clock.get(0,"visible");
+    result.before=86400*second;
+    if (result.date==day) {
+        for (auto boundary:{34200,41400,46800,54000})
+            if (result.since<boundary*second) {
+                result.before=boundary*second;
+                break;
+            }
+    }
+    return result;
+}
+bool reusable(const Board& board,const Visibility& current,const std::string& day) {
+    const auto& old=board.visibility;
+    return !current.token.empty() && current.token==old.token && current.date==old.date &&
+        field(board.meta,"latest_trading_date")==day &&
+        current.since>=old.since && current.since<old.before &&
+        current.created-old.created<std::chrono::seconds(30);
+}
+struct Quotes {
+    Json rows=Json::object();
+    Json source;
+    Json batch;
+    bool realtime=false;
+};
+Quotes accepted(Connection& db,const std::string& day,const std::string& now,Visibility& cache) {
+    const auto today=now.substr(0,10);
+    const auto time=clock_us(now,today);
+    const bool live=day==today && time>=34200*second && time<54000*second;
+    if (db.exec("SELECT to_regclass('jkc_ingest_quote') IS NOT NULL AS present").get(0,"present")!="t")
+        return {};
+    auto batch=db.exec("SELECT quotes,meta,batch_id,generated_at<=current_timestamp AS published "
+                       "FROM jkc_ingest_quote WHERE day=$1 AND phase=$2",
+                       {day,live?"intraday":"closing"});
+    if (batch.empty()) return {};
+    if (batch.get(0,"published")!="t") {cache.before=0;return {};}
+    auto rows=batch.json(0,"quotes");
+    const auto meta=batch.json(0,"meta");
+    const auto stamp=clock_us(text(meta,"generated_at"),day);
+    const auto id=batch.get(0,"batch_id");
+    if (stamp<0 || (today==day && stamp>time) || id.empty() || text(meta,"batch_id")!=id ||
+        text(meta,"phase")!=(live?"intraday":"closing") || text(meta,"trade_date")!=day ||
+        field(meta,"count")!=rows.size() || !rows.is_object() || rows.empty() || rows.size()>10000)
+        return {};
+    const auto anchor=live && time>=41400*second && time<46800*second ? 41400*second : time;
+    Quotes result;
+    long long latest=-1;
+    for (auto& [code,q]:rows.items()) {
+        if (!fund_code(code) || !q.is_object() || field(q,"code")!=code ||
+            field(q,"trade_date")!=day || field(q,"batch_id")!=id) return {};
+        const auto ts=clock_us(text(q,"timestamp"),day);
+        if (ts<0 || ts>stamp+30*second) continue;
+        if (today==day && ts>time) {
+            cache.before=std::min(cache.before,ts);
+            continue;
+        }
+        if (live) {
+            if (!((ts>=33900*second && ts<=41400*second) ||
+                  (ts>=46800*second && ts<54000*second)) || anchor-ts>360*second) continue;
+            if (anchor==time) cache.before=std::min(cache.before,ts+360*second+1);
+        } else if (ts<54000*second || ts>54600*second) continue;
+        if (ts>latest) {
+            latest=ts;
+            result.source=q.at("timestamp");
+        }
+        result.rows[code]=std::move(q);
+    }
+    result.realtime=live;
+    if (!result.rows.empty()) result.batch=id;
+    return result;
+}
+
+void normalize(Json& row,const Quotes& quotes,const std::string& day) {
+    for (auto key:{"close","nav","latest_nav","aum","amount","volume","turnover_rate","change_pct",
+                   "float_share","avg_premium_3d","purchase_limit","purchase_fee_rate","redemption_fee_rate"})
+        if (!finite_number(row[key])) row[key]=nullptr;
+    // Test the original evidence first. A negative volume is invalid, not
+    // a historical observation with no volume field. A prior day's explicit
+    // halt also cannot become a trade when today's status is reset.
+    const auto date=text(row,"trade_date");
+    const auto source=price_source(row);
+    row["price_basis"]=basis(source);
+    if (!stored_price(row)) {
+        if (row.at("price_basis")=="stored" && positive(row.at("close")) &&
+            (row.at("suspension_status")=="suspended" || row.at("volume")==0 ||
+             (row.at("volume").is_null() && source=="qt_close"))) {
+            row["reference_price"]=row["close"];
+            row["reference_date"]=date;
+        }
+        row["close"]=nullptr;
+    }
+    for (auto key:{"amount","volume","float_share","turnover_rate","aum"})
+        if (!row[key].is_null() && row[key]<0) row[key]=nullptr;
+    if (row["nav_type"]!="confirmed" || !positive(row["nav"]) || text(row,"nav_date").empty() ||
+        text(row,"nav_date")>date) {
+        row["nav"]=nullptr;
+        row["nav_date"]=nullptr;
+    }
+    if (!positive(row["latest_nav"]) || text(row,"latest_nav_date").empty()) {
+        row["latest_nav"]=nullptr;
+        row["latest_nav_date"]=nullptr;
+    }
+    std::string pd=positive(row["close"])?date:"";
+    row["price_time"]=nullptr;
+    row["realtime_price"]=nullptr;
+    row["price"]=row["close"];
+    const auto quote=quotes.rows.find(row.at("code").get_ref<const std::string&>());
+    if (quote!=quotes.rows.end() && pd!=day) {
+        const auto& q=*quote;
+        row["batch_id"]=quotes.batch;
+        const bool halt=field(q,"is_suspended")==true || field(q,"suspension_status")=="suspended";
+        const bool traded=positive(field(q,"volume")) && positive(field(q,"realtime_price")) && !halt;
+        row["suspension_status"]=halt?"suspended":
+            (traded && field(q,"suspension_status")=="trading" && field(q,"is_suspended")==false?"trading":"unknown");
+        row["volume"]=finite_number(field(q,"volume"))?field(q,"volume"):Json(nullptr);
+        row["amount"]=finite_number(field(q,"realtime_amount")) && field(q,"realtime_amount")>=0?
+            field(q,"realtime_amount"):Json(nullptr);
+        if (row["volume"]<0) row["volume"]=nullptr;
+        if (traded) {
+            pd=day;
+            row["price_time"]=q.at("timestamp");
+            row["price_source"]=field(q,"fetch_source");
+            row["price_basis"]="quote";
+            row["realtime_price"]=q.at("realtime_price");
+            row["price"]=row["realtime_price"];
+            row["realtime_amount"]=row["amount"];
+            row["reference_price"]=nullptr;
+            for (auto k:{"open","high","low","change_pct","turnover_rate","limit_up","limit_down","volume_ratio",
+                         "float_market_cap","total_market_cap","amplitude","prev_close"})
+                row[k]=finite_number(field(q,k))?field(q,k):Json(nullptr);
+            if (positive(field(q,"float_share"))) row["float_share"]=q.at("float_share");
+        } else if (positive(field(q,"realtime_price"))) {
+            row["reference_price"]=q.at("realtime_price");
+            row["reference_date"]=day;
+            row["reference_time"]=q.at("timestamp");
+        }
+    } else if (date!=day || (!positive(row["price"]) && row["suspension_status"]!="suspended")) {
+        row["suspension_status"]="unknown";
+    }
+    if (!pd.empty() && positive(row["latest_nav"]) && text(row,"latest_nav_date")<=pd &&
+        text(row,"latest_nav_date")>=text(row,"nav_date")) {
+        row["nav"]=row.at("latest_nav");
+        row["nav_date"]=row.at("latest_nav_date");
+        row["nav_type"]="confirmed";
+    }
+    if (row["suspension_status"]=="suspended" && !pd.empty()) {
+        row["reference_date"]=pd;
+        row["reference_price"]=row["price"];
+        row["close"]=nullptr;
+        row["price"]=nullptr;
+        row["price_time"]=nullptr;
+        pd.clear();
+    }
+    row["price_date"]=pd.empty()?Json(nullptr):Json(pd);
+    for (auto k:{"open","high","low"})
+        if (pd.empty() || !positive(field(row,k))) row.erase(k);
+    if (!positive(field(row,"total_share"))) row.erase("total_share");
+    if (pd!=day) {
+        const bool reference=text(row,"reference_date")==day;
+        for (auto key:{"volume","amount"}) if (!reference || row[key]!=0) row[key]=nullptr;
+        row["turnover_rate"]=nullptr;
+        row["change_pct"]=nullptr;
+    }
+    const bool suspended=row["suspension_status"]=="suspended";
+    const bool known=suspended || row["suspension_status"]=="trading";
+    row["is_suspended"]=known?Json(suspended):Json(nullptr);
+    row["status_unknown"]=!known;
+    const auto nd=text(row,"nav_date");
+    row["nav_lagged"]=!nd.empty() && !pd.empty() && nd<pd;
+    const bool stale=pd!=day || nd.empty() || nd>pd || suspended;
+    row["is_stale"]=stale;
+    row["premium_rate"]=stale?Json(nullptr):premium(row["price"],row["nav"]);
+    row["profit_premium_rate"]=row["premium_rate"];
+    const auto& rate=row["premium_rate"];
+    if (!rate.is_null()) {
+        row["premium_status"]=rate>0?"溢价":rate<0?"折价":"平价";
+        if (positive(row.at("realtime_price"))) row["realtime_premium"]=rate;
+    } else row["premium_status"]=nullptr;
+    const auto& status=row["purchase_status"];
+    const auto& limit=row["purchase_limit"];
+    row["can_purchase"]=nullptr;
+    if (status=="suspended" || limit==0) row["can_purchase"]=false;
+    else if ((status=="open" && limit.is_null()) ||
+        ((status=="open" || status=="restricted") && positive(limit))) row["can_purchase"]=true;
+    row["can_redeem"]=nullptr;
+    if (row["redeem_status"]=="open") row["can_redeem"]=true;
+    else if (row["redeem_status"]=="suspended") row["can_redeem"]=false;
+    row["filter_amount"]=row["amount"];
+    row["on_exchange_shares"]=row["float_share"];
+    if (!positive(row["float_share"]) && positive(row["volume"]) && positive(row["turnover_rate"]))
+        row["on_exchange_shares"]=rounded(row.at("volume").get<double>()/row.at("turnover_rate").get<double>(),2);
+    row["change_amount"]=nullptr;
+    if (positive(row["price"])) {
+        const auto price=row["price"].get<double>();
+        if (positive(field(row,"prev_close"))) row["change_amount"]=rounded(price-row.at("prev_close").get<double>());
+        else if (finite_number(row["change_pct"]) && row["change_pct"]>-100)
+            row["change_amount"]=rounded(price-price/(1+row["change_pct"].get<double>()/100));
+    }
+}
+void overlay_estimates(Connection& db,Board& snapshot,const std::string& day,const std::string& now) {
+    // The accepted cohort is atomic. Only expose public aggregate columns on
+    // boards; holding-level detail remains a bounded, single-code lookup.
+    if (db.exec("SELECT coalesce(has_any_column_privilege(to_regclass('jkc_ingest_estimate'),'SELECT'),false) AS allowed")
+            .get(0,"allowed")!="t") return;
+    auto batch=db.exec(R"SQL(
+        SELECT batch_id,meta,generated_at<=current_timestamp AS published,
+          to_char(generated_at,'YYYY-MM-DD"T"HH24:MI:SS.US"+08:00"') AS row_time,
+          (SELECT jsonb_object_agg(code,jsonb_build_object(
+             'nav',v->'nav','nav_date',v->'nav_date','est_nav',v->'est_nav',
+             'est_change_pct',v->'est_change_pct','coverage',v->'coverage','quality',v->'quality',
+             'latest_source_at',v->'latest_source_at','earliest_source_at',v->'earliest_source_at',
+             'generated_at',v->'generated_at')) FROM jsonb_each(data) AS e(code,v)) AS items
+        FROM jkc_ingest_estimate WHERE day=$1
+    )SQL",{day});
+    if (batch.empty()) return;
+    if (batch.get(0,"published")!="t") {snapshot.visibility.before=0;return;}
+    const auto meta=batch.json(0,"meta"),items=batch.json(0,"items");
+    const auto stamp=text(meta,"generated_at");
+    auto generated=clock_us(stamp,day);
+    const auto time=day==now.substr(0,10)?clock_us(now,day):86400*second;
+    if (field(meta,"all_confirmed")!=false || text(meta,"trade_date")!=day ||
+        text(meta,"source_version")!="holdings-qt-v1" || text(meta,"unit")!="CNY/percent" ||
+        text(meta,"batch_id")!=batch.get(0,"batch_id") || !items.is_object() ||
+        field(meta,"count")!=items.size() || generated<33900*second || generated>time ||
+        generated!=clock_us(batch.get(0,"row_time"),day)) return;
+    const auto anchor=time>=54000*second?54000*second:time>=41400*second && time<46800*second?
+        41400*second:time;
+    if (generated<anchor-360*second || (time>=46800*second && generated<46800*second)) return;
+    for (const auto& [code,e]:items.items()) {
+        auto it=snapshot.funds.find(code);
+        if (it==snapshot.funds.end()) continue;
+        auto& r=it->second.data;
+        const auto first=clock_us(text(e,"earliest_source_at"),day);
+        const auto last=clock_us(text(e,"latest_source_at"),day);
+        if (r.at("is_stale")!=false || r.at("nav_lagged")!=true || r.at("latest_nav_date")==day ||
+            field(e,"generated_at")!=meta.at("generated_at") || field(e,"quality")!="estimated" ||
+            field(e,"nav_date")!=field(meta,"nav_date") || field(e,"nav_date")!=r.at("nav_date") ||
+            field(e,"nav")!=r.at("nav") || !positive(field(e,"est_nav")) ||
+            !finite_number(field(e,"coverage")) || field(e,"coverage")<30 || field(e,"coverage")>100 ||
+            !finite_number(field(e,"est_change_pct")) ||
+            (field(e,"est_nav")==field(e,"nav") && field(e,"est_change_pct")==0) ||
+            first<33900*second || last<first || last>generated+30*second ||
+            first<anchor-360*second || last>58200*second) continue;
+        if (anchor==time) snapshot.visibility.before=std::min(
+            snapshot.visibility.before,std::min(first,generated)+360*second+1);
+        r["est_batch_id"]=meta.at("batch_id");
+        r["est_nav"]=e.at("est_nav");
+        r["est_change_pct"]=e.at("est_change_pct");
+        r["est_coverage"]=e.at("coverage");
+        r["est_nav_time"]=stamp.substr(11,5);
+        r["est_generated_at"]=stamp;
+        r["est_latest_source_at"]=e.at("latest_source_at");
+        r["est_premium_rate"]=premium(r.at("price"),r.at("est_nav"));
+        it->second.encoded=r.dump();
+    }
+}
+using Instant=std::chrono::steady_clock::time_point;
+void cap_expiry(Instant& expiry,const Visibility& original,const Visibility& current) {
+    expiry=std::min(expiry,original.created+std::chrono::seconds(30));
+    if (original.before>current.since)
+        expiry=std::min(expiry,current.created+std::chrono::microseconds(original.before-current.since));
+}
+std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>& previous,Instant& expiry) {
+    auto db=pool.acquire();
+    const auto started=std::chrono::steady_clock::now();
+    Transaction tx(db);
+    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    auto clock=db.exec(R"SQL(
+        SELECT to_char(current_timestamp,'YYYY-MM-DD"T"HH24:MI:SS.US"+08:00"') AS stamp,
+            CASE WHEN NOT pg_is_in_recovery() THEN
+                pg_postmaster_start_time()::text || '/' || pg_current_snapshot()::text
+            END AS visible,
+            (SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND
+                trade_date<=current_date-CASE WHEN localtime<time '09:30' THEN 1 ELSE 0 END) AS day
+    )SQL");
+    if (!clock.maybe(0,"day")) throw Error(503,"交易日历未就绪");
+    const auto day=clock.get(0,"day"), now=clock.get(0,"stamp");
+    auto revision=visibility(clock,now,day);
+    revision.created=started;
+    if (previous && reusable(*previous,revision,day)) {
+        cap_expiry(expiry,previous->visibility,revision);
+        tx.commit();
+        return previous;
+    }
+    auto quotes=accepted(db,day,now,revision);
+    auto rows=db.exec(sql::board,{day});
+    if (rows.empty() || rows.size()>10000) throw Error(503,"行情名单不可用");
+    auto snapshot=std::make_shared<Board>();
+    snapshot->visibility=std::move(revision);
+    bool used=false;
+    for (std::size_t i=0;i<rows.size();++i) {
+        auto row=rows.json(i,"row");
+        normalize(row,quotes,day);
+        used=used || !row.at("price_time").is_null();
+        auto code=text(row,"code");
+        auto encoded=row.dump();
+        snapshot->funds.emplace(std::move(code),
+            Fund{std::move(row),std::move(encoded),rows.get(i,"lof")=="t",rows.get(i,"etf")=="t"});
+    }
+    overlay_estimates(db,*snapshot,day,now);
+    cap_expiry(expiry,snapshot->visibility,snapshot->visibility);
+    tx.commit();
+    const bool realtime=used && quotes.realtime;
+    snapshot->meta={{"generated_at",now},{"data_timestamp",now},{"latest_trading_date",day},
+        {"data_type",realtime?"realtime":"closing"},{"realtime_available",realtime},
+        {"batch_id",quotes.batch},{"source_time",quotes.source}};
+    return snapshot;
+}
+}
+
+std::shared_ptr<const Board> Market::snapshot() {
+    std::lock_guard guard(mutex_);
+    const auto now=std::chrono::steady_clock::now();
+    if (!board_ || now>=expires_) {
+        auto expiry=now+std::chrono::seconds(2);
+        board_=load(pool_,board_,expiry);
+        expires_=expiry;
+    }
+    return board_;
+}
+void Market::invalidate() {
+    std::lock_guard guard(mutex_);
+    board_.reset();
+}
+const Fund& Board::find(const std::string& code) const {
+    auto it=funds.find(code);
+    if (it==funds.end()) throw Error(404,"该基金不在当前名单中");
+    return it->second;
+}
+} // namespace jkc::api
