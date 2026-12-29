@@ -75,6 +75,7 @@ for current in "${profiles[@]}"; do
     ctest --test-dir "$build" --no-tests=error --output-on-failure -j1
     if [[ "$current" == market ]]; then
         python3 -I -B tools/verify-market-read.py "$build/jkc_server"
+        python3 -I -B tools/verify-market-calendar.py "$build/jkc_server"
     fi
     if [[ "$current" == full ]]; then
         # Never run an enabled fetch in the offline verifier.

@@ -218,21 +218,27 @@ void register_health(Server& server,Pool* market,Pool* identity,Pool* modules) {
     server.Get("/healthz",[](const Request&,Response& res) {send_json(res,{{"status","alive"}});});
     auto probe=[market,identity,modules](const Request& req,Response& res) {
         Json data={{"status","ok"}};
+#if !JKC_IDENTITY_ONLY
         if (market) {
             auto db=market->acquire();
+            Transaction tx(db);
+            db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+            auto day=market_day(db);
             auto state=db.exec(R"SQL(
-                SELECT (SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND
-                    trade_date<=current_date-CASE WHEN localtime<time '09:30' THEN 1 ELSE 0 END) AS day,
-                    EXISTS(SELECT 1 FROM fund_category c JOIN fund_info i USING(code)
+                SELECT EXISTS(SELECT 1 FROM fund_category c JOIN fund_info i USING(code)
                            WHERE c.category IN ('LOF','ETF') AND btrim(i.name)<>'') AS roster,
                     EXISTS(SELECT 1 FROM fund_daily d WHERE trade_date<=current_date AND
                             )SQL"+trade::dated_trade_sql+R"SQL() AS prices
             )SQL");
-            if (!state.maybe(0,"day") || state.get(0,"roster")!="t" || state.get(0,"prices")!="t")
+            tx.commit();
+            if (state.get(0,"roster")!="t" || state.get(0,"prices")!="t")
                 throw Error(503,"行情数据尚未就绪");
-            data["latest_trading_date"]=state.get(0,"day");
+            data["latest_trading_date"]=day;
             data["market"]=true;
         }
+#else
+        (void)market;
+#endif
         if (identity) {
             auto db=identity->acquire();
             if (!db.exec("SELECT FROM jkc_identity.import_state WHERE NOT sealed LIMIT 1").empty())

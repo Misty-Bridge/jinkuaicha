@@ -140,6 +140,11 @@ def seed_http(db, *, worker_tables=True):
        UPDATE fund_daily SET close=0.7555 WHERE code='511763' AND trade_date='{TUE}';
        INSERT INTO fund_holdings(code,quarter,report_date,holdings)
          VALUES ('160001','2024Q3','2024-09-30','[{{"code":"600001","name":"合成持仓","weight":6.4}}]');
+       -- Keep TUE as the last synthetic trading date. Subsequent days are
+       -- explicitly closed in this fixture, never inferred by the reader.
+       INSERT INTO trade_calendar(trade_date,is_trading)
+         SELECT date '{TUE}'+n,false FROM generate_series(
+             1,(transaction_timestamp() AT TIME ZONE 'Asia/Shanghai')::date-date '{TUE}') AS d(n);
        COMMIT;
        ANALYZE fund_category;
        ANALYZE fund_daily;

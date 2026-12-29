@@ -169,6 +169,35 @@ class PublicHTTP(unittest.TestCase):
 
 
 class Recovery(unittest.TestCase):
+    def test_calendar_gap_is_not_a_known_closure(self):
+        with local_market(worker_tables=False) as api:
+            db=api.box
+            today="(transaction_timestamp() AT TIME ZONE 'Asia/Shanghai')::date"
+            self.assertEqual(db.sql("SELECT max(trade_date) FROM trade_calendar WHERE is_trading"),TUE)
+            self.assertEqual(db.sql(f"SELECT max(trade_date)={today} FROM trade_calendar"),"t")
+            self.assertEqual(api.request("/readyz").status,200)
+            self.assertEqual(api.request(ROOT).json()["meta"]["latest_trading_date"],TUE)
+            for gap in (today,f"date '{TUE}'+1"):
+                with self.subTest(gap=gap):
+                    api.stop()
+                    deleted=db.sql(f"DELETE FROM trade_calendar WHERE trade_date={gap} RETURNING is_trading")
+                    self.assertEqual(deleted,"f")
+                    try:
+                        api.start()
+                        self.assertEqual(api.request("/healthz").status,200)
+                        for path in ("/readyz",ROOT,ROOT+"/160002",ROOT+"/rankings",ROOT+"/batch?codes=160002"):
+                            with self.subTest(path=path):
+                                reply=api.request(path)
+                                self.assertEqual(reply.status,503,path)
+                                self.assertEqual(reply.headers.get("cache-control"),"no-store")
+                                self.assertNotIn(b"premium_rate",reply.body)
+                    finally:
+                        api.stop()
+                        db.sql(f"INSERT INTO trade_calendar(trade_date,is_trading) VALUES ({gap},false)")
+                    api.start()
+                    self.assertEqual(api.request("/readyz").status,200)
+                    self.assertEqual(api.request(ROOT).json()["meta"]["latest_trading_date"],TUE)
+
     def test_publication_requires_the_current_successful_attempt(self):
         with local_market() as api:
             db = api.box

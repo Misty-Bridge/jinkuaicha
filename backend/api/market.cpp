@@ -83,7 +83,7 @@ const std::string& release_pin() {
     }();
     return pin;
 }
-Market::Market(Pool& pool):pool_(pool) { (void)release_pin(); }
+Market::Market(Pool& pool):pool_(pool) { (void)release_pin(); validate_calendar_policy(); }
 
 namespace {
 // Snapshot times and calendar decisions share the same PG transaction.
@@ -385,12 +385,10 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
                 JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
                 WHERE i.indrelid='fund_daily'::regclass AND i.indisvalid AND i.indisready
                     AND i.indpred IS NULL AND a.attname='trade_date' AND m.amname='btree'
-            ) AS indexed_day,
-            (SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND
-                trade_date<=current_date-CASE WHEN localtime<time '09:30' THEN 1 ELSE 0 END) AS day
+            ) AS indexed_day
     )SQL");
-    if (!clock.maybe(0,"day")) throw Error(503,"交易日历未就绪");
-    const auto day=clock.get(0,"day"), now=clock.get(0,"stamp");
+    const auto now=clock.get(0,"stamp");
+    const auto day=market_day(db,now.substr(0,10));
     auto revision=visibility(clock,now);
     revision.created=started;
     if (previous && reusable(*previous,revision,day)) {
@@ -435,7 +433,39 @@ bool Board::current() const noexcept {
     return std::chrono::steady_clock::now() < visibility.created+
         std::chrono::microseconds(visibility.before-visibility.since);
 }
+// Validate just before handing a result to the HTTP layer. A changed
+// snapshot can include a just-deleted date even during the two-second cache.
+// Unrelated commits need a fresh calendar check, not another board scan.
+bool Market::confirm(const Board& board) {
+    if (!board.current()) return false;
+    auto db=pool_.acquire();
+    auto state=db.exec(R"SQL(
+        SELECT CASE WHEN NOT pg_is_in_recovery() THEN
+                   pg_postmaster_start_time()::text || '/' || pg_current_snapshot()::text
+               END AS visible,
+               to_char(clock_timestamp(),'YYYY-MM-DD"T"HH24:MI:SS.US"+08:00"') AS stamp
+    )SQL");
+    const auto& seen=board.visibility;
+    const auto now=clock_us(state.get(0,"stamp"),seen.date);
+    if (now<seen.since || now>=seen.before) return false;
+    if (seen.token.empty() || state.maybe(0,"visible")!=seen.token) {
+        Transaction tx(db);
+        db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+        auto day=market_day(db,seen.date);
+        tx.commit();
+        if (field(board.meta,"latest_trading_date")!=day) return false;
+    }
+    return board.current();
+}
 std::shared_ptr<const Board> Market::snapshot() {
+    for (int i=0;i<2;++i) {
+        auto next=cached();
+        if (confirm(*next)) return next;
+        invalidate();
+    }
+    throw Error(503,"行情时段已切换，请重试");
+}
+std::shared_ptr<const Board> Market::cached() {
     std::lock_guard guard(mutex_);
     for (int i=0;i<3;++i) {
         const auto now=std::chrono::steady_clock::now();

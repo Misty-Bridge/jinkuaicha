@@ -38,7 +38,7 @@ Json average(const std::deque<Json>& window) {
 }
 }
 
-Json holdings(Pool& pool,const std::string& code) {
+Json holdings(Pool& pool,const std::string& code,const std::string& day) {
     auto db=pool.acquire();
     Transaction tx(db);
     db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
@@ -66,11 +66,9 @@ Json holdings(Pool& pool,const std::string& code) {
         )
         SELECT k.code,m.name,d.change_pct,d.trade_date
         FROM keys k LEFT JOIN asset_master m USING(code) LEFT JOIN asset_daily d
-          ON d.code=k.code AND d.trade_date=(
-             SELECT max(trade_date) FROM trade_calendar WHERE is_trading AND
-             trade_date<=current_date-CASE WHEN localtime<time '09:30' THEN 1 ELSE 0 END)
+          ON d.code=k.code AND d.trade_date=$2::date
         WHERE k.code IS NOT NULL
-    )SQL",{portfolio.dump()});
+    )SQL",{portfolio.dump(),day});
     std::map<std::string,std::size_t> lookup;
     for (std::size_t i=0;i<prices.size();++i) lookup.emplace(prices.get(i,"code"),i);
     for (const auto& entry:portfolio) {
@@ -271,7 +269,8 @@ void register_details(Server& server,const PublicMarket& market) {
                 const auto& fund=board->find(code).data;
                 if (action=="chart") ok(res,chart(market->pool(),code,integer(req,"days",30,1,365),
                                           board->meta.at("latest_trading_date").get<std::string>()));
-                else if (action=="holdings") ok(res,holdings(market->pool(),code));
+                else if (action=="holdings") ok(res,holdings(market->pool(),code,
+                    board->meta.at("latest_trading_date").get<std::string>()));
                 else if (action=="profit") ok(res,profit(req,fund));
                 else {
                     auto point=estimate(market->pool(),fund);

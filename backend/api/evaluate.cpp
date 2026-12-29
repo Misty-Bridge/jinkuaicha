@@ -66,6 +66,9 @@ void live_inputs(Inputs& out,const Board& board,const std::string& day,long long
 }
 void settled_inputs(Inputs& out,Pool& pool,const std::string& today,bool prior) {
     auto db=pool.acquire();
+    Transaction tx(db);
+    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    (void)market_day(db,today);
     auto result=db.exec(R"SQL(
         SELECT to_jsonb(v) AS item FROM (
             SELECT d.code,d.trade_date,d.open,d.high,d.low,d.close,d.volume,d.amount,d.turnover_rate,d.change_pct,
@@ -77,6 +80,7 @@ void settled_inputs(Inputs& out,Pool& pool,const std::string& today,bool prior) 
             ORDER BY d.code LIMIT 10001
         ) v
     )SQL",{today,prior?"1":"0"});
+    tx.commit();
     if (result.size()>10000) throw Error(503,"预警行情超出受控范围");
     for (std::size_t i=0;i<result.size();++i) {
         auto row=result.json(i,"item");

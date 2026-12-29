@@ -33,6 +33,10 @@ SELECT count(*)=1 AND bool_and(NOT rolsuper AND NOT rolcreaterole AND NOT rolcre
                  float_share,total_share,turnover_rate,change_pct,suspension_status)
         ON public.fund_daily TO :"target_role";
     GRANT SELECT(trade_date,is_trading) ON public.trade_calendar TO :"target_role";
+    SELECT to_regclass('public.jkc_calendar_release') IS NOT NULL AS calendar_installed \gset
+    \if :calendar_installed
+        GRANT SELECT(trade_year,version,manifest) ON public.jkc_calendar_release TO :"target_role";
+    \endif
     SELECT to_regclass('public.jkc_market_release') IS NOT NULL AS releases,
            to_regclass('public.jkc_ingest_job') IS NOT NULL AS jobs \gset
     \if :releases
