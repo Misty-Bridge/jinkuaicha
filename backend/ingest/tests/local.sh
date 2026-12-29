@@ -21,7 +21,7 @@ pg=(psql -v ON_ERROR_STOP=1 -q -X -h "$base" -p 25434 -U test_fixture)
 "${pg[@]}" -d postgres -c "CREATE ROLE test_market LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS"
 setup_pg() {
     local dbname=$1 grants=worker-grants.sql role=test_ingest
-    if [[ $dbname = test_ownership || $dbname = test_profile ]]; then grants=worker-market-grants.sql; role=test_market; fi
+    if [[ $dbname = test_ownership || $dbname = test_profile || $dbname = test_cutover ]]; then grants=worker-market-grants.sql; role=test_market; fi
     "${pg[@]}" -d postgres -c "CREATE DATABASE $dbname"
     "${pg[@]}" -d "$dbname" -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC; REVOKE TEMPORARY ON DATABASE $dbname FROM PUBLIC" \
         -f ../storage/schema.sql -f schema.sql -f worker.sql -f ../storage/archive.sql \
@@ -45,6 +45,11 @@ setup_pg() {
 run_fixture() {
     "$@" || { tail -26 "$base/pg.log" | cut -c 1-240; exit 1; }
 }
+if [ -x "$BUILD/ingest/jkc_ingest_takeover" ]; then
+    setup_pg test_cutover
+    "${pg[@]}" -d test_cutover -v worker=test_ingest -f worker-grants.sql
+    "$BUILD/ingest/jkc_ingest_takeover" "$base"
+fi
 setup_pg test_ingest
 setup_pg test_recovery
 setup_pg test_profile

@@ -68,7 +68,9 @@ void validate_writer(Pool& pool,bool archives) {
     db.exec("SET TRANSACTION READ ONLY");
     if (!archive_access(db,archives)) throw FeedError("writer_scope");
     auto access=db.exec(R"(
-        SELECT NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+        SELECT current_setting('default_transaction_isolation')='read committed'
+          AND has_column_privilege('public.job_log','finished_at','SELECT')
+          AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
           AND NOT pg_has_role(current_user,d.datdba,'MEMBER')
           AND NOT EXISTS(SELECT FROM pg_class c WHERE c.relnamespace='public'::regnamespace
             AND c.relkind IN ('r','p','m','v') AND pg_has_role(current_user,c.relowner,'MEMBER'))
@@ -98,6 +100,8 @@ Json execute_claim(Context& ctx,const Job& j) {
     Outcome outcome{"failed",Json::object(),true};
     try {
         outcome=execute(ctx,j);
+    } catch(const LegacyActive&) {
+        throw;
     } catch(const WriterScope&) {
         throw;
     } catch(const WriterLost&) {
@@ -148,6 +152,8 @@ WriterState probe_writer(Pool& pool,const std::string& epoch,bool archives) {
     try {
         auto db=pool.acquire(150ms);
         return writer_current(db,epoch,archives)?WriterState::held:WriterState::lost;
+    } catch(const LegacyActive&) {
+        return WriterState::legacy;
     } catch(const WriterScope&) {
         return WriterState::scope;
     } catch(const DbError& e) {
@@ -159,7 +165,15 @@ WriterState probe_writer(Pool& pool,const std::string& epoch,bool archives) {
 
 void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool archives) {
     std::atomic<bool> lost{false};
-    Context ctx{base.pool,base.source,base.now,[&]{return lost.load() || base.stopping();}};
+    // HTTP loops only read an expiring local authorization. A fresh query is
+    // still mandatory at claim and inside every publishing transaction.
+    auto tick=[] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    std::atomic<std::int64_t> receive_until{0};
+    Context ctx{base.pool,base.source,base.now,[&]{return lost.load() || base.stopping();},
+        [&]{return base.may_receive() && (epoch.empty() || tick()<receive_until.load());}};
     Queue queue(ctx.pool,epoch,archives);
     std::map<string,std::future<Json>> tasks;
     Second refresh=0, inspect=0;
@@ -172,6 +186,7 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
     };
     auto consume=[&](auto& task) {
         try {sink(task.get());}
+        catch(const LegacyActive&) {disown("cutover_legacy_resumed");}
         catch(const WriterScope&) {disown("writer_scope");}
         catch(const WriterLost&) {disown();}
         catch(const std::exception&) {sink(error_event("unacknowledged"));}
@@ -191,13 +206,17 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
         }
         if (ctx.stopping()) break;
         if (!epoch.empty() && (!initialized || stalls || std::chrono::steady_clock::now()>=verify_at)) {
+            const auto since=tick();
             const auto state=probe_writer(ctx.pool,epoch,archives);
+            if (state==WriterState::legacy) {disown("cutover_legacy_resumed");break;}
             if (state==WriterState::scope) {disown("writer_scope");break;}
             if (state==WriterState::lost) {disown();break;}
-            if (state!=WriterState::held) {
+            if (state!=WriterState::held || tick()>=since+2000) {
+                receive_until.store(0);
                 hold(state==WriterState::busy?"pool_busy":"writer_unknown");
                 continue;
             }
+            receive_until.store(since+2000);
             verify_at=std::chrono::steady_clock::now()+1s;
         }
         try {
@@ -227,7 +246,8 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
                 tasks.emplace(lane,std::async(std::launch::async,[&ctx,job=*j]{return execute_claim(ctx,job);}));
             }
             errors=stalls=0;
-        } catch (const WriterScope&) {disown("writer_scope");break;}
+        } catch (const LegacyActive&) {disown("cutover_legacy_resumed");break;}
+          catch (const WriterScope&) {disown("writer_scope");break;}
           catch (const WriterLost&) {disown();break;}
           catch (const FeedError&) {throw;}
           catch (const DbError& e) {
@@ -243,6 +263,7 @@ void supervise(Context& base,const ReceiptSink& sink,const string& epoch,bool ar
         for (auto& [lane,at]:next) if (!tasks.contains(lane)) wake=std::min(wake,at);
         auto pause=tasks.empty()?std::clamp<Second>((wake-ctx.now())*10,1,100):2;
         if (errors) pause=std::min(50u,10u<<std::min(5u,errors));
+        if (!epoch.empty())pause=std::min<Second>(pause,10);
         for (Second i=0;i<pause && !ctx.stopping();++i) std::this_thread::sleep_for(100ms);
     }
     for (auto& [unused,task]:tasks) consume(task);

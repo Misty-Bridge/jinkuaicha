@@ -102,10 +102,11 @@ struct Inputs {
     std::set<string> verified;
 };
 
-Inputs load(Connection& db,const string& day) {
+Inputs load(Connection& db,const string& day,bool owned) {
     Inputs in;
     in.day=day;
-    auto close=db.exec("SELECT quotes,meta,batch_id FROM jkc_ingest_quote WHERE day=$1 AND phase='closing'",{day});
+    auto close=db.exec("SELECT quotes,meta,batch_id FROM jkc_ingest_quote p WHERE day=$1 AND phase='closing'"+
+                       (owned?prior_release(true):""),{day});
     if (close.size()!=1) throw FeedError("no_accepted_close");
     in.bundle={{"quotes",close.json(0,"quotes")},{"meta",close.json(0,"meta")}};
     in.batch=close.get(0,"batch_id");
@@ -322,7 +323,7 @@ bool zero_shape(const Json& daily,const std::string& day) {
 Outcome run_zero(Context& ctx,const Job& j) {
     if (day_of(ctx.now())!=j.day || second_of(ctx.now())<at(15)) throw FeedError("zero_window");
     Inputs in;
-    { auto db=ctx.pool.acquire();in=load(db,j.day); }
+    { auto db=ctx.pool.acquire();in=load(db,j.day,!j.writer_epoch.empty()); }
     Probe probe{ctx,j,in,0,std::min(j.deadline,ctx.now()+145),{}};
     for (string market:{"SH","SZ"}) {
         std::vector<string> targets;
@@ -361,7 +362,7 @@ Outcome run_zero(Context& ctx,const Job& j) {
     fence(db,j,ctx.now());
     // Late NAVs or K-lines, a changed close or a new conflict while waiting
     // for exchange responses must be considered before storing any proof.
-    auto fresh=load(db,j.day);
+    auto fresh=load(db,j.day,!j.writer_epoch.empty());
     if (in.batch!=fresh.batch) throw FeedError("close_changed");
     in=std::move(fresh);
     auto verified=in.verified.size();
@@ -398,7 +399,15 @@ Json verify_import(Pool& pool,const string& day,View input,const std::optional<s
                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
     if (apply_hash && db.exec("SELECT FROM jkc_archive_authority WHERE singleton AND "
             "$1::date BETWEEN first_day AND last_day",{day}).empty()) throw FeedError("authority_missing");
-    auto in=load(db,day);
+    // The separately approved verifier can run on pre-handoff databases.
+    // Only an installed handoff has a retirement boundary to enforce.
+    const bool switched=apply_hash && db.exec(
+        "SELECT to_regclass('public.jkc_ingest_cutover') IS NOT NULL present").get(0,"present")=="t" &&
+        !db.exec("SELECT FROM public.jkc_ingest_cutover LIMIT 1").empty();
+    if (switched) registered_legacy_check(db);
+    const bool owned=switched && !db.exec(
+        "SELECT FROM public.jkc_ingest_cutover WHERE cutover_day<=$1",{day}).empty();
+    auto in=load(db,day,owned);
     need(in.batch==str(packet.at("batch_id")));
     std::set<std::pair<string,string>> distinct;
     std::vector<Json> observations;
@@ -427,6 +436,11 @@ Json verify_import(Pool& pool,const string& day,View input,const std::optional<s
             store_observation(db,observations[i]);
         }
         for (auto& [c,proof]:proofs.items()) persist(db,in,c,proof);
+        if (switched) {
+            // A SERIALIZABLE snapshot cannot see a post-start legacy signal.
+            auto fresh=pool.acquire(std::chrono::milliseconds{150});
+            registered_legacy_check(fresh);
+        }
     }
     tx.commit();
     return {{"day",day},{"records",observations.size()},{"candidates",in.targets.size()},

@@ -44,4 +44,25 @@ CREATE TABLE IF NOT EXISTS jkc_ingest_pause (
     observed_at timestamptz NOT NULL,
     CHECK(until_at>observed_at)
 );
+-- First handoff is append-only and independent of the changing task receipts.
+-- The old scheduler can only be recognized once. A different digest needs
+-- operator review, never an UPDATE or a rolling high-water mark.
+CREATE TABLE IF NOT EXISTS public.jkc_ingest_cutover (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
+    cutover_day date NOT NULL CHECK(isfinite(cutover_day)),
+    packet_sha256 text NOT NULL CHECK(packet_sha256 ~ '^[a-f0-9]{64}$'),
+    plan_sha256 text NOT NULL CHECK(plan_sha256 ~ '^[a-f0-9]{64}$'),
+    legacy_sha256 text NOT NULL CHECK(legacy_sha256 ~ '^[a-f0-9]{64}$'),
+    stopped_at timestamptz NOT NULL,
+    checked_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    previous_day date NOT NULL CHECK(isfinite(previous_day) AND previous_day<cutover_day),
+    previous_state text NOT NULL CHECK(previous_state IN ('complete','manual')),
+    slots jsonb NOT NULL CHECK(jsonb_typeof(slots)='array' AND jsonb_array_length(slots)<=64),
+    imported_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    legacy_log_id bigint NOT NULL CHECK(legacy_log_id>=0),
+    CHECK (stopped_at<=checked_at AND checked_at<expires_at AND expires_at<=stopped_at+interval '5 minutes'),
+    CHECK ((stopped_at AT TIME ZONE 'Asia/Shanghai')::date=cutover_day
+       AND (checked_at AT TIME ZONE 'Asia/Shanghai')::date=cutover_day)
+);
 COMMIT;

@@ -22,7 +22,7 @@ struct Source {
     virtual void pause(int ms) = 0;
     bool blocked(Feed,Second now) const;
     void resume_limits(Pool&,Second now);
-    void refuse(Pool&,Feed,Second now,Second interval);
+    void refuse(Pool&,Feed,Second now,Second interval,const Job&);
 private:
     std::array<std::atomic<Second>,4> until_{};
 };
@@ -43,6 +43,7 @@ struct Context {
     Source& source;
     Clock now;
     std::function<bool()> stopping = []{return false;};
+    std::function<bool()> may_receive = []{return true;};
     std::string fetch(const Job&, Feed, std::string_view key, int timeout_ms=10000) const;
     void heartbeat(const Job&) const;
 };

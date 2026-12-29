@@ -108,7 +108,22 @@ Json submit_leased(Connection& db,const std::string& day,std::int64_t id,int att
     const auto job=std::to_string(id), generation=std::to_string(attempt);
     // Lock both rows before reading any archive inputs. A lease holder paused
     // before this point cannot write after another attempt has claimed the job.
+    // The old CLI can still diagnose and repair an independently approved
+    // date. A worker lease must never give it ownership of a pre-cutover
+    // trade, even when a stale task survived a restart or a broad grant.
+    // Existing installations need not have the takeover schema.
+    const bool switched=db.exec("SELECT to_regclass('public.jkc_ingest_cutover') IS NOT NULL AS present")
+                              .get(0,"present")=="t";
     const auto verify=[&] {
+        if (switched) {
+            auto bound=db.exec(R"SQL(
+                SELECT pg_typeof(cutover_day)='date'::regtype AND
+                       isfinite(cutover_day) AND cutover_day<=$1::date AS allowed
+                FROM public.jkc_ingest_cutover LIMIT 2
+            )SQL",{day});
+            if (bound.size()>1 || (!bound.empty() && bound.maybe(0,"allowed")!="t"))
+                throw std::runtime_error("archive_before_cutover");
+        }
         auto owner=db.exec(R"SQL(
             SELECT j.id FROM jkc_ingest_job j
             JOIN jkc_ingest_attempt a ON a.job_id=j.id AND a.attempt=j.attempt

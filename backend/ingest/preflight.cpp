@@ -7,6 +7,29 @@ namespace jkc::ingest {
 namespace {
 // All names are compiled in. Never inspect private relations or emit database
 // identifiers, account names, connection settings, raw rows or query text.
+// Planning only. Do not inspect raw plans, names, logs, or connection
+// information outside this routine. An empty handoff table still has a plan.
+Json legacy_access(Connection& db) {
+    const auto blocks=db.exec(R"(
+        SELECT (pg_relation_size('public.job_log') /
+                current_setting('block_size')::bigint) AS heap_blocks
+    )");
+    auto plan=db.exec("EXPLAIN (FORMAT JSON, COSTS OFF) SELECT FROM public.jkc_ingest_cutover c WHERE "+
+                      legacy_predicate()).json(0,"\"QUERY PLAN\"").at(0).at("Plan");
+    int sequential=0,indexed=0;
+    auto walk=[&](auto& self,const Json& node)->void {
+        if (node.value("Relation Name","")=="job_log") {
+            auto type=node.value("Node Type","");
+            if (type=="Index Scan" || type=="Index Only Scan") ++indexed;
+            else ++sequential;
+        }
+        if(node.contains("Plans"))for(const auto& child:node.at("Plans"))self(self,child);
+    };
+    walk(walk,plan);
+    return {{"heap_blocks",std::stoll(blocks.get(0,"heap_blocks"))},
+            {"ordered_scans",indexed},{"unbounded_scans",sequential},
+            {"ordered",indexed>=3 && !sequential}};
+}
 struct Relation {
     const char* table;
     const char* key;
@@ -27,12 +50,13 @@ constexpr Relation relations[]={
     {"fund_est_nav","code trade_date snapshot_time","est_nav est_change_pct holdings_contrib index_contrib coverage nav",""},
     {"trade_calendar","trade_date","is_trading"},
     {"archive_daily","trade_date","receipt state expected saved updated_at"},
-    {"job_log","id","job_name started_at status detail"},
+    {"job_log","id","job_name started_at finished_at status detail"},
     {"jkc_archive_authority","singleton","first_day last_day"},
     {"jkc_archive_revision","trade_date revision","batch_id request_hash evidence_hash state expected price_saved saved receipt recorded_at",""},
     {"jkc_ingest_roster","day code category","first_seen",""},
     {"jkc_ingest_quote","day phase","batch_id generated_at quotes meta published_at","batch_id generated_at quotes meta published_at"},
     {"jkc_ingest_zero","day code","batch_id evidence verified_at",""},
+    {"jkc_ingest_cutover","singleton","cutover_day packet_sha256 plan_sha256 legacy_sha256 stopped_at checked_at expires_at previous_day previous_state slots imported_at legacy_log_id",""},
     {"jkc_ingest_job","kind day slot","id due_at deadline budget state attempt lease_until result updated_at",
                     "due_at deadline budget state attempt lease_until result updated_at"},
     {"jkc_ingest_attempt","job_id attempt","started_at finished_at state result","finished_at state result"},
@@ -183,7 +207,17 @@ Json inspect_startup(Pool& pool,const std::string& day,bool archives) {
         tx.commit();
     }
     if (out.at("database_read_only")==true) {out["mode"]="read_only_connection";return out;}
-    try { validate_writer(pool,archives); }
+    try {
+        validate_writer(pool,archives);
+        auto db=pool.acquire();
+        Transaction tx(db);
+        db.exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY");
+        limit_waits(db,1500,150);
+        out["legacy_guard"]=legacy_access(db);
+        registered_legacy_check(db);
+        tx.commit();
+    }
+    catch (const LegacyActive&) {out["mode"]="cutover_legacy_resumed";return out;}
     catch (const FeedError&) {out["mode"]="writer_scope";return out;}
     if (out.at("schema_create")==true) {out["mode"]="unsafe_schema";return out;}
     if (out.at("runner_active")==true) {out["mode"]="writer_running";return out;}

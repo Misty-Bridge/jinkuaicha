@@ -23,7 +23,7 @@ END $guard$;
 GRANT USAGE ON SCHEMA public TO :"worker";
 GRANT SELECT ON trade_calendar, jkc_archive_authority TO :"worker";
 GRANT SELECT(trade_date,state,expected,saved,receipt,updated_at) ON archive_daily TO :"worker";
-GRANT SELECT(id,job_name,started_at,status,detail) ON job_log TO :"worker";
+GRANT SELECT(id,job_name,started_at,finished_at,status,detail) ON job_log TO :"worker";
 \if :{?market_only}
 GRANT SELECT ON jkc_archive_revision TO :"worker";
 DO $limited$
@@ -47,6 +47,7 @@ GRANT UPDATE(open,close,high,low,volume,amount,nav,nav_date,nav_type,nav_source,
 GRANT UPDATE(name,asset_type,market,updated_at) ON asset_master TO :"worker";
 GRANT UPDATE(weight),DELETE ON fund_asset_map TO :"worker";
 
+GRANT SELECT,INSERT ON public.jkc_ingest_cutover TO :"worker";
 GRANT SELECT,INSERT ON jkc_ingest_job, jkc_ingest_attempt, jkc_ingest_recheck,
     jkc_ingest_issue, jkc_ingest_fact, jkc_ingest_info, jkc_ingest_listing, jkc_ingest_addition,
     jkc_ingest_roster, jkc_ingest_probe, jkc_ingest_quote, jkc_ingest_nav_order,
@@ -82,6 +83,8 @@ BEGIN
        OR has_any_column_privilege(target,'jkc_archive_excerpt_release','INSERT, UPDATE')
        OR has_any_column_privilege(target,'jkc_archive_revision','UPDATE')
        OR has_any_column_privilege(target,'archive_daily','INSERT, UPDATE')
+       OR has_any_column_privilege(target,'public.jkc_ingest_cutover','UPDATE')
+       OR has_table_privilege(target,'public.jkc_ingest_cutover','DELETE, TRUNCATE, TRIGGER')
        OR has_any_column_privilege(target,'jkc_ingest_original','UPDATE')
        OR has_table_privilege(target,'jkc_ingest_original','DELETE, TRUNCATE') THEN
         RAISE EXCEPTION 'unexpected authority or revision permissions';

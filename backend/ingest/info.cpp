@@ -21,14 +21,18 @@ void plan_info(Context& ctx,const Job& j) {
     Transaction tx(db);
     fence(db,j,ctx.now());
     auto found=db.exec("SELECT 1 FROM jkc_ingest_info WHERE day=$1 AND "+lane_clause(j)+" LIMIT 1",{j.day});
-    if (!found.empty()) {tx.commit();return;}
+    if (!found.empty()) {
+        writer_fence(db,j.writer_epoch,j.archive_enabled);tx.commit();return;
+    }
     auto rows=db.exec(R"(
         WITH days AS (SELECT trade_date FROM trade_calendar WHERE is_trading AND trade_date<=$1::date
                       ORDER BY trade_date DESC LIMIT 6),
         roster AS (SELECT DISTINCT code FROM fund_category WHERE category IN ('LOF','ETF'))
         SELECT r.code, f.name ~ '[^[:space:]]' AS named,
           EXISTS(SELECT FROM jkc_ingest_issue i WHERE i.kind='archive' AND i.source='name'
-                AND i.day BETWEEN $1::date-7 AND $1::date AND i.code=r.code AND i.resolved_at IS NULL) AS missing,
+                AND i.day BETWEEN $1::date-7 AND $1::date
+                AND i.day>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
+                AND i.code=r.code AND i.resolved_at IS NULL) AS missing,
           (EXISTS(SELECT FROM jkc_ingest_addition a WHERE a.code=r.code AND a.day=$1::date)
            OR EXISTS(SELECT FROM fund_daily d JOIN days USING(trade_date) WHERE d.code=r.code
               AND d.volume>0 AND )"+dated_trade_sql+R"(

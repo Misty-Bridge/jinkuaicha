@@ -28,11 +28,12 @@ bool source_ok(Second observed,const Job& j,Second generated,Second now) {
            observed<=generated+30 && observed<=now+30 &&
            (j.slot>=at(15) || now-observed<=360);
 }
-Json previous(Connection& db,const string& day) {
+Json previous(Connection& db,const Job& j) {
     auto prior=db.exec(R"(
-        SELECT meta,quotes FROM jkc_ingest_quote WHERE day=$1
-        ORDER BY generated_at DESC LIMIT 1 FOR UPDATE
-    )",{day});
+        SELECT meta,quotes FROM jkc_ingest_quote p WHERE day=$1
+    )"+(j.writer_epoch.empty()?"":prior_release(true))+R"(
+        ORDER BY generated_at DESC LIMIT 1 FOR UPDATE OF p
+    )",{j.day});
     if (prior.empty()) return nullptr;
     return {{"quotes",prior.json(0,"quotes")},{"meta",prior.json(0,"meta")}};
 }
@@ -419,7 +420,7 @@ Outcome run_realtime(Context& ctx,const Job& j) {
     auto db=ctx.pool.acquire();
     Transaction tx(db);
     fence(db,j,ctx.now());
-    auto prior=previous(db,j.day);
+    auto prior=previous(db,j);
     if (out.accepted() && prior.is_object())
         out.reason=prior_conflict(out,prior.at("quotes"),prior.at("meta"));
     if (!out.accepted()) {
@@ -431,6 +432,7 @@ Outcome run_realtime(Context& ctx,const Job& j) {
             out.meta["retained_source_time"]=prior.at("meta").at("source_time");
             out.meta["retained_batch_id"]=prior.at("meta").at("batch_id");
         }
+        writer_fence(db,j.writer_epoch,j.archive_enabled);
         tx.commit();
         return {retained?"retained":"failed",out.meta,error!="source_paused"};
     }

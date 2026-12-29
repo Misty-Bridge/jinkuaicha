@@ -206,13 +206,13 @@ struct Prior {
 };
 Prior existing(Connection& db,const Job& j) {
     auto record=db.exec(R"(
-        SELECT e.slot,e.batch_id,extract(epoch FROM e.generated_at)::bigint generated,
-               (SELECT jsonb_agg(k) FROM jsonb_object_keys(e.data) k) AS codes,
+        SELECT p.slot,p.batch_id,extract(epoch FROM p.generated_at)::bigint generated,
+               (SELECT jsonb_agg(k) FROM jsonb_object_keys(p.data) k) AS codes,
                coalesce(s.count,0) saved
-         FROM jkc_ingest_estimate e
-         LEFT JOIN jkc_ingest_est_slot s ON e.day=s.day AND e.batch_id=s.batch_id
-         WHERE e.day=$1
-    )",{j.day});
+         FROM jkc_ingest_estimate p
+         LEFT JOIN jkc_ingest_est_slot s ON p.day=s.day AND p.batch_id=s.batch_id
+         WHERE p.day=$1
+    )"+(j.writer_epoch.empty()?"":prior_release(false)),{j.day});
     Prior previous;
     if (!record.empty()) {
         previous.slot=std::stoi(record.get(0,"slot"));
@@ -345,7 +345,12 @@ Outcome run_estimate(Context& ctx,const Job& j) {
     counts["saved"]=save_slice(db,j,stamp,current.prior,data,meta);
     if (generated>ctx.now() || ctx.now()>=bounded.deadline || ctx.stopping()) throw FeedError("estimate_timeout");
     fence(db,j,ctx.now());
+    // A visible estimate (including the all-confirmed empty slice) and
+    // its immutable publication attempt must become durable together.
+    Outcome outcome{confirmed?"confirmed":"complete",std::move(counts)};
+    Queue::finish(db,j,ctx.now(),outcome);
     tx.commit();
-    return {confirmed?"confirmed":"complete",std::move(counts)};
+    outcome.finalized=true;
+    return outcome;
 }
 } // namespace jkc::ingest

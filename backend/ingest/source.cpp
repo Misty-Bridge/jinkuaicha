@@ -101,18 +101,22 @@ void Source::resume_limits(Pool& pool,Second now) {
         advance_limit(until_.at(it-families.begin()),std::stoll(rows.get(i,"until")));
     }
 }
-void Source::refuse(Pool& pool,Feed f,Second now,Second interval) {
+void Source::refuse(Pool& pool,Feed f,Second now,Second interval,const Job& job) {
     auto n=vendor(f);
     // Stop callers in this process before waiting for a database connection.
     auto deadline=now+std::clamp<Second>(interval,3600,366LL*86400*10);
     if (!advance_limit(until_.at(n),deadline)) return;
     auto db=pool.acquire();
+    Transaction tx(db);
+    writer_fence(db,job.writer_epoch,job.archive_enabled);
     db.exec(R"(
         INSERT INTO jkc_ingest_pause(family,until_at,observed_at)
         VALUES($1,to_timestamp($2::bigint),to_timestamp($3::bigint))
         ON CONFLICT(family) DO UPDATE SET until_at=excluded.until_at,observed_at=excluded.observed_at
            WHERE jkc_ingest_pause.until_at<excluded.until_at
     )",{std::string(families.at(n)),std::to_string(deadline),std::to_string(now)});
+    writer_fence(db,job.writer_epoch,job.archive_enabled);
+    tx.commit();
 }
 
 PublicSource::PublicSource() {
@@ -169,12 +173,13 @@ std::string PublicSource::get(Feed feed, View key, int timeout_ms) {
 std::string Context::fetch(const Job& job, Feed feed, View key, int timeout_ms) const {
     auto remaining=job.deadline-now();
     if (remaining<=0 || stopping()) throw FeedError("deadline");
+    if (!may_receive()) throw FeedError("stopping");
     if (source.blocked(feed,now())) throw FeedError("source_paused");
     std::string raw;
     try {
         raw=source.get(feed,key,std::min(timeout_ms,int(std::min<Second>(remaining,30)*1000)));
     } catch (const FeedError& e) {
-        if (View(e.what())=="source_paused") source.refuse(pool,feed,now(),e.retry_after);
+        if (View(e.what())=="source_paused") source.refuse(pool,feed,now(),e.retry_after,job);
         throw;
     }
     if (now()>=job.deadline || stopping()) throw FeedError("deadline");

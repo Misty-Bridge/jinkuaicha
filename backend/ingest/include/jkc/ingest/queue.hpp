@@ -1,5 +1,6 @@
 #pragma once
 #include "jkc/db.hpp"
+#include "jkc/ingest/legacy.hpp"
 #include "jkc/ingest/plan.hpp"
 #include <functional>
 #include <map>
@@ -11,7 +12,7 @@ struct Outcome {
     std::string state;
     Json counts = Json::object();
     bool retry = false;
-    bool finalized = false; // archive completed its queue acknowledgement in the business transaction
+    bool finalized = false; // business and queue acknowledgement committed together
 };
 
 class WriterLost : public std::runtime_error {
@@ -22,6 +23,9 @@ class WriterScope : public std::runtime_error {
 public:
     WriterScope():std::runtime_error("writer_scope") {}
 };
+// Internal SQL suffix for quote / estimate rows aliased p. The reader
+// grants are separate; this only protects worker-side carry-forward.
+std::string prior_release(bool quote);
 bool archive_access(Connection&,bool archives);
 bool writer_current(Connection&,const std::string& epoch,bool archives);
 void writer_fence(Connection&,const std::string& epoch,bool archives);
@@ -43,6 +47,7 @@ public:
 
 // All feed mutations call this within the write transaction. A timed-out worker
 // must not complete or overwrite the next owner's attempt.
+void seed_jobs(Connection&,Second now,bool archives);
 void limit_waits(Connection&,int statement_ms,int lock_ms);
 void fence(Connection&, const Job&, Second now);
 void signal(Connection&, std::string_view day, std::string_view code, std::string_view reason);

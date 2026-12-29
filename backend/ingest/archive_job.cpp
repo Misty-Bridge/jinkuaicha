@@ -3,6 +3,15 @@
 #include <set>
 
 namespace jkc::ingest {
+namespace {
+void require_owned_close(Connection& db,const Job& j) {
+    if (!j.writer_epoch.empty() && !db.exec(R"(
+        SELECT 1 FROM public.jkc_ingest_quote WHERE day=$1 AND phase='closing'
+        EXCEPT
+        SELECT 1 FROM public.jkc_ingest_quote p WHERE day=$1 AND phase='closing'
+    )"+prior_release(true),{j.day}).empty()) throw FeedError("no_accepted_close");
+}
+}
 Outcome run_archive(Context& ctx,const Job& j) {
     if (j.kind!="archive" || j.day>=day_of(ctx.now()) ||
         ctx.now()<midnight(j.day)+86400+at(8,30))
@@ -13,7 +22,17 @@ Outcome run_archive(Context& ctx,const Job& j) {
     Transaction tx(db);
     // The job and attempt locks, authority check, revision and daily writes
     // must share one transaction with the final queue acknowledgement.
+    if (!j.writer_epoch.empty()) {
+        auto fresh=ctx.pool.acquire(std::chrono::milliseconds{150});
+        if (!writer_current(fresh,j.writer_epoch,j.archive_enabled))throw WriterLost();
+        require_owned_close(fresh,j); // cheap preflight before any business writes
+    }
     auto receipt=archive::submit_leased(db,j.day,j.id,j.attempt,ctx.now);
+    // The independent archive CLI can validate older evidence without
+    // a worker table. A registered worker must not adopt an unowned
+    // residual close. Use the very same REPEATABLE READ snapshot and
+    // roll back the revision and every row if ownership is missing.
+    require_owned_close(db,j);
     // submit_leased establishes REPEATABLE READ as its very first statement.
     // Recheck the same snapshot before acknowledging. A gap rolls all work
     // (including any revision) back in the shared transaction.
@@ -68,6 +87,13 @@ Outcome run_archive(Context& ctx,const Job& j) {
     if (ctx.stopping()) throw FeedError("stopping");
     fence(db,j,ctx.now());
     Queue::finish(db,j,ctx.now(),outcome);
+    // This transaction deliberately uses REPEATABLE READ. Its own snapshot
+    // cannot see a later legacy ACK. Use a second, fresh read from the same
+    // bounded pool; if busy or no longer exclusive the revision rolls back.
+    if (!j.writer_epoch.empty()) {
+        auto fresh=ctx.pool.acquire(std::chrono::milliseconds{150});
+        if (!writer_current(fresh,j.writer_epoch,j.archive_enabled))throw WriterLost();
+    }
     tx.commit();
     outcome.finalized=true;
     return outcome;
