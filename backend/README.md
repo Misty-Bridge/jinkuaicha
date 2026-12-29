@@ -24,10 +24,10 @@ bash backend/tools/verify-offline.sh
 | --- | --- |
 | 公共层及归档 CLI | CMake 3.22+、C++20 编译器（已用 GCC 11）、Ninja 或 Make、libpq 开发包、OpenSSL、nlohmann_json 3.10+ |
 | HTTP | pkg-config、cpp-httplib（已用 0.26.0 和 zlib 压缩支持）。提供 `cpp-httplib.pc` 或 `httplib::httplib` 的 CMake 配置，库与头文件的编译选项须一致 |
-| 全量构建 | hiredis、libcurl、libargon2、libcrypt、libpng、zlib 的开发文件。身份版需要 libcurl、libargon2、libcrypt，完整头像验证还须有 libpng |
+| 全量构建 | hiredis、libcurl、Gumbo、libargon2、libcrypt、libpng、zlib 的开发文件。身份版需要 libcurl、libargon2、libcrypt，完整头像验证还须有 libpng |
 | 离线测试 | Bash、GNU coreutils、util-linux（flock、runuser）、Python 3.10+ 标准库、PostgreSQL 14 服务端工具（initdb、postgres、pg_ctl）、psql、redis-server、系统时区数据 |
 
-Ubuntu 22.04 可预装 `build-essential cmake ninja-build pkg-config libpq-dev libssl-dev nlohmann-json3-dev libhiredis-dev libcurl4-openssl-dev libargon2-dev libcrypt-dev libpng-dev zlib1g-dev python3 postgresql-14 postgresql-client-14 redis-server util-linux tzdata`。另按上表准备匹配版本的 cpp-httplib。环境中无需启用系统级数据库服务。使用非标准前缀时，通过 `CMAKE_PREFIX_PATH` 或 `PKG_CONFIG_PATH` 指定已安装库，通过 `JKC_PG14`、`JKC_REDIS_BIN` 指定各自的可执行文件目录，`psql` 需在 `PATH` 中。私有 Redis 库目录可用 `JKC_REDIS_LIB` 指定。
+Ubuntu 22.04 可预装 `build-essential cmake ninja-build pkg-config libpq-dev libssl-dev nlohmann-json3-dev libhiredis-dev libgumbo-dev libcurl4-openssl-dev libargon2-dev libcrypt-dev libpng-dev zlib1g-dev python3 postgresql-14 postgresql-client-14 redis-server util-linux tzdata`。另按上表准备匹配版本的 cpp-httplib。环境中无需启用系统级数据库服务。使用非标准前缀时，通过 `CMAKE_PREFIX_PATH` 或 `PKG_CONFIG_PATH` 指定已安装库，通过 `JKC_PG14`、`JKC_REDIS_BIN` 指定各自的可执行文件目录，`psql` 需在 `PATH` 中。私有 Redis 库目录可用 `JKC_REDIS_LIB` 指定。
 
 ## 选择可执行文件
 
@@ -83,6 +83,22 @@ cmake --build "$archive_build" --target jkc_archive --parallel 1
 3. 实时批次只接受已确认发布的完整或部分结果。估算需有独立的成功回执。任务与当次尝试必须一致，回执绑定接管摘要、写者世代、板块批号、当日时隙和实际发布数量。未登记、未回执、重试中、沿用旧结果和已过期的数据均不补作新价。时点与交易日不同的估算不作为实时依据。
 
 页面列表、详情、批量与事件流共用交易时段边界。盘前、午休、复市、收盘、过期和跨日均可提前结束两秒复用窗口。查询或编码跨过硬截止时丢弃旧结果再读取。撤出采集后应停止旧进程并使用无增量读取权的角色重启，再核对日线日期、缓存和降级表现。部署程序不自动授予写权或启动采集。
+
+## 写者与沪深交易日历
+
+正式写者构建显式编入日历维护，使用干净目录和独立的数据库角色。示例只编译程序。
+
+~~~bash
+worker_build="$(mktemp -d)"
+cmake -S backend -B "$worker_build" -DCMAKE_BUILD_TYPE=Release \
+  -DJKC_SERVER_PROFILE=full -DJKC_IDENTITY=OFF -DJKC_INGEST=ON \
+  -DJKC_CALENDAR_SYNC=ON -DBUILD_TESTING=OFF
+cmake --build "$worker_build" --target jkc_worker jkc_calendar --parallel 1
+~~~
+
+- 写者为 `ingest/jkc_worker`，日历工具为 `ingest/exchange-calendar/jkc_calendar`。离线全量验收也会指定 `-DJKC_CALENDAR_SYNC=ON`，验证合成交易年度和缺少授权时的禁用状态。行情和身份分包不链接日历写入组件。
+- 运行时默认关闭。启用需独立的 `JKC_CALENDAR_DATABASE_URL` 与 `JKC_CALENDAR_ROOT`，仅在完成授权后设置 `JKC_CALENDAR_SYNC_ENABLED=1`。日历角色和行情写者连接同一行情数据库，前者只能追加核验过的缺失交易日期及自身回执，后者不能写交易日历。沿用原维护时隙，不另启动周期进程。应先预置当前年度已核验历史，只有未来和当日的空缺能够自动补齐。
+- [日历组件](calendar/README.md) 说明独立只读 CMake 目标、来源核对、受限同步、预演与回退。研究程序使用 `jkc::calendar_reader` 和 `<calendar_reader.hpp>`，不需要行情写者、网络、数据库或原站账号。数据版本与可用时间由调用者独立确认。当前交易日缺少证据时不得推断为开市。
 
 ## 归档与故障恢复
 

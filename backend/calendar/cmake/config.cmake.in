@@ -1,0 +1,6 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(OpenSSL)
+find_dependency(nlohmann_json 3.10)
+include("${CMAKE_CURRENT_LIST_DIR}/jkc_calendar_readerTargets.cmake")
+check_required_components(jkc_calendar_reader)

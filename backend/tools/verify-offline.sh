@@ -62,7 +62,11 @@ exec 9< "$root/tests"
 for current in "${profiles[@]}"; do
     build="$workspace/$current"
     printf '\nBuilding %s\n' "$current"
-    cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    calendar=()
+    if [[ "$current" == full ]]; then
+        calendar=(-DJKC_CALENDAR_SYNC=ON -DJKC_CALENDAR_PRIVATE_TESTS=ON)
+    fi
+    cmake -S "$root" -B "$build" "${calendar[@]}" -DCMAKE_BUILD_TYPE=Release \
         -DJKC_SERVER_PROFILE="$current" -DBUILD_TESTING=ON \
         -DJKC_ARCHIVE_ONLY=OFF -DJKC_TEST_PRIVATE_SERVICES=ON \
         -DJKC_IDENTITY=ON -DJKC_INGEST=ON
@@ -73,6 +77,14 @@ for current in "${profiles[@]}"; do
         python3 -I -B tools/verify-market-read.py "$build/jkc_server"
     fi
     if [[ "$current" == full ]]; then
+        # Never run an enabled fetch in the offline verifier.
+        status=0
+        report=$("$build/ingest/exchange-calendar/jkc_calendar" --cycle) || status=$?
+        [[ "$status" == 2 && "$report" == '{"state":"disabled"}' ]] || {
+            echo 'calendar must be disabled by default' >&2
+            exit 1
+        }
+        echo 'PASS calendar disabled by default'
         BUILD="$build" bash ingest/tests/local.sh
     fi
     if [[ "$current" != market ]]; then

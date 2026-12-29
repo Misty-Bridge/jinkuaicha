@@ -50,7 +50,8 @@ Json safe_counts(const Json& result) {
                   "pending_info","price_saved","zero_saved","zero_volume","raw_skipped","raw_retained",
                   "unattempted","source_failed","covered","required","blocked_sources","rejected",
                   "same_day_priced","absent_categories","valid_active","tradable_active","fallback",
-                  "calendar_missing","slow_ok","partition_ok","assets_saved","reason"}) {
+                  "calendar_missing","calendar_sync_failed","calendar_registered","calendar_inserted",
+                  "slow_ok","partition_ok","assets_saved","reason"}) {
         auto it=result.find(key);
         if (it==result.end()) continue;
         if (it->is_number_integer() || it->is_boolean()) out[key]=*it;

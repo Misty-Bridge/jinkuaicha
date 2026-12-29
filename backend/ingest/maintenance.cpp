@@ -1,4 +1,7 @@
 #include "jkc/ingest/worker.hpp"
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+#include "calendar_host.hpp"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -69,9 +72,15 @@ Json parse_slow_summary(View input,Second now) {
             {"ignored",fields.size()==6?integer(5):0}};
 }
 Outcome run_maintenance(Context& ctx,const Job& j) {
+    Json receipt=Json::object();
+    bool synchronized=true;
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+    synchronized=check_exchange_calendar(ctx,j,receipt);
+#endif
     auto db=ctx.pool.acquire();
     auto result=calendar(db,j.day);
-    bool ok=result.at("calendar_missing")==0 && result.at("partition_ok")==true &&
+    result.update(receipt);
+    bool ok=synchronized && result.at("calendar_missing")==0 && result.at("partition_ok")==true &&
         (j.day.substr(5,2)!="12" || result.at("next_year_ok")==true);
     auto enabled=std::getenv("JKC_SLOW_SUMMARY");
     if (enabled && View(enabled)=="1") {
