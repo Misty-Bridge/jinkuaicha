@@ -2,6 +2,7 @@
 #include "service.hpp"
 #include <chrono>
 #include <map>
+#include <mutex>
 
 namespace jkc::api {
 struct Fund {
@@ -21,6 +22,10 @@ struct Board {
     Visibility visibility;
     std::map<std::string,Fund> funds;
     Json meta;
+    std::string releases;
+    // Coalesce receipt checks for the same committed PG snapshot.
+    mutable std::mutex validation;
+    mutable std::string confirmed;
     const Fund& find(const std::string& code) const;
     bool current() const noexcept;
 };
@@ -34,6 +39,7 @@ class Market {
     std::chrono::steady_clock::time_point expires_{};
     std::shared_ptr<const Board> cached();
     bool confirm(const Board& board);
+    void discard(const Board& board);
 public:
     explicit Market(Pool& pool);
     // Retry a read if a clock boundary passed while selecting or encoding
@@ -43,7 +49,7 @@ public:
             const auto board=cached();
             render(board);
             if (confirm(*board)) return;
-            invalidate();
+            discard(*board);
         }
         throw Error(503,"行情时段已切换，请重试");
     }

@@ -363,12 +363,8 @@ void cap_expiry(Instant& expiry,const Visibility& original,const Visibility& cur
     if (original.before>current.since)
         expiry=std::min(expiry,current.created+std::chrono::microseconds(original.before-current.since));
 }
-std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>& previous,Instant& expiry) {
-    auto db=pool.acquire();
-    const auto started=std::chrono::steady_clock::now();
-    Transaction tx(db);
-    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-    auto clock=db.exec(R"SQL(
+Result reader_clock(Connection& db) {
+    return db.exec(R"SQL(
         SELECT to_char(current_timestamp,'YYYY-MM-DD"T"HH24:MI:SS.US"+08:00"') AS stamp,
             CASE WHEN NOT pg_is_in_recovery() THEN
                 pg_postmaster_start_time()::text || '/' || pg_current_snapshot()::text
@@ -381,17 +377,54 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
             EXISTS (
                 SELECT 1 FROM pg_catalog.pg_index i
                 JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
+                JOIN pg_catalog.pg_class d ON d.oid=i.indrelid
                 JOIN pg_catalog.pg_am m ON m.oid=c.relam
                 JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
                 WHERE i.indrelid='fund_daily'::regclass AND i.indisvalid AND i.indisready
                     AND i.indpred IS NULL AND a.attname='trade_date' AND m.amname='btree'
+                    -- Tiny, newly populated heaps can have no useful planner
+                    -- statistics. Keyed probes avoid quadratic joins on them.
+                    -- Never infer the size of all partitions from their parent.
+                    AND CASE WHEN d.relkind='r' AND d.relpages<1024
+                             THEN pg_relation_size(d.oid)>=8388608 ELSE true END
             ) AS indexed_day
     )SQL");
+}
+bool realtime_phase(const std::string& day,const Visibility& current) {
+    return day==current.date && current.since>=34200*second && current.since<54000*second;
+}
+// Read only accepted public batches in the same transaction as the board.
+// Batch identity alone would miss an in-place replacement of a payload.
+// Do not retain raw quote or holdings documents in this validation cache.
+std::string receipt_set(Connection& db,const Result& clock,const std::string& day,const Visibility& current) {
+    if (clock.get(0,"releases")!="t") return {};
+    auto rows=db.exec(R"SQL(
+        SELECT encode(sha256(convert_to(jsonb_build_array(phase,batch_id,packet_sha256,
+                    generated_at,meta,encode(sha256(convert_to(payload::text,'UTF8')),'hex'))::text,
+                    'UTF8')),'hex') AS stamp
+        FROM public.jkc_market_release
+        WHERE day=$1 AND (phase=$2 OR ($3::boolean AND phase='estimate'))
+          AND ($4::text='' OR packet_sha256=$4)
+        ORDER BY phase,batch_id LIMIT 3
+    )SQL",{day,realtime_phase(day,current)?"intraday":"closing",day==current.date?"true":"false",release_pin()});
+    if (rows.size()>2) throw Error(503,"行情批次异常");
+    std::string result="view";
+    for (std::size_t i=0;i<rows.size();++i) result+=rows.get(i,"stamp");
+    return result;
+}
+std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>& previous,Instant& expiry) {
+    auto db=pool.acquire();
+    const auto started=std::chrono::steady_clock::now();
+    Transaction tx(db);
+    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    db.exec("SET LOCAL jit=off");
+    const auto clock=reader_clock(db);
     const auto now=clock.get(0,"stamp");
     const auto day=market_day(db,now.substr(0,10));
     auto revision=visibility(clock,now);
     revision.created=started;
-    if (previous && reusable(*previous,revision,day)) {
+    auto receipts=receipt_set(db,clock,day,revision);
+    if (previous && reusable(*previous,revision,day) && previous->releases==receipts) {
         cap_expiry(expiry,previous->visibility,revision);
         tx.commit();
         return previous;
@@ -401,11 +434,19 @@ std::shared_ptr<const Board> load(Pool& pool,const std::shared_ptr<const Board>&
     // The recent slice bounds routine reads. Keep the keyed path on older
     // schemas that cannot seek by day. Costs for unexecuted lateral fallbacks
     // can trigger expensive JIT compilation, especially on a cold process.
-    db.exec("SET LOCAL jit=off");
-    auto rows=db.exec(clock.get(0,"indexed_day")=="t"?sql::board:sql::board_by_code,{day});
+    const bool indexed=clock.get(0,"indexed_day")=="t";
+    // Limit the change to this read-only transaction. The two bitmap probes
+    // may prefetch scattered heap pages, without additional SQL workers.
+    // Leave disabled prefetch and non-default sizes unchanged.
+    if (indexed) db.exec(R"SQL(
+        SELECT set_config('effective_io_concurrency','32',true)
+        WHERE current_setting('effective_io_concurrency')::integer=1
+    )SQL");
+    auto rows=db.exec(indexed?sql::board:sql::board_by_code,{day});
     if (rows.empty() || rows.size()>10000) throw Error(503,"行情名单不可用");
     auto snapshot=std::make_shared<Board>();
     snapshot->visibility=std::move(revision);
+    snapshot->releases=std::move(receipts);
     bool used=false;
     for (std::size_t i=0;i<rows.size();++i) {
         auto row=rows.json(i,"row");
@@ -435,7 +476,7 @@ bool Board::current() const noexcept {
 }
 // Validate just before handing a result to the HTTP layer. A changed
 // snapshot can include a just-deleted date even during the two-second cache.
-// Unrelated commits need a fresh calendar check, not another board scan.
+// Recheck the active signed cohorts on change, without scanning daily bars.
 bool Market::confirm(const Board& board) {
     if (!board.current()) return false;
     auto db=pool_.acquire();
@@ -448,20 +489,34 @@ bool Market::confirm(const Board& board) {
     const auto& seen=board.visibility;
     const auto now=clock_us(state.get(0,"stamp"),seen.date);
     if (now<seen.since || now>=seen.before) return false;
-    if (seen.token.empty() || state.maybe(0,"visible")!=seen.token) {
-        Transaction tx(db);
-        db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-        auto day=market_day(db,seen.date);
-        tx.commit();
-        if (field(board.meta,"latest_trading_date")!=day) return false;
-    }
+    auto token=state.maybe(0,"visible");
+    if (!seen.token.empty() && token==seen.token) return board.current();
+    std::lock_guard guard(board.validation);
+    if (!board.current()) return false;
+    if (!board.confirmed.empty() && token==board.confirmed) return true;
+    Transaction tx(db);
+    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    db.exec("SET LOCAL jit=off");
+    const auto clock=reader_clock(db);
+    const auto current=visibility(clock,clock.get(0,"stamp"));
+    if (current.date!=seen.date || current.since<seen.since || current.since>=seen.before) return false;
+    const auto day=market_day(db,seen.date);
+    if (field(board.meta,"latest_trading_date")!=day ||
+        receipt_set(db,clock,day,current)!=board.releases) return false;
+    tx.commit();
+    board.confirmed=current.token;
     return board.current();
+}
+// A slower validator must not evict a newer, already verified generation.
+void Market::discard(const Board& board) {
+    std::lock_guard guard(mutex_);
+    if (board_.get()==&board) board_.reset();
 }
 std::shared_ptr<const Board> Market::snapshot() {
     for (int i=0;i<2;++i) {
         auto next=cached();
         if (confirm(*next)) return next;
-        invalidate();
+        discard(*next);
     }
     throw Error(503,"行情时段已切换，请重试");
 }

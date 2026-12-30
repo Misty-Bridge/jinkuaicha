@@ -14,7 +14,8 @@ if not __debug__:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from fixtures import TUE
-from market_http import LocalMarket, ORIGINS, SIZES, public_boundaries, schema, seed_http
+from market_http import LocalMarket, ORIGINS, SIZES, accepted_close, public_boundaries, schema, seed_http
+from release_fixture import CLOSE_BATCH
 from isolation import Sandbox
 
 
@@ -119,6 +120,92 @@ def check(box, program):
         api.stop()
 
 
+def sparse_board(box):
+    """Compare both SQL strategies under the real column grants in one read snapshot."""
+    box.sql(f"""
+        -- A sparse group with a price or NAV outside the near window, or none at all.
+        INSERT INTO fund_daily(code,trade_date,close,volume,amount,nav,nav_type,nav_date,
+                               nav_source,data_source,suspension_status)
+        SELECT code,date '{TUE}'-n,1.01,100,101,1,'confirmed',date '{TUE}'-n,'lsjz',
+               'tencent_kline','trading'
+        FROM fund_category CROSS JOIN generate_series(60,64) n
+        WHERE code BETWEEN '160030' AND '160052';
+        DELETE FROM fund_daily WHERE code BETWEEN '160030' AND '160059'
+            AND trade_date>date '{TUE}'-60 AND trade_date<date '{TUE}'-2;
+        UPDATE fund_daily SET close=NULL,amount=NULL,volume=NULL,data_source=NULL,
+            nav=NULL,nav_date=NULL,nav_type=NULL
+        WHERE code BETWEEN '160030' AND '160059' AND trade_date>=date '{TUE}'-2;
+        UPDATE fund_daily SET suspension_status='suspended'
+            WHERE code='160030' AND trade_date=date '{TUE}';
+        UPDATE fund_daily SET volume=0,amount=0,data_source='verified_zero'
+            WHERE code='160031' AND trade_date=date '{TUE}';
+        -- The first NAV seen by trade date can predate an intermediate disclosure.
+        UPDATE fund_daily SET nav_date=date '{TUE}'-90
+            WHERE code='160032' AND trade_date=date '{TUE}'-60;
+        UPDATE fund_daily SET close=NULL,volume=NULL,amount=NULL,data_source=NULL
+            WHERE code BETWEEN '510030' AND '510059' AND trade_date>=date '{TUE}'-2;
+    """)
+
+    def query(name):
+        text = (ROOT / "api" / name).read_text(encoding="utf8")
+        return text.replace("$1", f"date '{TUE}'")
+
+    for budget in (0, 32):
+        result = box.sql(f"""
+            BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+            SET LOCAL jit=off;
+            SET LOCAL effective_io_concurrency={budget};
+            WITH indexed AS ({query('board.sql')}), keyed AS ({query('board_by_code.sql')})
+            SELECT count(*),count(*) FILTER (WHERE to_jsonb(i) IS DISTINCT FROM to_jsonb(k))
+            FROM indexed i FULL JOIN keyed k ON i.row->>'code'=k.row->>'code';
+            COMMIT;
+        """, user="qa_reader")
+        assert result == f"{sum(SIZES.values())}|0", result
+    print("Sparse board matches keyed reads with and without prefetch")
+
+
+def receipts(box, program):
+    """Keep a live board across committed changes. Never wait for cache expiry."""
+    box.schema("ingest/schema.sql")
+    accepted_close(box)
+    public_boundaries(box)
+    api = LocalMarket(box, program=program)
+
+    def verify(price):
+        reply = api.request("/api/v1/funds/160009")
+        assert reply.status == 200
+        doc = reply.json()
+        row = doc["data"]
+        assert doc["code"] == 0 and row["code"] == "160009"
+        if price is None:
+            assert doc["meta"]["batch_id"] is None and row["is_stale"]
+            assert row["price_time"] is None and row["premium_rate"] is None
+        else:
+            assert doc["meta"]["batch_id"] == CLOSE_BATCH
+            assert row["price_date"] == TUE and row["price"] == price and row["price_time"]
+
+    try:
+        api.start(env={"PGOPTIONS": "", "JKC_DB_POOL": "2", "JKC_THREADS": "2"})
+        verify(1.02)
+        box.sql("UPDATE jkc_ingest_attempt SET result=result-'writer_epoch'")
+        verify(None)
+        box.sql("UPDATE jkc_ingest_attempt SET result=(SELECT result FROM jkc_ingest_job WHERE id=1)")
+        verify(1.02)
+        # Reusing an ID must not keep the previous payload in memory.
+        box.sql("""UPDATE jkc_ingest_quote SET quotes=jsonb_set(
+            jsonb_set(quotes,'{160009,realtime_price}','1.03'),'{160009,realtime_amount}','10300')""")
+        verify(1.03)
+        box.sql("REVOKE SELECT ON public.jkc_market_release FROM qa_reader")
+        verify(None)
+        box.sql("GRANT SELECT ON public.jkc_market_release TO qa_reader")
+        verify(1.03)
+        box.sql("DELETE FROM jkc_ingest_cutover")
+        verify(None)
+    finally:
+        api.stop()
+    print("Live receipt withdrawal, restoration, replacement and permission changes passed")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("server", type=Path)
@@ -136,6 +223,8 @@ def main():
             assert first == check(box, opts.server)
             box.sql("CREATE INDEX leading_day ON fund_daily(trade_date,code)")
             assert first == check(box, opts.server)
+            sparse_board(box)
+            receipts(box, opts.server)
     print("Private PG14 read-only market replay passed")
 
 

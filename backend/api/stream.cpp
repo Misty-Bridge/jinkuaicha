@@ -22,14 +22,17 @@ struct Stream {
     ~Stream() { --*active; }
     std::string frame(const PublicMarket& market) {
         std::string encoded;
+        std::map<std::string,Json> next;
         market->respond([&](const std::shared_ptr<const Board>& board) {
-            encoded=render(*board);
+            next.clear();
+            encoded=render(*board,next);
         });
+        // A render may be discarded after a receipt or clock change.
+        previous=std::move(next);
         return encoded;
     }
-    std::string render(const Board& board) {
+    std::string render(const Board& board,std::map<std::string,Json>& next) const {
         Json changes=Json::array();
-        std::map<std::string,Json> next;
         for (const auto& [code,item]:board.funds) {
             const auto& row=item.data;
             const auto& time=field(row,"price_time");
@@ -50,7 +53,6 @@ struct Stream {
                     {"source_time",board.meta.at("source_time")}};
         if (!changes.empty()) event["changes"]=std::move(changes);
         auto body="retry: 15000\ndata: "+event.dump()+"\n\n";
-        if (board.current()) previous=std::move(next);
         return body;
     }
 };
