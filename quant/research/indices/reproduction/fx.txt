@@ -1,0 +1,4 @@
+fx DEXCHUS
+fx DEXHKUS
+fred SP500
+fred NASDAQCOM

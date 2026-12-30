@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(jkc_holdings_review LANGUAGES CXX)
+add_executable(holding-bounds holding_bounds.cpp)
+target_compile_features(holding-bounds PRIVATE cxx_std_20)
+target_compile_options(holding-bounds PRIVATE -Wall -Wextra -Wpedantic)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+enable_testing()
+add_test(NAME exact_bounds COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_bounds.py $<TARGET_FILE:holding-bounds>)
