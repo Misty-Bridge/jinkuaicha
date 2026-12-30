@@ -138,10 +138,10 @@ struct Packet {
     }
 };
 struct Prior {
-    string day,state;
+    string day,state,stamp{};
     bool operator==(const Prior&) const=default;
 };
-Prior prior_state(Connection& db,const string& day) {
+Prior prior_state(Connection& db,const string& day,[[maybe_unused]] Second stopped) {
     // Only market ledger states are read. A terminal earlier CLI revision
     // cannot authorize the replay of an old trading day.
     auto row=db.exec(R"(
@@ -171,10 +171,13 @@ Prior prior_state(Connection& db,const string& day) {
     if (state=="partial" && row.maybe(0,"original")=="manual")state=string("manual");
 #endif
     require(state=="complete" || state=="manual","cutover_archive_unsettled");
+    Prior prior{row.get(0,"d"),*state};
 #ifdef JKC_CALENDAR_MODULE_ENABLED
-    require(recorded_prior_ok(db,day),"cutover_archive_conflict");
+    PriorEvidence proof;
+    require(recorded_prior_ok(db,day,&proof,stopped),"cutover_archive_conflict");
+    prior.stamp=std::move(proof.stamp);
 #endif
-    return {row.get(0,"d"),*state};
+    return prior;
 }
 void check_stopped(Connection& db,const Packet& packet) {
     require(!legacy_blocked(db,packet.stopped,packet.watermark),"cutover_legacy_resumed");
@@ -257,6 +260,18 @@ Json take_over(Pool& pool,const string& day,View bytes,const Clock& clock,
         require(db.exec("SELECT pg_try_advisory_xact_lock(1246446381,4) held").get(0,"held")=="t",
                 "cutover_fence");
         writer_fence(db,epoch,false);
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+        // archive::record in storage/archive.cpp claims an exclusive (date)
+        // lock before changing either prices or a revision. Take shared
+        // transaction locks only on actual takeover, never a routine poll.
+        // The current date itself is also a boundary until seed completes.
+        auto locks=db.exec(R"(
+            SELECT bool_and(pg_try_advisory_xact_lock_shared(
+                     1246446371,($1::date-date '2000-01-01')-n)) AS held
+              FROM generate_series(0,30) AS g(n)
+        )",{day});
+        require(locks.get(0,"held")=="t","cutover_archive_busy");
+#endif
     }
     auto plan=build(db,day);
     input.match(plan);
@@ -269,17 +284,22 @@ Json take_over(Pool& pool,const string& day,View bytes,const Clock& clock,
         require(earlier.size()==1 && earlier.get(0,"cutover_day")==day &&
                 earlier.get(0,"packet_sha256")==input.digest,"cutover_conflict");
         prior={earlier.get(0,"previous_day"),earlier.get(0,"previous_state")};
+#ifdef JKC_CALENDAR_MODULE_ENABLED
+        auto current=prior_state(db,day,input.stopped);
+        require(current.day==prior.day && current.state==prior.state,"cutover_changed");
+        prior=std::move(current);
+#endif
         retained_ok(db);
     } else {
         require(db.exec("SELECT FROM jkc_ingest_job LIMIT 1").empty(),"cutover_prior_jobs");
-        prior=prior_state(db,day);
+        prior=prior_state(db,day,input.stopped);
         if (expected) {
             save(db,input,prior);
             seed_jobs(db,now,false);
             check_seed(db,plan,input,now);
             check_stopped(db,input);
             retained_ok(db);
-            require(prior_state(db,day)==prior && build(db,day)==plan,"cutover_changed");
+            require(prior_state(db,day,input.stopped)==prior && build(db,day)==plan,"cutover_changed");
         }
     }
     auto last=clock();
@@ -287,7 +307,7 @@ Json take_over(Pool& pool,const string& day,View bytes,const Clock& clock,
     input.fresh(last);
     check_stopped(db,input);
 #ifdef JKC_CALENDAR_MODULE_ENABLED
-    require(prior_state(db,day)==prior && build(db,day)==plan,"cutover_changed");
+    require(prior_state(db,day,input.stopped)==prior && build(db,day)==plan,"cutover_changed");
 #endif
     if (expected) writer_fence(db,epoch,false);
     auto committing=clock();

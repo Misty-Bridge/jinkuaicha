@@ -216,7 +216,9 @@ Json inspect_startup(Pool& pool,const std::string& day,bool archives) {
         out["calendar_issue"]=proof.fault;
         out["upcoming_calendar"]=proof.upcoming;
         out.update(month_coverage(db,day));
-        out["previous_archive_ok"]=recorded_prior_ok(db,day);
+        PriorEvidence prior;
+        out["previous_archive_ok"]=recorded_prior_ok(db,day,&prior);
+        out["previous_archive_issue"]=prior.issue;
         out["registered"]=registered;
         if(!proof.ok() || !out.at("partition_current_ok").get<bool>() ||
            !out.at("previous_archive_ok").get<bool>() ||

@@ -538,10 +538,24 @@ void Queue::recheck(Second now) {
                       THEN r.receipt->'reasons' ELSE '{}'::jsonb END) m(code,why)
            WHERE m.why='prior_price_lost' AND m.code ~ '^[15][0-9]{5}$'
              AND r.receipt->'protected_codes' ? m.code
+        ), revised_prices AS MATERIALIZED (
+          SELECT trade_date,recorded_at,code FROM lost_prices
+          UNION
+          -- A zero is a saved member, not a gap. A later authenticated
+          -- bar may supersede it even after a complete archive. Recover
+          -- a lost notification using only the latest bounded evidence.
+          SELECT r.trade_date,r.recorded_at,z.code
+            FROM recent r JOIN jkc_archive_authority a ON r.trade_date BETWEEN a.first_day AND a.last_day
+            CROSS JOIN LATERAL jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(r.receipt->'zero_codes')='array'
+                   THEN r.receipt->'zero_codes' ELSE '[]'::jsonb END) z(code)
+           WHERE r.state IN ('complete','partial') AND r.receipt->'verified'='true'::jsonb
+             AND z.code ~ '^[15][0-9]{5}$' AND r.receipt->'codes' ? z.code
+             AND r.receipt->'zero_evidence' ? z.code
         ), price_gaps AS (
           SELECT trade_date,recorded_at,code FROM gaps WHERE NOT no_name
           UNION
-          SELECT trade_date,recorded_at,code FROM lost_prices
+          SELECT trade_date,recorded_at,code FROM revised_prices
         ), signals AS (
           SELECT g.trade_date,g.code,'name' reason FROM gaps g JOIN fund_info f ON f.code=g.code
            WHERE g.no_name AND f.name ~ '[^[:space:]]'
@@ -565,7 +579,7 @@ void Queue::recheck(Second now) {
         ON CONFLICT(day,code,reason) DO UPDATE
            SET claimed_at=NULL,detected_at=clock_timestamp()
          WHERE excluded.reason='daily' AND jkc_ingest_recheck.claimed_at IS NOT NULL
-           AND EXISTS (SELECT FROM lost_prices p WHERE p.trade_date=excluded.day
+           AND EXISTS (SELECT FROM revised_prices p WHERE p.trade_date=excluded.day
                        AND p.code=excluded.code AND p.recorded_at>jkc_ingest_recheck.detected_at)
     )",{day_of(now)});
     // Detect late arrival from a different process, including the old info writer.

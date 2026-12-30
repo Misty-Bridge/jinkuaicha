@@ -304,32 +304,122 @@ bool checked_receipt(const Result& rows,std::size_t i,const string& day,const st
              link.at("pending_info_codes")==existing.value("pending_info_codes",Json::array()));
 }
 } // namespace
-// One bounded snapshot at startup / takeover, never in the polling loop.
-// Account for the full sequence on every recorded day, including members
-// first added by an intermediate correction. Refuse non-contiguous chains
-// and excessive histories instead of silently cutting the evidence short.
-bool recorded_prior_ok(Connection& db,const string& day) {
+namespace {
+// The old dispatcher chose the earliest due, unrecorded exchange day. Its
+// activation stamp, unlike a job log or the latest receipt, also accounts
+// for an earlier day with no surviving row in either ledger.
+bool origin_scope(Connection& db) {
+    // Fail before mentioning a missing table or reading a column for which
+    // this installation has no approval. No grants to legacy logins, table
+    // owners or archive command-line clients are needed.
+    auto scope=db.exec(R"(
+      WITH allowed(rel,cols) AS (VALUES
+        ('archive_activation',ARRAY['singleton','activated_at']::text[]),
+        ('archive_daily',ARRAY['trade_date','state','expected','saved','receipt','updated_at','due_at']::text[])
+      ), known AS (
+        SELECT c.oid,c.relowner,c.relname,x.cols FROM allowed x JOIN pg_class c
+          ON c.relnamespace='public'::regnamespace AND c.relname=x.rel
+          AND c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relispartition
+          AND NOT pg_has_role(c.relowner,'MEMBER')
+          AND NOT has_table_privilege(c.oid,'SELECT,DELETE,TRUNCATE,TRIGGER')
+          AND NOT has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES')
+          AND to_regclass(x.rel)=c.oid
+          AND NOT EXISTS (SELECT FROM pg_rewrite WHERE ev_class=c.oid)
+          AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhparent=c.oid OR inhrelid=c.oid)
+          AND EXISTS (SELECT FROM pg_constraint p JOIN pg_attribute a ON a.attrelid=c.oid
+               AND a.attname=x.cols[1] WHERE p.conrelid=c.oid AND p.contype='p'
+               AND p.conkey=ARRAY[a.attnum] AND p.convalidated)
+      )
+      SELECT count(*)=2 AND has_function_privilege(
+        'pg_catalog.pg_try_advisory_xact_lock_shared(integer,integer)','EXECUTE') AND bool_and(
+        NOT EXISTS(SELECT FROM unnest(k.cols) col LEFT JOIN pg_attribute a ON a.attrelid=k.oid
+             AND a.attnum>0 AND NOT a.attisdropped AND a.attname=col
+          WHERE a.attnum IS NULL OR (col='singleton' AND a.atttypid<>'bool'::regtype)
+             OR (col IN ('activated_at','due_at') AND a.atttypid<>'timestamptz'::regtype)
+             OR (col IN ('activated_at','due_at','singleton') AND
+                (NOT a.attnotnull OR a.attgenerated<>'' OR NOT EXISTS (
+                    SELECT FROM aclexplode(a.attacl) g WHERE g.grantee=current_user::regrole
+                      AND g.grantor=k.relowner AND g.privilege_type='SELECT' AND NOT g.is_grantable))))
+        AND NOT EXISTS(SELECT FROM pg_attribute a WHERE a.attrelid=k.oid AND a.attnum>0 AND NOT a.attisdropped
+          AND (has_column_privilege(k.oid,a.attnum,'SELECT') IS DISTINCT FROM (a.attname::text=ANY(k.cols))
+            OR has_column_privilege(k.oid,a.attnum,'SELECT WITH GRANT OPTION')
+            OR has_column_privilege('public',k.oid,a.attnum,'SELECT')))
+      ) ok FROM known k
+    )");
+    return scope.size()==1 && scope.maybe(0,"ok")=="t";
+}
+
+} // namespace
+// The activation gate, day list, and all receipts share one statement
+// snapshot. Re-run only at takeover boundaries and startup, never per tick.
+bool recorded_prior_ok(Connection& db,const string& day,PriorEvidence* evidence,Second stopped) {
+    auto fail=[&](const string& reason) {
+        if (evidence) *evidence={reason,{}};
+        return false;
+    };
+    if (!origin_scope(db)) return fail("prior_origin_scope");
     auto r=db.exec(R"(
-        WITH anchor AS (
+        WITH activation AS MATERIALIZED (
+            SELECT count(*)=1 AND bool_and(singleton AND isfinite(activated_at)) AS known,
+                   min(activated_at) AS started
+              FROM (SELECT singleton,activated_at FROM public.archive_activation LIMIT 2) a
+        ), anchor AS (
             SELECT coalesce(c.cutover_day,$1::date) AS ref,c.previous_day,c.previous_state,
-                   c.singleton IS TRUE AS registered
-              FROM (SELECT 1) p LEFT JOIN public.jkc_ingest_cutover c ON c.singleton
-        ), prior AS (
+                   c.singleton IS TRUE AS registered, a.*,
+                   least(c.stopped_at,to_timestamp(nullif($2::bigint,0)),statement_timestamp()) AS cutoff
+              FROM activation a LEFT JOIN public.jkc_ingest_cutover c ON c.singleton
+        ), prior AS MATERIALIZED (
             SELECT p.*,(SELECT max(t.trade_date) FROM public.trade_calendar t
-                      WHERE t.trade_date BETWEEN p.ref-30 AND p.ref-1 AND t.is_trading) AS previous
+                      WHERE t.trade_date BETWEEN p.ref-30 AND p.ref-1 AND t.is_trading) AS previous,
+                    (SELECT max(t.trade_date) FROM public.trade_calendar t
+                      WHERE t.trade_date BETWEEN p.ref-60 AND p.ref-31 AND t.is_trading) AS before_window
               FROM anchor p
+        ), observed AS MATERIALIZED (
+            SELECT b.d,t.is_trading AS opened,l.trade_date IS NOT NULL AS old,l.due_at,l.state,
+                   (b.d+1+time '08:30') AT TIME ZONE 'Asia/Shanghai' AS due,
+                   EXISTS(SELECT FROM public.jkc_archive_revision v WHERE v.trade_date=b.d) AS newer
+              FROM prior p CROSS JOIN generate_series(1,30) g(i)
+              CROSS JOIN LATERAL (SELECT (p.ref-g.i)::date d) b
+              LEFT JOIN public.trade_calendar t ON t.trade_date=b.d
+              LEFT JOIN public.archive_daily l ON l.trade_date=b.d
+        ), origin AS MATERIALIZED (
+            SELECT a.*,
+              CASE
+                WHEN a.known IS NOT TRUE OR a.started IS NULL OR a.started>a.cutoff THEN 'prior_activation_unknown'
+                WHEN (SELECT count(*) FROM observed)<>30 OR a.previous IS NULL OR
+                     EXISTS(SELECT FROM observed WHERE opened IS NULL OR d<date '2026-01-01') THEN 'prior_calendar_gap'
+                WHEN a.started<((a.ref-30+time '08:30') AT TIME ZONE 'Asia/Shanghai')
+                    AND (a.before_window IS NULL OR
+                         a.started<((a.before_window+1+time '08:30') AT TIME ZONE 'Asia/Shanghai'))
+                  THEN 'prior_history_uncovered'
+                WHEN EXISTS(SELECT FROM observed WHERE opened AND due>a.cutoff) THEN 'prior_not_due'
+                -- A second repair may already be running without a committed
+                -- revision. Do not wait for it, or take a lock during review.
+                WHEN EXISTS(SELECT FROM pg_locks l WHERE l.locktype='advisory' AND l.granted
+                    AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    AND l.classid=1246446371 AND l.objsubid=2 AND l.mode='ExclusiveLock'
+                    AND l.objid BETWEEN ((a.ref-date '2000-01-01')-30)::oid
+                        AND ((a.ref-date '2000-01-01')-a.registered::int)::oid) THEN 'prior_writer_busy'
+                WHEN EXISTS(SELECT FROM observed WHERE opened AND due>a.started AND NOT old AND NOT newer)
+                  THEN 'prior_both_missing'
+                WHEN EXISTS(SELECT FROM observed WHERE opened AND due>a.started AND NOT old)
+                  THEN 'prior_missing_dispatch'
+                WHEN EXISTS(SELECT FROM observed WHERE old AND
+                      (due_at IS DISTINCT FROM due OR due<=a.started OR due>a.cutoff OR NOT opened))
+                  THEN 'prior_dispatch_mismatch'
+                ELSE '' END AS fault,
+              CASE WHEN a.started<((a.ref-30+time '08:30') AT TIME ZONE 'Asia/Shanghai')
+                   THEN a.before_window END AS boundary_day
+              FROM prior a
         ), keys AS (
-            SELECT previous AS d FROM prior
-            UNION SELECT a.trade_date FROM public.archive_daily a,prior p
-                    WHERE a.trade_date BETWEEN p.ref-30 AND p.ref-1
-            UNION SELECT v.trade_date FROM public.jkc_archive_revision v,prior p
-                    WHERE v.trade_date BETWEEN p.ref-30 AND p.ref-1
+            SELECT previous AS d FROM origin
+            UNION SELECT d FROM observed WHERE old OR newer
         ), ledger AS MATERIALIZED (
             SELECT k.d,p.*,t.is_trading,a.state AS old,a.expected AS n,a.saved AS s,a.receipt AS old_body,
                    v.state AS newer,v.revision,v.batch_id,v.request_hash,v.evidence_hash,v.expected,v.price_saved,v.saved,
                    v.receipt AS revised,
                    coalesce(octet_length(a.receipt::text),0)::bigint+coalesce(octet_length(v.receipt::text),0) bytes
-              FROM keys k CROSS JOIN prior p LEFT JOIN public.trade_calendar t ON t.trade_date=k.d
+              FROM keys k CROSS JOIN origin p LEFT JOIN public.trade_calendar t ON t.trade_date=k.d
               LEFT JOIN public.archive_daily a ON a.trade_date=k.d
               LEFT JOIN LATERAL (SELECT state,revision,batch_id,request_hash,evidence_hash,expected,price_saved,saved,receipt
                   FROM public.jkc_archive_revision r WHERE r.trade_date=k.d ORDER BY revision LIMIT 17) v ON true
@@ -337,16 +427,23 @@ bool recorded_prior_ok(Connection& db,const string& day) {
             SELECT ledger.*,sum(bytes) OVER ()<=8388608 AND count(*) OVER ()<=120 AS bounded
               FROM ledger
         )
-        SELECT d,ref,previous,previous_day,previous_state,is_trading,old,n,s,newer,revision,
+        SELECT fault,boundary_day,extract(epoch FROM started) AS origin_time,d,ref,previous,previous_day,previous_state,is_trading,old,n,s,newer,revision,
                batch_id,request_hash,evidence_hash,expected,price_saved,saved,bounded,
                CASE WHEN bounded THEN old_body END AS old_body,CASE WHEN bounded THEN revised END AS revised,
                (registered OR (NOT EXISTS(SELECT FROM public.archive_daily WHERE trade_date>=ref)
                  AND NOT EXISTS(SELECT FROM public.jkc_archive_revision WHERE trade_date>=ref))) AS boundary
           FROM data ORDER BY d,revision
-    )",{day});
+    )",{day,std::to_string(stopped)});
+    if (!r.empty() && !r.get(0,"fault").empty()) return fail(r.get(0,"fault"));
     if (r.empty() || r.size()>120 || !r.maybe(0,"previous") || r.get(0,"bounded")!="t" ||
-        r.get(0,"boundary")!="t")return false;
-    if (auto ref=r.get(0,"ref");ref!=day && !attest(db,ref).ok())return false;
+        r.get(0,"boundary")!="t")return fail("prior_receipt");
+    if (auto ref=r.get(0,"ref");ref!=day && !attest(db,ref).ok())return fail("prior_calendar_gap");
+    // The lower edge of a 30-day interval might fall on a weekend or
+    // holiday. Require a trusted preceding session when using that fact.
+    if (auto previous=r.maybe(0,"boundary_day");previous && !attest(db,*previous).ok())
+        return fail("prior_calendar_gap");
+    if (evidence) *evidence={"prior_receipt",{}};
+    string witness;
     try {
         const auto previous=r.get(0,"previous");
         Book carry;
@@ -360,6 +457,16 @@ bool recorded_prior_ok(Connection& db,const string& day) {
             auto terminal=newer.value_or(old.value_or(""));
             if (terminal=="partial" && old=="manual")terminal="manual";
             if (!checked_receipt(r,i,d,terminal,carry,latest))return false;
+            if (evidence && stopped) {
+                // The value never leaves this transaction or enters the log.
+                // Include both receipt bodies, even for a valid same-size correction.
+                for (auto key:{"origin_time","d","old","n","s","old_body","newer","revision","batch_id",
+                               "request_hash","evidence_hash","expected","price_saved","saved","revised"}) {
+                    auto value=r.maybe(i,key);
+                    witness+=value?sha256(*value):"-";
+                    witness+='|';
+                }
+            }
             if (!latest)continue;
             revision=0;
             carry=Book{};
@@ -367,6 +474,7 @@ bool recorded_prior_ok(Connection& db,const string& day) {
                (r.get(i,"previous_day")!=previous || r.maybe(i,"previous_state")!=terminal))return false;
         }
     } catch(const std::exception&) {return false;}
+    if (evidence) *evidence={{},stopped?sha256(witness):string()};
     return true;
 }
 } // namespace jkc::ingest

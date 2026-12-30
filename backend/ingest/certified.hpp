@@ -15,7 +15,8 @@ struct DayProof {
 DayProof attest(Connection&,const std::string& day,bool look_ahead=false);
 bool permitted(Connection&,const Job&);
 void require_day(Connection&,const Job&);
-bool recorded_prior_ok(Connection&,const std::string& day);
+struct PriorEvidence { std::string issue,stamp; };
+bool recorded_prior_ok(Connection&,const std::string& day,PriorEvidence* evidence=nullptr,Second stopped=0);
 Json month_coverage(Connection&,const std::string&);
 void maintain_months(Context&,const Job&,Json&);
 } // namespace jkc::ingest
