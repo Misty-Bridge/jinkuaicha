@@ -1,47 +1,65 @@
-# HTTP v1
+# 金快查 HTTP 接口约定
 
-生产使用 HTTPS。API 路径以 /api/v1 开始，业务失败使用 HTTP 4xx/5xx、非零 code 与安全 message，例如 `{"code":503,"message":"service unavailable"}`。客户端须检验响应媒体类型和业务字段，不能将 HTML 200 作为成功。API 采用 no-store。跨域使用明确 Origin 与 Bearer，不接受跨域 Cookie 凭证。
+下文路径除存活和就绪外均相对 `/api/v1`。示例供合成数据演练。具体可见路由由编译配置、运行角色、数据库权限和[站点入口](origin.md)共同决定。
 
-|请求|用途|
+## 返回值与验收
+
+常规接口返回 JSON。先验 HTTP 状态、媒体类型，再检查响应内 `code` 为整数 0 和 `data` 形状。HTML、重定向和 JSON 错误都不能视作成功。成功响应通常带 `message`，列表另带 `meta`。不要把 401、403 或 503 转成空数组。交易日期按 Asia/Shanghai，代码只接受六位十进制字符串，保留前导零。
+
+|接口|检查内容|
 |---|---|
-|GET /funds?page=1&size=50&sort=premium_rate&order=desc|服务端统一筛选、搜索、排序与统计。每页 1–100，默认 50。禁止按页内数据计算全局榜单|
-|GET /funds/{code}、/funds/{code}/chart|六位代码按主键点查，缺值为 null。金额为元，涨跌幅和溢价为百分点|
-|GET /assets、/assets/{code}、/assets/{code}/funds、/assets/{code}/chart|标的列表、详情、关联与时间序列|
-|POST /auth/login、/auth/logout|Rust 上游使用 Authorization Bearer，退出撤销会话|
-|GET /auth/me、PATCH /auth/me|取当前账号、修改昵称。以会话决定账号|
-|GET /watchlist、POST /watchlist、DELETE /watchlist/{code}|当前用户自选。添加时传 fund_code|
-|GET /settings、PUT /settings|读取与保存用户设置|
+|`GET /healthz`|进程存活，返回 `{"status":"alive"}`。不保证数据库可用|
+|`GET /readyz`|就绪对象，含 `status=ok` 和本角色的数据库标记。行情角色还须有 `latest_trading_date`|
+|`GET /api/v1/health`|`data` 内为同类就绪对象。代理和客户端另需检查具体数据|
+|`GET /api/v1/stream`|原生行情流，类型为 `text/event-stream`，可能返回 heartbeat、realtime 或 error。连接和重连受限|
 
-列表响应节选，合成示例
+服务返回 `Cache-Control: no-store`。头像成功读取可返回 PNG。不要从响应中记录令牌、会话、账号资料或任何私人列表。参数类型与范围错误通常返回 422，错误请求体类型返回 415，未开放的功能可能返回 403、404 或 503。以对应路径的状态码和内容为准。
 
-```json
-{"code":0,"message":"success","data":[{"code":"599991","name":"合成样本","price":1.1,"nav":1,"premium_rate":10}],"meta":{"page":1,"size":50,"total":1,"total_pages":1}}
-```
+## 行情角色
 
-旧客户端大页请求仍由旧服务处理。未配置邮件、头像私有存储和实际采集时，不应宣告对应能力可用。禁止转发旧管理执行路由。
+|方法与路径|约定|
+|---|---|
+|`GET /funds`|`page` 从 1 起，`size` 默认 50，兼容大页上限 3000。`filter_mode=lof` 或 `etf`，默认按成交额降序|
+|`GET /funds/{code}`|按代码取得当前板数据及详情。查询未知标的返回错误|
+|`GET /funds/batch?codes=…`|最多 50 个逗号分隔的基金代码。只返回在板内找到的条目|
+|`GET /funds/rankings`|按溢价率排序，取首 50 条以内|
+|`POST /funds/query`|仅 JSON 请求体，无 URL 参数。`codes` 必需且为 1 至 5000 项，按代码去重。子集页长上限 100，默认排序字段 `premium_rate`|
+|`GET /funds/{code}/chart`|`days` 默认为 30，可选 1 至 365。使用已存日线|
+|`GET /funds/{code}/holdings`|查询持仓，不能据空数据推断没有持仓|
+|`GET /funds/{code}/profit`|按请求参数和接口可验证的费用、限额计算。匿名页是否开放以适配层为准|
+|`GET /funds/{code}/est_nav`|有符合时点、签收和口径的估值才有意义。不能替代已披露净值|
+|`GET /assets` 与 `/assets/{symbol}`|资产列表和详情，列表每页最多 100。可追加 `/funds` 或 `/chart`|
+|`GET /data/fund/{code}`、`/data/asset/{symbol}`、`/data/batch`|历史数据。按需传 `fields`、`from_date`、`to_date`。单码 `limit` 默认为 60，最多 1000；批量最多 20 码|
 
-## 路由分配
+首屏示例为 `GET /api/v1/funds?filter_mode=lof&page=1&size=50&sort=amount&order=desc`。代码或名称可用 `search`，另有 `fund_type`、`premium_min`、`premium_max`、`amount_min`、`amount_max`、`turnover_min`。使用 `profile=filtered` 或传入任意显示开关时，未声明的开关默认关闭。普通未筛选列表保留缺值、停牌和不可申购项。`filter_mode=watchlist` 需要能核身份并访问该用户自选的后端，独立行情进程不具备这项授权。
 
-生产浏览器只访问同源 /api/v1。Pages 将新会话写入 Secure、HttpOnly 的 __Host-jkc Cookie，向 Rust 转换为 Bearer。跨站写、会话标签不匹配和重复 Cookie 均拒绝。网页同意协议后以 GET /auth/me 恢复登录，断线清除账号视图，恢复后再次核验。游客自选保留在本机，登录后使用本人 watchlist。默认按溢价降序，每页 50，隐藏停牌、不可申购和缺溢价项。自选为空时不发全市场请求，有值时用 POST /funds/query 传 JSON，例如 `{"codes":["599991"],"page":1,"size":50,"sort":"premium_rate","order":"desc","show_suspended":false,"show_unpurchasable":false,"show_missing_premium":false}`。Pages 函数固定上游、校验方法与媒体类型，仅转发允许的路径。服务端支持的路径不等于已开放的公网入口。
+向 `POST /api/v1/funds/query` 提交一页代码的示例
 
-- identity 仅 POST /auth/login、/auth/logout，GET /auth/me，GET/POST /watchlist，DELETE /watchlist/{code}，GET/PUT /settings。禁用注册、修改资料、管理、公式、预警及行情。业务用户是否已迁入需单独核对。
-- market 仅公开基金、资产、数据和事件流。补充 GET /funds/batch、/funds/rankings、/funds/{code}/holdings、/funds/{code}/est_nav、/funds/{code}/profit。POST /funds/query 只收 JSON，codes 为 1–5000 个六位代码，服务端全局分页；禁止在 URL、日志和缓存中传输或记录代码集。GET /data/fund/{code}、/data/asset/{code}、/data/batch、/stream 由行情服务提供，Pages 不转发 SSE。
-- combined 为完整兼容构建，另包含 POST /auth/register、/auth/verify、/auth/recover、/auth/reset、/auth/password、/auth/close，PUT/PATCH /auth/me，GET/PUT /auth/avatar，GET /admin/users、POST /admin/users/{id}。注册默认关闭。管理和邮箱流程须先完成迁移、独立授权与限流验收。
-- 只有 combined 可挂载额外特性。formula 需要同库身份与公式表，提供 /formulas、/formulas/{id} 和 /formulas/groups 的增删改查。operations 需要同库身份与 jkc_ops，预警计算与基金诊断另需同库只读行情投影。不能把两个隔离库的权限合并给任一常驻账号。管理写操作与出站均默认关闭。
+~~~json
+{
+  "codes": ["999901", "999902"],
+  "page": 1,
+  "size": 50,
+  "show_missing_premium": true,
+  "show_suspended": true,
+  "show_unpurchasable": true
+}
+~~~
 
-- accounts 在受限 identity 之上开放本人 PUT/PATCH /auth/me、POST /auth/password 和 /auth/close。改密与注销后旧会话立即失效。独立头像 GET/PUT /auth/avatar、邮件 POST /auth/recover 与 /auth/reset 未授权时返回 503，关闭注册时 POST /auth/register、/auth/verify 返回 403。无管理、行情、预警或公式路由。接口可用性独立于前端转发配置。
+这里只筛传入的代码，不会写入自选。列表按 `meta.total`、`page`、`size`、`total_pages` 分页。行情使用 `price_date` 与 `nav_date` 区分日期。`is_stale`、`nav_lagged`、`is_suspended` 和 `status_unknown` 各自有独立含义。缺价、证据缺失和明确停牌不能当作零折溢价。`premium_rate` 单位为百分比，分母为可比的确认净值；`est_premium_rate` 是独立估算。历史三笔均值按最近三次合格成交计算，其中没有可比净值的观测不补零。日线、估值与实时价各自标识时点，禁止拿静态估算冒充当前值。
 
+## 身份与业务模块
 
-## 同源能力查询
+|角色|方法与路径|
+|---|---|
+|identity|`POST /auth/login`、`POST /auth/logout`、`GET /auth/capabilities`，以及 `GET/PUT/PATCH /auth/me`|
+|identity|`GET/POST /watchlist`、`DELETE /watchlist/{code}`、`GET/PUT /settings`|
+|identity|`POST /auth/password`、`POST /auth/close`，条件开放的 `POST /auth/register`、`/auth/verify`、`/auth/recover`、`/auth/reset` 和 `GET/PUT /auth/avatar`|
+|identity|受限管理员 `GET /admin/users`、`POST /admin/users/{id}`。写操作另有开关|
+|modules|`GET /modules/capabilities`，`/formulas` 与 `/formulas/groups` 下的列表、保存、修改和删除，`GET /formulas/{id}`、`POST /formulas/evaluate`|
+|modules|`GET/POST /alerts`、`GET /alerts/events`、`PUT /alerts/{id}/toggle`、`DELETE /alerts/{id}`。评估与事件记录需独立开启，外发关闭|
+|modules|管理员 `GET /diagnostics`、`GET /admin/monitor`、`GET /admin/audit-log`、`GET /admin/diagnose/{kind}`。仅明列的 `POST /admin/ops/cache-clear` 与 `POST /admin/ops/mv-refresh` 可申请启用|
 
-网页匿名 GET /api/v1/auth/capabilities，不带参数。响应为 JSON 且 no-store。受限实例示例
+原生私有接口使用 `Authorization: Bearer …`。代理可处理同源会话，严禁将真实凭据放在命令行或 URL。能力响应是当前入口的声明，写入前仍由后端检查身份、权限、资源归属和可用性。旧版只允许登录、自选和设置的站点需要入口层按路径和方法收窄。
 
-```json
-{"code":0,"data":{"mode":"identity","registration":false,"recovery":false,"avatars":false,"management":false,"rules":false}}
-```
-
-mode 是界面档位。off 只显示游客功能，identity 保留登录、本人、自选和设置，accounts 另有昵称、改密和注销。仅 accounts 可按五个布尔字段启用注册、找回、头像、管理和规则入口。错误、缺失字段、HTML 或超时时回到受限界面。不得公开版本、角色、凭据、依赖详情或内部地址。
-
-Pages 根据本站已验收路径离线声明功能，不代理此请求，也不传 Cookie。无权或缺依赖的运行时错误仍以真实接口返回为准。直接连接 Rust 的开发环境使用同一路径及字段，额外核验账号依赖，独立管理和规则入口默认关闭。修改站点配置不能跳过服务端鉴权。
-
-modules 仅提供既有 /formulas 与分组、/alerts 与开关、GET /admin/users、/diagnostics、/admin/monitor、/admin/diagnose/{kind}、/admin/audit-log。所有诊断与管理目录都要求管理员会话。其他身份请求和管理写入不会转入账号实例。刷新及清缓存行为未启用，管理员请求返回 503，非管理员为 403。预警保存不代表通知投递。
+实现与测试见 [api](../backend/api)、[身份](../backend/identity)、[回归](../backend/tests)和[站点代理](../web/functions/api)。旧 Rust 契约只作[历史对照](https://github.com/Misty-Bridge/jinkuaicha/blob/526dc04b70307d70d943a310678be6ede90f94ae/contracts/api.md)。

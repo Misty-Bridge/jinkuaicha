@@ -1,80 +1,65 @@
-# 金快查 · JinKuaicha
+# 金快查 · JinKuaiCha
 
-**LOF / ETF 基金行情与折溢价查询 · LOF and ETF Premium / Discount Tracker**
+金快查是面向 LOF 和 ETF 的行情查询工具。可以按板块、代码和名称查找基金，对照成交价与已披露净值，查看折溢价、成交额、持仓和历史走势。自选、账号、公式、预警及管理功能随站点配置开放。零成交、明确停牌和行情缺失分别处理，历史价格保留原日期。
 
-按基金代码或名称查询，比较收盘价、净值与折溢价，查看历史走势和关联标的。价格日和净值日分别展示。数据源未披露或时点不可靠时，相关指标可能缺失。
+后端使用 **C++20 和 PostgreSQL 14**。根目录的默认 CMake 配置构建只读行情 HTTP 服务。网页使用 React、TypeScript、Vite。读端、采集写者、账户服务、迁入工具和邮件投递可以分别构建和验收。查询服务不启动采集、归档或邮件投递。
 
-## 网页运行模式
+## 从本地验证开始
 
-| 构建 | 行情与分页 | 账号与自选 |
-|---|---|---|
-| 当前静态公开版 | 浏览器匿名直读现有公开行情接口，按板块加载后在本机搜索、筛选和排序。每页默认 20 条，可选 20、50、100、200 条。 | 本机收藏独立保存。新版账号同步、公式、预警、估算和收益测算未启用。旧站账号从同域 `/classic` 进入，需单独保留旧版静态资源和服务。 |
-| 默认同源部署 | 浏览器请求同源 `/api`，服务端先全量筛选和排序再分页。默认每页 50 条，上限 100 条。 | 可用本机自选。账号同步、公式与预警依部署选项开放，估值和持仓依赖已接入的数据源。 |
+在 Linux 或 WSL2 的 Linux 文件系统中检出仓库。按[依赖表](backend/README.md)准备 GCC 11 或兼容编译器、CMake 3.22+、PostgreSQL 14、私有 Redis 测试程序和对应开发包。HTTP 库要求头文件与实际链接版本、压缩选项一致。测试使用临时服务和合成资料，运行时不安装依赖。
 
-仅在生产构建时设置 `JKC_PUBLIC_MARKET=1` 才生成静态公开版，使用独立的公开版协议和隐私说明。仅允许从 `https://www.jinkuaicha.com` 和 `https://jinkuaicha.com` 读取公开行情。该模式只向 `https://api.jinkuaicha.com/api/v1/funds` 及其公开详情、走势图和持仓路径发送不带登录凭据的 GET。LOF 和 ETF 每板分别请求最多 600 和 2400 条，返回不完整的板块不会作为完整榜单展示。搜索词和收藏列表留在浏览器，单只详情请求包含基金代码。
+~~~bash
+bash backend/tools/verify-offline.sh
+~~~
 
-公开版默认排行排除价格过期、数据待核、明确停牌和暂停申购项。可查看参考项，收藏保留非当期和暂停项。状态未知不能当作可交易证明。
+该命令依次重建 full、market、identity，验证 HTTP、最小数据库权限、账号隔离、归档和接管条件。只核行情可追加 `market`。测试脚本使用 Bash 和 Python。旧版恢复演练保留三份历史 SQL；日常运行与上述验证不调用 Rust 工具链。
 
-## 项目结构
+要从默认入口单独构建行情服务与本机探针，可在仓库根目录执行
 
-|位置|用途|
-|---|---|
-|web|React 与 TypeScript 页面、Vite 开发代理、Pages 同源会话入口|
-|crates/server|Axum、Tokio 和 SQLx 服务，按角色选择身份、完整账号、只读行情或业务模块|
-|crates/market、crates/ingest|PostgreSQL 行情查询与独立采集、回放工具，见 [行情](crates/market/README.md) 和 [采集](crates/ingest/README.md)|
-|crates/identity|[身份与迁入工具](crates/identity/README.md)，邮件与头像适配器独立授权|
-|crates/formula、crates/operations|[自定义公式](crates/formula/README.md)、预警规则及受限诊断|
-|contracts、ops、qa|[HTTP 接口](contracts/api.md)、[运行配置](contracts/runtime.md)、[隔离回归](qa/README.md) 、[受限反代](ops/rc4-origin.md) 与 [模块反代](ops/next-origin.md)|
+~~~bash
+build="$(mktemp -d)"
+cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+cmake --build "$build" --target jkc_server jkc_probe --parallel 1
+~~~
 
-## 环境与数据
+服务仅监听回环。启动前由受控运行环境提供只读角色 `JKC_DATABASE_URL`，库中须有有效交易日、名单和历史行情。未准备数据库时先用上面的离线验证。下面两条分别在服务终端和检查终端执行，后者使用相同的构建目录。
 
-建议使用 Rust 1.101、Node.js 24、npm、PostgreSQL 14 或兼容版本。开发者需单独准备空白私有数据库，按运行配置选择需要的建表脚本和角色。仓库不附带行情数据或可登录账号。先进行离线构建与合成测试。完整 PG14 隔离验收还需具备挂载与网络命名空间的 Linux 构建机。
+~~~bash
+JKC_ROLE=market JKC_PORT=18088 "$build/backend/jkc_server"
+"$build/jkc_probe" market 18088 --boards
+~~~
 
-## 本机启动
+`--boards` 会验证 LOF、ETF 的 JSON 内容和页长。它不证明每条数据已更新，也不校验账号。更多角色及低权限启动方式见[运行说明](contracts/runtime.md)与[操作手册](ops/README.md)。
 
-使用 Rust 1.101、Node 24 和 PostgreSQL。以下命令从仓库根目录运行，开发服务只监听本机。未配置数据库时可检查进程，业务功能需要初始化私有测试库。
+## 网页
 
-```sh
-cargo test --locked -p jkc-server
-cargo run --locked -p jkc-server
-```
+使用 Node.js 24 和项目锁文件。默认网页从同源 `/api/v1` 读取。Vite 开发与预览将 `/api` 转发到 `127.0.0.1:8080`。可将独立行情进程的 `JKC_PORT` 设为 `8080`，或将该地址留给本地分流代理。不要把浏览器查询参数当作后端地址。
 
-另开终端执行网页命令。开发服务器将同源 API 转发到本机 8080。
-
-```sh
-npm --prefix web ci
+~~~bash
+npm --prefix web ci --ignore-scripts --no-audit --no-fund
 npm --prefix web run build
+node --test qa/pages.test.ts
 npm --prefix web run dev
-```
+~~~
 
-部署前必须完成迁移核对、授权测试、行情时效检查和回退演练。采集回放及测试账号仅用于隔离环境。仓库不包含旧系统、生产数据或部署凭据。
+已有 npm 缓存时给安装命令加 `--offline`。安装匹配 Playwright 浏览器后可另跑 `npm --prefix web test`。Pages 测试只使用内存替身。生产构建显式设 `JKC_PUBLIC_MARKET=1` 可输出匿名行情页，访问入口、读取目标与方法受源码白名单限制，无账号调用。默认站点模式、能力入口和会话边界见[站点路由](contracts/origin.md)。
 
+## 目录与接口
 
-## 一条命令验证
+|目录|用途|
+|---|---|
+|[backend](backend/README.md)|CMake、C++ 服务与离线验收，独立配置时默认 full|
+|[api](backend/api) 与 [storage](backend/storage)|行情、历史、模块、PG 授权及归档修订|
+|[ingest](backend/ingest) 与 [calendar](backend/calendar/README.md)|数据获取、持久化任务、接管、交易日与收盘见证|
+|[identity](backend/identity)|独立身份库、会话、迁入和受控邮件|
+|[web](web) 与 [页面代理](web/functions/api)|默认同源站点与可选匿名构建|
+|[ops/cpp](ops/cpp)|本地构建、离线检查和回环探针|
+|[research/view](research/view)|独立的合成演示页面，不参与后端启动|
 
-在独立目录准备 Rust 1.101.0、rustfmt、Node 24、npm 和 C/C++ 工具链。首次准备依赖时执行 `cargo fetch --locked` 、`cargo fetch --locked --manifest-path ops/smoke/Cargo.toml` 和 `npm --prefix web ci --ignore-scripts --no-audit --no-fund`。缓存就绪后从根目录执行以下命令。每个工作树用自己的构建输出目录，避免旧模块缓存污染新仓。
+[API 约定](contracts/api.md)列出参数、路由角色和空值口径。手动[回归流程](.github/workflows/verify.yml)仅测试，默认不触发部署。示例和测试数据均不能替代实际数据源授权、业务验收或切换许可。
 
-```sh
-node crates/server/tools/verify.ts
-```
+## 兼容与历史
 
-默认离线运行 Rust 格式、工作区测试、匿名公开行情汇总测试、独立探针、服务构建、TypeScript/Vite 构建和 Pages 合成请求测试。独立浏览器检查在本机装有 Chrome 时追加 --browser。带数据库的验收另见 [QA](qa/README.md)。手动工作流只绑定带 jkc-isolated 标签的独立 Linux 自托管执行器，须预装上述工具和依赖缓存，禁止挂入业务配置或云权限。无自动触发、部署和在线业务调用。
+仓库保留 Rust 候选、历史运维样例与离线 QA，方便核对和回退。当前构建入口为根 CMake 和 `backend/`；不要将旧的导出清单、Cargo 测试结果或历史代理配置当作 C++ 发布件。兼容差距和 [旧版说明](https://github.com/Misty-Bridge/jinkuaicha/blob/526dc04b70307d70d943a310678be6ede90f94ae/README.md) 的适用范围见[迁移与回退](contracts/runtime.md)。服务切换须另做恢复验证和单写交接。
 
-## Windows 和 Linux 构建
-
-Windows x64 需要 Visual Studio C++ Build Tools 与 Windows SDK。可使用自己的 Rust stable MSVC 工具链。已有本机隔离工具链时在 PowerShell 执行 `. .\crates\server\rust-env.ps1`。Linux x86_64 原生使用 Ubuntu 22.04 和 build-essential。两者从根目录执行 `cargo build --release --locked -p jkc-server -p jkc-identity --bins`。脚本按普通文本导出，Linux 用 `bash crates/server/tools/verify-linux.sh <目录> identity` 调用，不依赖可执行位。Windows 交叉构建 Linux 的命令与 ELF 校验见 [运行说明](contracts/runtime.md)。
-
-默认服务包含账号和行情。独立的 `--features operations` 和 `--features formula` 需要各模块专用表与业务验收，使用示例为 `cargo run --locked -p jkc-server --features operations,formula`。开关不会自动安装数据库表或开启管理写操作。
-
-## 隔离候选
-
-默认同源部署经 Pages 函数处理 HttpOnly 会话。静态公开版不依赖这条会话链路。身份服务以 `cargo build --release --locked -j1 -p jkc-server --no-default-features` 单独构建，行情实例显式选择 `JKC_SERVICE_MODE=market` 并单独配置只读库。迁入程序单独执行进程保护自检，写入演练需 0003 和指定列权限。独立 Rust 探针使用 `cargo test --locked --manifest-path ops/smoke/Cargo.toml`。详见 [单站回源与回退](contracts/origin.md)、[接口](contracts/api.md)、[运行与回退](contracts/runtime.md) 和 [权限清单](ops/rc4-review.md)。
-
-
-### 预警评估
-
-默认关闭，全程仅记录规则命中，不发送通知。组合模式可显式配置 JKC_ALERT_EVALUATION=1。在具有 ingest/schema.sql 的同库环境中优先使用 ingest_alert_snapshot 的当日有效交易报价，无该视图时只评估收盘快照。modules 隔离模式仅接受显式 projection，读取经独立审核发布的 jkc_ops.fund_projection，不直连行情库，不代替投影发布任务。没有投影时无可用行情。其他隔离模式拒绝启用。
-
-每条规则每交易日最多记录一次。上海当天行情可评估，次自然日 08:30 至 12:00 前额外接受前一天收盘，只限前日及以前已启用的规则；更早历史不补发。缺数、未命中和新命中分别统计，空值不参与比较。验收需覆盖迟到、无价、重复、盘中报价过期和盘后补录。
-
-净值及溢价预警只认与价格同日的已确认净值。溢价必须与按收盘或当期价格和净值计算的四位小数完全一致。跨境净值滞后时不作可比判断，盘中通常只能评估有当前证据的行情字段。全市场规则先选命中项，多个命中按较新日期、代码升序确定。独立投影升级须由所有者先添加 nav_date date、nav_type text 两个可空列，仅授予 jkc_modules 这两列 SELECT 权限，重新核验 modules-ready.sql。缺少日期或类型不得用交易日猜填。只接受按来源时点发布的收盘投影，切勿投递长时间不更新的盘中数据。
+代码许可见 [LICENSE](LICENSE)。部署者需另外核实依赖许可证和行情数据使用权。

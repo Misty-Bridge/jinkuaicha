@@ -1,0 +1,28 @@
+# Example only. No [Install] section. Provision a dedicated service account,
+# a verified release and a private read-only database connection separately.
+[Unit]
+Description=JinKuaiCha read-only market API
+ConditionFileIsExecutable=/opt/jinkuaicha/market/jkc_server
+ConditionPathExists=/etc/jinkuaicha/market-read.conf
+
+[Service]
+Type=simple
+User=jkc-reader
+Group=jkc-reader
+EnvironmentFile=/etc/jinkuaicha/market-read.conf
+ExecStart=/usr/bin/env JKC_ROLE=market JKC_PORT=18088 /opt/jinkuaicha/market/jkc_server
+WorkingDirectory=/opt/jinkuaicha/market
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+LimitCORE=0
+TimeoutStopSec=20s
+Restart=no
