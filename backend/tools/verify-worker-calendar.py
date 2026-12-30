@@ -203,6 +203,21 @@ def settle(db, adapter, cli):
         db.sql(f"UPDATE jkc_archive_revision SET receipt='{{}}' WHERE trade_date='{old}'")
         submit(reason="cutover_archive_conflict")
         db.sql(f"UPDATE jkc_archive_revision SET receipt='{canonical(original)}' WHERE trade_date='{old}'")
+    # An older missing dispatch is not covered by the latest successful day.
+    # Keep exact originals off the worker role and restore after each failure.
+    db.sql("""
+        CREATE TABLE qa_dispatch AS SELECT * FROM archive_daily WHERE trade_date='2026-09-07';
+        CREATE TABLE qa_revision AS SELECT * FROM jkc_archive_revision WHERE trade_date='2026-09-07';
+        DELETE FROM jkc_archive_revision WHERE trade_date='2026-09-07';
+        DELETE FROM archive_daily WHERE trade_date='2026-09-07';
+    """)
+    submit(reason="cutover_archive_conflict")
+    db.sql("INSERT INTO jkc_archive_revision SELECT * FROM qa_revision")
+    submit(reason="cutover_archive_conflict")
+    db.sql("INSERT INTO archive_daily SELECT * FROM qa_dispatch")
+    db.sql("REVOKE SELECT(due_at) ON archive_daily FROM qa_worker")
+    submit(reason="cutover_archive_conflict")
+    db.sql("GRANT SELECT(due_at) ON archive_daily TO qa_worker")
     result = submit()
     assert result["state"] == "settled" and result["applied"] and result["previous_day"] == "2026-09-09"
     assert result["previous_state"] == "complete" and result["packet_sha256"] == digest(packet)
@@ -288,6 +303,37 @@ def check(binary, archive, adapter):
                "ON jkc_calendar_release TO qa_worker")
         preflight("calendar_unregistered")
         install(doc, original)
+
+        def blocked(issue):
+            report = preflight("cutover_archive_conflict")
+            assert not report["previous_archive_ok"] and report["previous_archive_issue"] == issue, report["previous_archive_issue"]
+
+        blocked("prior_origin_scope")
+        db.sql("GRANT SELECT(singleton,activated_at) ON archive_activation TO qa_worker")
+        blocked("prior_origin_scope")
+        db.sql("GRANT SELECT(due_at) ON archive_daily TO qa_worker")
+        blocked("prior_activation_unknown")
+        db.sql("INSERT INTO archive_activation VALUES(true,'2026-09-07T10:00:00+08')")
+        # The newest dispatch exists. An older open day after activation lost both ledgers.
+        blocked("prior_both_missing")
+        db.sql("""INSERT INTO archive_daily(trade_date,due_at,state,run_id,updated_at)
+                  VALUES('2026-09-07','2026-09-08 08:30+08','manual','earlier','2026-09-08 08:31+08')""")
+        preflight("ready", True)
+        for grant in ("SELECT ON archive_activation", "SELECT(run_id) ON archive_daily",
+                      "UPDATE(due_at) ON archive_daily"):
+            db.sql(f"GRANT {grant} TO qa_worker")
+            if grant.startswith("UPDATE"):
+                preflight("writer_scope")
+            else:
+                blocked("prior_origin_scope")
+            db.sql(f"REVOKE {grant} FROM qa_worker")
+            db.sql("GRANT SELECT(singleton,activated_at) ON archive_activation TO qa_worker")
+        db.sql("REVOKE SELECT(activated_at) ON archive_activation FROM qa_worker")
+        blocked("prior_origin_scope")
+        db.sql("GRANT SELECT(activated_at) ON archive_activation TO qa_worker")
+        db.sql("UPDATE archive_daily SET due_at=due_at+interval '1 microsecond' WHERE trade_date='2026-09-07'")
+        blocked("prior_dispatch_mismatch")
+        db.sql("UPDATE archive_daily SET due_at=due_at-interval '1 microsecond' WHERE trade_date='2026-09-07'")
         preflight("ready", True)
         plan("2026-09-10", True)
         plan("2026-09-08", False)
@@ -333,6 +379,8 @@ def check(binary, archive, adapter):
         assert db.sql("SELECT count(*) FROM jkc_archive_revision") == "0"
         cross_check(db, archive, preflight)
 
+        assert db.sql("SELECT count(*) FROM jkc_ingest_cutover") == "0"
+        assert db.sql("SELECT count(*) FROM jkc_ingest_job") == "0"
         # Rehearse the last trading day, New Year's Day and the next opening.
         # Only the real, calendar-linked worker may evaluate these authorizations.
         dec, holiday, jan = "2026-12-31", "2027-01-01", "2027-01-04"
@@ -342,15 +390,16 @@ def check(binary, archive, adapter):
         db.sql(f"""
             INSERT INTO trade_calendar
                 SELECT d::date,v::boolean FROM jsonb_each_text('{canonical(upcoming["days"])}') t(d,v);
-            INSERT INTO archive_daily(trade_date,due_at,state,run_id,updated_at)
-                SELECT d::date,d::date + interval '32 hours 30 minutes','manual','synthetic',d::date
-                FROM unnest(ARRAY['2026-12-30','2026-12-31']) d;
             INSERT INTO fund_daily(code,trade_date,close,volume,data_source)
                 VALUES('160025','2026-12-31',1,100,'tencent_kline');
         """)
         preflight("calendar_upcoming", day=dec)
         preflight("calendar_unregistered", day=jan)
         install(upcoming, bodies)
+        settle(db, adapter, cli)
+        jobs = db.sql("SELECT count(*) FROM jkc_ingest_job")
+        # Cross-year preflight on the registered worker validates the original
+        # takeover boundary, not an unearned receipt from a future morning.
         first = preflight("ready", True, day=jan)
         assert first["previous_trade"] == dec and first["calendar_certified"]
         assert preflight("ready", True, holiday)["previous_trade"] == dec
@@ -367,12 +416,9 @@ def check(binary, archive, adapter):
             db.sql(change)
         preflight("ready", True, day=jan)
         assert db.sql("SELECT count(*) FROM jkc_calendar_release") == "2"
-        assert db.sql("SELECT count(*) FROM jkc_ingest_job") == "0"
-        assert db.sql("SELECT count(*) FROM jkc_ingest_cutover") == "0"
-        # Drop only the temporary future boundary rows before the earlier settlement.
-        db.sql("DELETE FROM archive_daily WHERE trade_date IN ('2026-12-30','2026-12-31')")
-        settle(db, adapter, cli)
-        print(f"PASS {checks} worker CLI checks, two archive receipts, seven rollbacks and one verified replay")
+        assert db.sql("SELECT count(*) FROM jkc_ingest_job") == jobs
+        assert db.sql("SELECT count(*) FROM jkc_ingest_cutover") == "1"
+        print(f"PASS {checks} worker CLI checks, two archive receipts, ten rollbacks and one verified replay")
 
 
 if __name__ == "__main__":
