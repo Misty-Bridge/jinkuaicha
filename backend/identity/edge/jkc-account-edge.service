@@ -1,0 +1,29 @@
+[Unit]
+Description=JKC local account gateway
+After=network.target
+[Service]
+Type=exec
+ExecStart=/opt/jkc-account-edge-a6/jkc-account-edge
+DynamicUser=yes
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+UMask=0077
+LimitCORE=0
+TasksMax=16
+MemoryMax=72M
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=multi-user.target

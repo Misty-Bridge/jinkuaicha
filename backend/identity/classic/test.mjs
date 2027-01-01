@@ -15,7 +15,10 @@ let hits=0,broken=false;
 globalThis.fetch=async (url,opts)=>{
   hits++;
   assert.equal(opts.redirect,'manual');
-  assert.equal(opts.cache,'no-store');
+  assert(!Object.hasOwn(opts,'cache'));
+  if(new URL(url).pathname!=="/api/v1/auth/capabilities") assert.deepEqual(opts.cf,{cacheEverything:false,cacheTtl:-1});
+  assert.equal(new Headers(opts.headers).get('Cache-Control'),'no-store');
+  assert.equal(new Headers(opts.headers).get('Pragma'),'no-cache');
   const u=new URL(url);
   assert.equal(u.origin,'https://api.jinkuaicha.com');
   const headers=new Headers(opts.headers);
@@ -59,7 +62,7 @@ try {
     assert.equal((await call('funds')).status,404);
     assert.equal(hits,before);
     broken=true;
-    assert.equal((await call('auth/capabilities')).status,502);
+    assert.equal((await call('auth/capabilities')).status,503);
     assert.equal((await call('auth/login','POST')).status,502);
     broken=false;
   }

@@ -27,3 +27,14 @@ the nine verified paths onto a separately approved static site. This directory
 does not contain the legacy UI, unchanged assets, secrets, hosting configuration
 or a deploy command. Keep the previous writer disabled after new account writes
 begin. Never route failed writes back to the previous account service.
+
+## Account routing
+
+The adapter makes an anonymous capability request before starting a session.
+If the same-origin gateway is unavailable it can select the fixed HTTPS
+[account edge](../edge/README.md). A 401, 403 or 429 stops selection.
+Each operation is submitted once. The session stays on its original route.
+Changing routes requires signing in again. No session cookie is copied.
+The gateway marks invalid capability replies as 503 and returns a diagnostic
+category without the upstream body. The worker supports the 2025-01-01
+Pages compatibility date.

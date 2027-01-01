@@ -3,19 +3,6 @@ const enabled:Record<string,string[]> = /*ALLOWED*/;
 const site = {JKC_API_ORIGIN:"https://api.jinkuaicha.com"};
 const userId=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const publicAccount=new Set(["auth/login","auth/register","auth/recover","auth/verify","auth/reset"]);
-async function liveCapabilities() {
-  try {
-    const r=await fetch(site.JKC_API_ORIGIN+"/api/v1/auth/capabilities",{
-      method:"GET",redirect:"manual",cache:"no-store",headers:{Accept:"application/json"},
-      signal:AbortSignal.timeout(8000)
-    });
-    if(r.status!==200 || r.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase()!=="application/json")return failure(502);
-    const {code,data}=await r.json() as any;
-    if(code!==0 || data?.mode!=="accounts" || !["registration","recovery","avatars"].every(k=>typeof data[k]==="boolean"))return failure(502);
-    return Response.json({code:0,data:{mode:"accounts",registration:data.registration,recovery:data.recovery,
-      avatars:data.avatars,management:false,rules:false}},{headers});
-  }catch{return failure(502);}
-}
 export default {
   async fetch(request: Request, env: {ASSETS?: {fetch(r:Request):Promise<Response>}}) {
     const url=new URL(request.url);

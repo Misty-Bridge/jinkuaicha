@@ -45,7 +45,17 @@ const wrapper=readFileSync(resolve(dir,'outer.ts'),'utf8').replaceAll('\r\n','\n
 const {code}=await transform(core.replace('export async function onRequest','async function onRequest')+'\n'+wrapper,
   {loader:'ts',format:'esm',target:'es2022',legalComments:'none'});
 assert(!code.includes('import ')&&code.includes('as default'));
-files.set('_worker.js',Buffer.from(code));
+// Older Pages compatibility dates throw on RequestInit.cache. Preserve
+// no-store on the wire, and disable edge caching on both service fetches.
+const worker=code
+  .replaceAll('      cache: "no-store",','      cf: { cacheEverything: false, cacheTtl: -1 },')
+  .replace('    const options = {\n      method,\n      headers: pass,',
+    '    pass.set("Cache-Control", "no-store");\n    pass.set("Pragma", "no-cache");\n    const options = {\n      method,\n      headers: pass,');
+// Keep the capability response classification independent of the application proxy.
+const boundary='var stdin_default = {';
+assert.equal(worker.split(boundary).length,2);
+const capabilities=readFileSync(resolve(dir,'capabilities.mjs'),'utf8').replaceAll('\r\n','\n');
+files.set('_worker.js',Buffer.from(worker.replace(boundary,()=>capabilities+'\n\n'+boundary)));
 files.set('_routes.json',Buffer.from(JSON.stringify({version:1,include,exclude:[]},null,2)+'\n'));
 const expected=JSON.parse(readFileSync(resolve(dir,'expected.json'),'utf8'));
 assert.equal(files.size,gatewayOnly ? 2 : 9);

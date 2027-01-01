@@ -3,7 +3,41 @@
   "use strict";
   if (window.JKCAccount) return;
 
-  const root = "/api/v1/";
+  // Only anonymous capability reads can select a route. Each actual request is sent once.
+  const root = location.origin + "/api/v1/";
+  const alternate = "https://api.jinkuaicha.com/account-edge/v1/";
+  const published = ["https://www.jinkuaicha.com","https://jinkuaicha.com"].includes(location.origin);
+  const accountRoute = local => String(local).startsWith("edge:") ? alternate : root;
+  let pendingRoute = null;
+  async function available(base) {
+    const controller = new AbortController();
+    const timer = setTimeout(()=>controller.abort(),base===root?3500:5000);
+    try {
+      const r=await fetch(base+"auth/capabilities",{
+        method:"GET",headers:{Accept:"application/json"},signal:controller.signal,
+        mode:base===root?"same-origin":"cors",credentials:"omit",cache:"no-store",
+        redirect:"error",referrerPolicy:"no-referrer"
+      });
+      if ([401,403,429].includes(r.status)) throw fail(r.status);
+      if (r.status!==200 || (r.headers.get("content-type")||"").split(";")[0].trim().toLowerCase()!=="application/json") return false;
+      const value=await r.json();
+      return value?.code===0 && value.data?.mode==="accounts" &&
+        ["registration","recovery","avatars"].every(k=>typeof value.data[k]==="boolean") &&
+        !("token" in value) && !("token" in value.data);
+    } catch(e) {
+      if (e && [401,403,429].includes(e.status)) throw e;
+      return false;
+    } finally {clearTimeout(timer);}
+  }
+  function chooseAccountRoute(){
+    need(published,403);
+    if (!pendingRoute) pendingRoute=(async()=>{
+      if (await available(root)) return root;
+      if (await available(alternate)) return alternate;
+      throw fail(503);
+    })().finally(()=>{pendingRoute=null;});
+    return pendingRoute;
+  }
   const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
   const six = /^[0-9]{6}$/;
   const binding = "jkc.classic.binding.v1";
@@ -92,8 +126,12 @@
       else if (location.hash==="#/account" && window.AccountPage) AccountPage._loadUser();
     }
   });
-  async function request(path, method, body, current=null, image=false) {
+  async function request(path, method, body, current=null, image=false, selected=null) {
     need(location.protocol==="https:" && /^([a-z0-9/-]+)(\?after=[a-f0-9-]{36})?$/.test(path),403);
+    need(published,403);
+    const endpoint=current?accountRoute(current.local):(selected || await chooseAccountRoute());
+    need(endpoint===root || endpoint===alternate,403);
+    const direct=endpoint===alternate;
     const headers={Accept:image?"image/png":"application/json"};
     if (current) { unchanged(current); headers["X-JKC-Session"]=current.tag; }
     if (body!==undefined) {
@@ -104,8 +142,8 @@
     const controller=new AbortController();
     const timer=setTimeout(()=>controller.abort(),12000);
     try {
-      const res=await fetch(root+path,{method,headers,body,signal:controller.signal,cache:"no-store",
-        credentials:"same-origin",redirect:"error",mode:"same-origin",referrerPolicy:"no-referrer"});
+      const res=await fetch(endpoint+path,{method,headers,body,signal:controller.signal,cache:"no-store",
+        credentials:direct?"include":"same-origin",redirect:"error",mode:direct?"cors":"same-origin",referrerPolicy:"no-referrer"});
       if (current) unchanged(current);
       if (!res.ok) throw fail(res.status);
       const type=(res.headers.get("content-type")||"").split(";")[0].trim().toLowerCase();
@@ -145,7 +183,7 @@
       return {data:{session:null}};
     if (!restore) {
       const generation=epoch;
-      restore=request("auth/me","GET").then(u=>{
+      restore=request("auth/me","GET",undefined,null,false,accountRoute(active)).then(u=>{
         if (generation===epoch && active===at(localStorage,binding)) accept(u,u,active);
       }).catch(err=>{
         if (err.status===401 && generation===epoch && active===at(localStorage,binding)) clear();
@@ -160,9 +198,11 @@
     const before=at(localStorage,binding);
     const seq=++epoch;
     try {
-      const data=await request("auth/login","POST",{email,password});
+      const endpoint=await chooseAccountRoute();
       need(seq===epoch && at(localStorage,binding)===before,409);
-      const local=crypto.randomUUID();
+      const data=await request("auth/login","POST",{email,password},null,false,endpoint);
+      need(seq===epoch && at(localStorage,binding)===before,409);
+      const local=(endpoint===alternate?"edge:":"")+crypto.randomUUID();
       rememberGuest();
       const user=accept(data.user,data,local);
       put(localStorage,binding,local);
