@@ -1,5 +1,6 @@
 // Isolated history compatibility reader. No credentials, task state or writes.
 #include <httplib.h>
+#include "supplement.hpp"
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 #include <charconv>
@@ -79,6 +80,13 @@ struct Database {
                 r["est_nav_error"]=stod(string(tmp,end.ptr));
             }
             points.push_back(move(r));
+        }
+        if (!points.empty() && PQntuples(exec(jkc::history::available).get())==1) {
+            auto first=points.front().at("date").get<string>();
+            const char* keys[]={code.c_str(),first.c_str()};
+            auto extra=exec(jkc::history::lookup,keys);
+            for (int i=0;i<PQntuples(extra.get());++i)
+                jkc::history::overlay(points,Json::parse(PQgetvalue(extra.get(),i,0)));
         }
         exec("COMMIT");
         return {{"code",0},{"message","success"},{"data",move(points)}};

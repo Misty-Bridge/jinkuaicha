@@ -1,4 +1,5 @@
 #include "market.hpp"
+#include "../chart/supplement.hpp"
 #include "jkc/price_evidence.hpp"
 #include "jkc/dated_trade.hpp"
 #include <algorithm>
@@ -100,6 +101,8 @@ Json holdings(Pool& pool,const std::string& code,const std::string& day) {
 
 Json chart(Pool& pool,const std::string& code,int days,const std::string& day) {
     auto db=pool.acquire();
+    Transaction tx(db);
+    db.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
     auto rows=db.exec(R"SQL(
         WITH series AS NOT MATERIALIZED (
             SELECT trade_date,open,high,low,close,data_source,nav,nav_date,nav_type,volume,amount,change_pct,
@@ -174,6 +177,12 @@ Json chart(Pool& pool,const std::string& code,int days,const std::string& day) {
         r.erase("close");
         points.push_back(std::move(r));
     }
+    if (!points.empty() && !db.exec(history::available).empty()) {
+        auto extra=db.exec(history::lookup,{code,points.front().at("date").get<std::string>()});
+        for (std::size_t i=0;i<extra.size();++i)
+            history::overlay(points,extra.json(i,"item"));
+    }
+    tx.commit();
     return points;
 }
 
