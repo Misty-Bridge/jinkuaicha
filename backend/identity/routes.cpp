@@ -6,7 +6,7 @@
 namespace jkc::identity {
 void require_published(Pool& pool) {
     auto db=pool.acquire();
-    require(db.exec("SELECT FROM jkc_identity.import_state WHERE NOT sealed").empty(),503);
+    require(!db.exec("SELECT FROM jkc_identity.import_state WHERE sealed").empty(),503);
 }
 namespace {
 constexpr auto public_user = R"(

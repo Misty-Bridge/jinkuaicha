@@ -84,6 +84,7 @@ std::string png() {
     return std::string(reinterpret_cast<const char*>(bytes),sizeof(bytes));
 }
 void run(Local& t) {
+    t.query("INSERT INTO jkc_identity.import_state(revision,sealed) VALUES(sha256('synthetic'::bytea),true)");
     Requester guest,user,second,admin;
     auto password=secret(),next=secret();
     auto create=[&](std::string label,std::string role,std::optional<std::string> hash,std::string state){
@@ -210,11 +211,14 @@ void run(Local& t) {
     t.query("INSERT INTO jkc_identity.mail_allowance(daily_attempts,total_attempts,valid_until) VALUES(6,10,now()+interval '1 day')");
     CHECK(deliver_one(t.mail,6,sender)==MailResult::exhausted);
     t.query("UPDATE jkc_identity.mail_allowance SET exclusive=true");
-    t.query("INSERT INTO jkc_identity.import_state(revision,sealed) VALUES(decode(repeat('00',32),'hex'),false)");
+    t.query("UPDATE jkc_identity.import_state SET sealed=false");
     CHECK(deliver_one(t.mail,6,sender)==MailResult::exhausted);
     guest.api("POST","auth/login",auth(email,password),503);
     CHECK(t.query("SELECT count(*) AS n FROM jkc_identity.mail_health").get(0,"n")=="0");
     t.query("DELETE FROM jkc_identity.import_state");
+    CHECK(deliver_one(t.mail,6,sender)==MailResult::exhausted);
+    guest.api("POST","auth/login",auth(email,password),503);
+    t.query("INSERT INTO jkc_identity.import_state(revision,sealed) VALUES(sha256('synthetic'::bytea),true)");
     t.query("INSERT INTO jkc_identity.mail_budget(day,attempts) VALUES((now() AT TIME ZONE 'Asia/Shanghai')::date-1,4)");
     CHECK(deliver_one(t.mail,6,sender)==MailResult::idle);
     const std::string fresh="fresh@example.invalid";

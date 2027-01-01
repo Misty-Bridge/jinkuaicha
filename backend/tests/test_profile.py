@@ -121,6 +121,12 @@ if PROFILE != "market" and os.environ.get("JKC_TEST_HAS_IDENTITY","1")=="1":
                 user = Client(service)
                 user.sign_up()
                 self.assertEqual(service.request("/readyz").status, 200)
+                service.box.sql("DELETE FROM jkc_identity.import_state",db=ID_DB)
+                self.assertEqual(service.request("/healthz").status, 200)
+                self.assertEqual(service.request("/readyz").status, 503)
+                self.assertEqual(service.request("/api/v1/health").status, 503)
+                user.call("auth/capabilities",expect=503)
+                user.call("watchlist",expect=503)
                 service.box.sql("""
                    INSERT INTO jkc_identity.import_state(revision,sealed)
                    VALUES(sha256('local-only'::bytea),false)

@@ -62,7 +62,7 @@ MailResult deliver_one(Pool& pool,int budget,const MailSender& send) {
         // Do not send or announce readiness from a staging/legacy recovery DB.
         // A migration uses the matching exclusive lock for each import.
         if (db.exec("SELECT pg_try_advisory_xact_lock_shared(183562,8) AS ok").get(0,"ok")!="t" ||
-            !db.exec("SELECT FROM jkc_identity.import_state WHERE NOT sealed").empty())
+            db.exec("SELECT FROM jkc_identity.import_state WHERE sealed").empty())
             return MailResult::exhausted;
         db.exec("SELECT pg_advisory_xact_lock(183562,4)");
         auto approval=db.exec(R"(SELECT daily_attempts,total_attempts,

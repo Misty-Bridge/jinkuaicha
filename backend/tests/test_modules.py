@@ -44,7 +44,7 @@ def split_services():
     with Sandbox() as box:
         schema(box)
         seed_http(box)
-        install_identity(box)
+        install_identity(box,published=True)
         install_rules(box)
         identity = LocalMarket(box, port=28092)
         rules = LocalMarket(box, port=28093)
@@ -253,6 +253,9 @@ class Modules(unittest.TestCase):
         user.api = self.rules
         user.call("formulas")
         db = self.rules.box
+        db.sql("DELETE FROM jkc_identity.import_state",db=ID_DB)
+        self.assertEqual(self.rules.request("/readyz").status, 503)
+        user.call("formulas", expect=503)
         db.sql("""
             INSERT INTO jkc_identity.import_state(revision,sealed)
             VALUES(sha256('synthetic-staging'::bytea),false)
@@ -279,7 +282,7 @@ class LocalOperations(unittest.TestCase):
         with Sandbox() as box:
             schema(box)
             seed_http(box)
-            install_identity(box)
+            install_identity(box,published=True)
             install_rules(box)
             box.sql("""
                CREATE ROLE qa_refresh LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 1;

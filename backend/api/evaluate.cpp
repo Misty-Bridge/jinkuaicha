@@ -100,11 +100,11 @@ std::set<std::string> active_owners(Pool& identity,const Result& page) {
     Json owners=Json::array();
     for (std::size_t i=0;i<page.size();++i) owners.push_back(page.get(i,"user_id"));
     auto db=identity.acquire();
-    if (!db.exec("SELECT FROM jkc_identity.import_state WHERE NOT sealed LIMIT 1").empty())
+    if (db.exec("SELECT FROM jkc_identity.import_state WHERE sealed LIMIT 1").empty())
         throw Error(503,"身份同步中，预警评估暂停");
     auto accounts=db.exec(R"SQL(
         SELECT a.id FROM jkc_identity.accounts a WHERE state='active'
-          AND NOT EXISTS(SELECT 1 FROM jkc_identity.import_state WHERE NOT sealed)
+          AND EXISTS(SELECT FROM jkc_identity.import_state WHERE sealed)
           AND a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1::jsonb))
           AND NOT EXISTS(SELECT 1 FROM jkc_identity.account_closures x WHERE x.account_id=a.id)
     )SQL",{owners.dump()});

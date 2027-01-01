@@ -111,7 +111,7 @@ Principal require_principal(const Request& req,Pool* identity,bool admin) {
     auto db=identity->acquire();
     auto session=db.exec(R"SQL(
         SELECT p.published,a.id,a.role
-        FROM (SELECT NOT EXISTS(SELECT FROM jkc_identity.import_state WHERE NOT sealed) AS published) p
+        FROM (SELECT EXISTS(SELECT FROM jkc_identity.import_state WHERE sealed) AS published) p
         LEFT JOIN jkc_identity.sessions s ON p.published AND s.digest=decode($1,'hex')
             AND s.expires_at>clock_timestamp()
         LEFT JOIN jkc_identity.accounts a ON a.id=s.account_id AND a.state='active'
@@ -241,7 +241,7 @@ void register_health(Server& server,Pool* market,Pool* identity,Pool* modules) {
 #endif
         if (identity) {
             auto db=identity->acquire();
-            if (!db.exec("SELECT FROM jkc_identity.import_state WHERE NOT sealed LIMIT 1").empty())
+            if (db.exec("SELECT FROM jkc_identity.import_state WHERE sealed LIMIT 1").empty())
                 throw Error(503,"身份库同步尚未完成");
             db.exec("SELECT a.id,a.role,a.state,s.digest,s.expires_at,c.account_id "
                     "FROM jkc_identity.accounts a LEFT JOIN jkc_identity.sessions s ON s.account_id=a.id "

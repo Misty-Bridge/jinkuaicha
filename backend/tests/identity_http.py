@@ -14,7 +14,7 @@ ID_DB = "qa_accounts"
 ID_ROLE = "qa_identity"
 
 
-def install_identity(box, *, with_market=True):
+def install_identity(box, *, with_market=True, published=False):
     box.sql(f"CREATE DATABASE {ID_DB}")
     box.sql(f"""CREATE ROLE {ID_ROLE} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 3;
        REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
@@ -29,6 +29,8 @@ def install_identity(box, *, with_market=True):
         CREATE ROLE qa_outbox NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
         CREATE ROLE qa_import NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
     """, db=ID_DB)
+    if published:
+        box.sql("INSERT INTO jkc_identity.import_state(revision,sealed) VALUES(sha256('fixture'::bytea),true)",db=ID_DB)
     # Exercise the actual deploy ACL, not a hand-maintained superset of privileges.
     box.run([box.cli, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", ID_DB,
              "-v", f"api_role={ID_ROLE}", "-v", "mail_role=qa_outbox",
@@ -79,7 +81,7 @@ def isolated_accounts(*,role="combined",enabled=True,port=28088):
             seed_http(db)
         elif role != "identity":
             raise ValueError("unexpected test service")
-        install_identity(db, with_market=role == "combined")
+        install_identity(db, with_market=role == "combined", published=True)
         if enabled:
             mailbox_ready(db)
         server=LocalMarket(db,port)
