@@ -1,0 +1,12 @@
+BEGIN;
+SET LOCAL lock_timeout='250ms';
+REVOKE USAGE ON SCHEMA public FROM jkc_board_reader;
+REVOKE SELECT(code,name,fund_type,market,trade_date,category) ON public.fund_snapshot FROM jkc_board_reader;
+REVOKE SELECT(code,trade_date,close,nav,nav_date,volume,amount,change_pct,float_share,turnover_rate,data_source,suspension_status) ON public.fund_daily FROM jkc_board_reader;
+REVOKE SELECT(code,purchase_fee_rate,redemption_fee_rate,purchase_limit,purchase_status,redeem_status,fetched_at) ON public.fund_fee FROM jkc_board_reader;
+REVOKE SELECT(code,aum) ON public.fund_info FROM jkc_board_reader;
+REVOKE SELECT(code,category) ON public.fund_category FROM jkc_board_reader;
+REVOKE SELECT(code,quarter,holdings) ON public.fund_holdings FROM jkc_board_reader;
+REVOKE SELECT(trade_date,is_trading) ON public.trade_calendar FROM jkc_board_reader;
+DROP ROLE jkc_board_reader;
+COMMIT;

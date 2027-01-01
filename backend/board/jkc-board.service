@@ -1,0 +1,42 @@
+[Unit]
+Description=JKC previous session read projection
+After=postgresql.service
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=jkc_board_reader
+Environment=PGHOST=/run/postgresql PGPORT=5432
+EnvironmentFile=/etc/jkc-board.conf
+ExecStart=/opt/jkc-board/jkc_board
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:18191
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+MemoryHigh=64M
+MemoryMax=96M
+MemorySwapMax=0
+TasksMax=12
+CPUQuota=30%
+LimitCORE=0
+UMask=0077
+Restart=no
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=multi-user.target

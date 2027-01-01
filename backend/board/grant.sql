@@ -1,0 +1,15 @@
+BEGIN;
+SET LOCAL lock_timeout='250ms';
+SET LOCAL statement_timeout='2500ms';
+CREATE ROLE jkc_board_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 3;
+ALTER ROLE jkc_board_reader SET default_transaction_read_only=on;
+ALTER ROLE jkc_board_reader SET search_path=pg_catalog;
+GRANT USAGE ON SCHEMA public TO jkc_board_reader;
+GRANT SELECT(code,name,fund_type,market,trade_date,category) ON public.fund_snapshot TO jkc_board_reader;
+GRANT SELECT(code,trade_date,close,nav,nav_date,volume,amount,change_pct,float_share,turnover_rate,data_source,suspension_status) ON public.fund_daily TO jkc_board_reader;
+GRANT SELECT(code,purchase_fee_rate,redemption_fee_rate,purchase_limit,purchase_status,redeem_status,fetched_at) ON public.fund_fee TO jkc_board_reader;
+GRANT SELECT(code,aum) ON public.fund_info TO jkc_board_reader;
+GRANT SELECT(code,category) ON public.fund_category TO jkc_board_reader;
+GRANT SELECT(code,quarter,holdings) ON public.fund_holdings TO jkc_board_reader;
+GRANT SELECT(trade_date,is_trading) ON public.trade_calendar TO jkc_board_reader;
+COMMIT;
