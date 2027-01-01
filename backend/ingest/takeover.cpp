@@ -123,7 +123,9 @@ struct Packet {
             const auto& evidence=text(item.at("evidence_sha256"));
             require(hash_text(evidence) && seen.insert(evidence).second,"cutover_evidence");
             const auto& state=item.at("state");
-            if (state=="complete") {
+            // A drained NAV dispatch may have a committed subset. Preserve the
+            // legacy outcome as partial; do not reissue the whole request.
+            if (state=="complete" || (kind=="nav" && state=="partial")) {
                 auto preserved=item;
                 preserved["budget"]=j.at("budget");
                 completed.push_back(std::move(preserved));
@@ -199,7 +201,8 @@ void retained_ok(Connection& db) {
     auto result=db.exec(R"(
         SELECT FROM public.jkc_ingest_cutover c CROSS JOIN LATERAL jsonb_array_elements(c.slots) s
           LEFT JOIN jkc_ingest_job j ON j.day=c.cutover_day AND j.kind=s->>'kind' AND j.slot=(s->>'slot')::int
-         WHERE s->>'state'='complete' AND (
+         WHERE s->>'state' IN ('complete','partial') AND (
+              (s->>'state'='partial' AND (s->>'kind'<>'nav' OR j.result->>'legacy_outcome' IS DISTINCT FROM 'partial')) OR
               j.id IS NULL OR j.state<>'retained' OR j.attempt<>0 OR j.lease_until IS NOT NULL
               OR j.due_at<>(s->>'due_at')::timestamptz OR j.deadline<>(s->>'deadline')::timestamptz
               OR j.result->>'reason' IS DISTINCT FROM 'legacy_owner'
@@ -225,8 +228,9 @@ void save(Connection& db,const Packet& input,const Prior& prior) {
         SELECT kind,$1::date,slot,due_at,deadline,budget,'retained',0,
                jsonb_build_object('reason','legacy_owner','packet_sha256',$2::text,
                                   'legacy_kind',legacy_kind,'evidence_sha256',evidence_sha256)
+               || CASE WHEN state='partial' THEN jsonb_build_object('legacy_outcome','partial') ELSE '{}'::jsonb END
           FROM jsonb_to_recordset($3::jsonb) x(kind text,slot integer,due_at timestamptz,deadline timestamptz,
-               budget integer,legacy_kind text,evidence_sha256 text)
+               budget integer,legacy_kind text,evidence_sha256 text,state text)
     )",{text(d.at("day")),input.digest,input.completed.dump()});
     require(held.affected()==input.completed.size(),"cutover_registration");
 }
