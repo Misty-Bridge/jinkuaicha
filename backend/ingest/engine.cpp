@@ -44,7 +44,7 @@ bool transient_db(const DbError& e) {
 }
 Json safe_counts(const Json& result) {
     Json out=Json::object();
-    for (auto key:{"n","count","requested","failed","saved","published","valid","written",
+    for (auto key:{"n","count","requested","late_observations","late_failed_batches","failed","saved","published","valid","written",
                   "new","verified","empty","synced","missing","expected","accepted","reused",
                   "confirmed","superseded","history_only","failed_batches","written_rows",
                   "pending_info","price_saved","zero_saved","zero_volume","raw_skipped","raw_retained",

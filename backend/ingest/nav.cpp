@@ -21,7 +21,7 @@ std::string source_status(const Json& row,const char* column,const char* directi
 }
 } // namespace
 
-Json parse_nav(std::string_view bytes,const string& code,const string& day) {
+static Json nav_page(std::string_view bytes,const string& code,const string& day,Json* earlier) {
     ensure(valid_code(code) && iso_day(day),"invalid_request");
     auto doc=strict_json(bytes);
     matches(doc,code);
@@ -67,7 +67,38 @@ Json parse_nav(std::string_view bytes,const string& code,const string& day) {
     ensure(!by_date.empty(),"no_value");
     auto result=std::move(by_date.rbegin()->second);
     result["sha256"]=sha256(bytes);
+    if (earlier) {
+        for (auto it=by_date.begin();it!=std::prev(by_date.end());++it)
+            earlier->push_back({{"code",code},{"day",it->first},{"nav",it->second.at("nav")}});
+    }
     return result;
+}
+
+Json parse_nav(std::string_view bytes,const string& code,const string& day) {
+    return nav_page(bytes,code,day,nullptr);
+}
+
+// A single LSJZ page may reveal two sessions at once. Keep older disclosures
+// as dated observations only. They must never alter sealed rows, fee status,
+// the latest NAV order or the recorded time of a prior decision.
+static auto capture_late(Connection& db,const Job& j,const Json& earlier) {
+    return db.exec(R"(
+        WITH data AS (
+          SELECT v.code,v.day,n.observed_at,n.sha256,jsonb_build_object('nav',v.nav) AS value
+          FROM jsonb_to_recordset($1::jsonb) v(code text,day date,nav numeric)
+          JOIN jkc_ingest_nav_order n ON n.code=v.code AND n.batch_id=$2
+             AND n.schedule_epoch=$3::bigint AND v.day<n.nav_date
+          JOIN trade_calendar t ON t.trade_date=v.day AND t.is_trading
+          JOIN fund_daily d ON d.code=v.code AND d.trade_date=v.day
+          WHERE v.nav>0 AND (d.nav_date<d.trade_date OR (d.nav_date IS NULL AND d.nav IS NULL))
+        )
+        INSERT INTO jkc_ingest_fact(day,kind,code,source,observed_at,quality,unit,batch_id,digest,value,prior_id)
+        SELECT d.day,'nav_late',d.code,'lsjz',d.observed_at,'confirmed','CNY/share',$2,d.sha256,d.value,old.id
+        FROM data d LEFT JOIN LATERAL (
+            SELECT id,value FROM jkc_ingest_fact f WHERE f.kind='nav_late' AND f.day=d.day AND f.code=d.code
+            ORDER BY id DESC LIMIT 1
+        ) old ON true WHERE old.value IS DISTINCT FROM d.value
+    )",{earlier.dump(),j.batch_id(),std::to_string(midnight(j.day)+j.slot)}).affected();
 }
 
 Json save_nav(Connection& db,const Job& j,const Json& items) {
@@ -201,13 +232,13 @@ Outcome run_nav(Context& ctx,const Job& j) {
             codes.push_back(c);
         }
     }
-    std::size_t accepted=0,written=0,synced=0,empty=0,failed=0,unattempted=0;
+    std::size_t late=0,late_failed_batches=0,accepted=0,written=0,synced=0,empty=0,failed=0,unattempted=0;
     Readers readers(std::min<std::size_t>(10,codes.size()));
     for (std::size_t start=0;start<codes.size();start+=100) {
         if (ctx.source.blocked(Feed::nav,ctx.now())) {unattempted+=codes.size()-start;break;}
         if (ctx.stopping()) throw FeedError("stopping");
         std::vector<string> errors(std::min<std::size_t>(100,codes.size()-start));
-        std::vector<Json> data(errors.size());
+        std::vector<Json> data(errors.size()),prior(errors.size(),Json::array());
         readers.run([&](std::size_t worker) {
                 for (std::size_t i=worker;i<data.size();i+=10) {
                     if (ctx.stopping() || ctx.source.blocked(Feed::nav,ctx.now())) return;
@@ -215,7 +246,7 @@ Outcome run_nav(Context& ctx,const Job& j) {
                         if (i>=10 || start) ctx.source.pause(200);
                         const auto& c=codes[start+i];
                         auto raw=ctx.fetch(j,Feed::nav,c,12000);
-                        data[i]=parse_nav(raw,c,j.day);
+                        data[i]=nav_page(raw,c,j.day,&prior[i]);
                         data[i]["observed_at"]=iso_time(ctx.now());
                     } catch (const FeedError& e) {errors[i]=e.what();}
                       catch (const std::exception&) {errors[i]="structure";}
@@ -225,18 +256,23 @@ Outcome run_nav(Context& ctx,const Job& j) {
         auto db=ctx.pool.acquire();
         Transaction tx(db);
         fence(db,j,ctx.now());
-        Json items=Json::array();
+        Json items=Json::array(),earlier=Json::array();
         for (std::size_t i=0;i<data.size();++i) {
             if (errors[i].empty() && data[i].is_null()) ++unattempted;
-            else if (errors[i].empty()) items.push_back(data[i]);
+            else if (errors[i].empty()) {
+                items.push_back(data[i]);
+                for (const auto& row:prior[i]) earlier.push_back(row);
+            }
             else {
                 ++failed;
                 empty+=errors[i]=="empty";
                 issue(db,j,codes[start+i],"lsjz",errors[i]);
             }
         }
+        bool supplement=false;
         if (!items.empty()) {
             auto result=save_nav(db,j,items);
+            supplement=!earlier.empty() && result.at("accepted")!=0;
             accepted+=result.at("accepted").get<std::size_t>();
             written+=result.at("written").get<std::size_t>();
             synced+=result.at("synced").get<std::size_t>();
@@ -248,10 +284,29 @@ Outcome run_nav(Context& ctx,const Job& j) {
         }
         fence(db,j,ctx.now());
         tx.commit();
+        // Auxiliary evidence cannot roll back primary NAV. On a DB fault
+        // the next ordinary poll may observe it again with its own timestamp.
+        if (supplement) {
+            try {
+                Transaction evidence(db);
+                limit_waits(db,800,100);
+                fence(db,j,ctx.now());
+                if (db.exec("SELECT pg_try_advisory_xact_lock(1882,1228) AS held").get(0,"held")!="t") {
+                    ++late_failed_batches;
+                    continue;
+                }
+                auto added=capture_late(db,j,earlier);
+                fence(db,j,ctx.now());
+                evidence.commit();
+                late+=added;
+            } catch (const DbError&) {
+                ++late_failed_batches;
+            }
+        }
     }
     bool blocked=ctx.source.blocked(Feed::nav,ctx.now());
-    return {failed || unattempted?"partial":"complete",{{"requested",total},{"already_committed",total-codes.size()},
-        {"accepted",accepted},{"written",written},{"synced",synced},{"empty",empty},{"failed",failed},
+    return {failed || unattempted || late_failed_batches?"partial":"complete",{{"requested",total},{"already_committed",total-codes.size()},
+        {"late_observations",late},{"late_failed_batches",late_failed_batches},{"accepted",accepted},{"written",written},{"synced",synced},{"empty",empty},{"failed",failed},
         {"blocked_sources",int(blocked)},{"unattempted",unattempted}},
         bool(failed && !blocked && j.attempt<2)};
 }

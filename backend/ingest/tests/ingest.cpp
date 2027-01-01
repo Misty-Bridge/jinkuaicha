@@ -342,6 +342,67 @@ void zero_test(Pool& pool,Pool& setup,Second day) {
         check(!db.exec("SELECT FROM fund_daily WHERE code='160001' AND trade_date=$1 AND suspension_status='trading' AND volume IS NULL",{date}).empty(),"proof import does not write daily");
     }
 }
+void holiday_nav(Pool& pool,Pool& setup) {
+    struct Pages final : Source {
+        std::string day="2026-12-31",prior="1.11";
+        std::atomic<int> calls=0;
+        std::string get(Feed kind,std::string_view key,int) override {
+            ++calls;
+            if (kind!=Feed::nav) throw FeedError("fixture");
+            auto published=key=="190003" && day=="2026-12-31" ? "2026-12-30" : day;
+            auto rows=Json::array({{{"FSRQ",published},{"DWJZ","1.23"}}});
+            if (day=="2027-01-04") {
+                rows.push_back({{"FSRQ","2026-12-31"},{"DWJZ",prior}});
+                rows.push_back({{"FSRQ","2027-01-01"},{"DWJZ","1.21"}});
+            }
+            return Json({{"ErrCode",0},{"Data",{{"FCODE",key},{"LSJZList",rows}}}}).dump();
+        }
+        void pause(int) override {}
+    } pages;
+    auto db=setup.acquire();
+    db.exec("DELETE FROM fund_category");
+    db.exec("INSERT INTO fund_category VALUES ('190001','ETF'),('190002','ETF'),('190002','QDII'),('190003','LOF')");
+    db.exec("INSERT INTO trade_calendar SELECT date '2026-12-31'+n,n IN (0,4) FROM generate_series(0,4) n");
+    db.exec("INSERT INTO fund_daily(code,trade_date) VALUES ('190003','2026-12-31'),('190003','2027-01-01')");
+    Queue queue(pool);
+    auto poll=[&](std::string day,int h,int n,int late,int failures=0) {
+        auto now=midnight(day)+at(h);
+        Context ctx{pool,pages,[&]{return now;}};
+        db.exec("INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget) "
+                "VALUES ('nav',$1,$2,to_timestamp($3::bigint),to_timestamp($3::bigint+6900),3)",
+                {day,std::to_string(at(h)),std::to_string(now)});
+        auto job=queue.claim("nav",now);
+        check(job && job->day==day,"nav holiday claim");
+        pages.calls=0;
+        auto r=run_nav(ctx,*job);
+        check(r.state==(failures?"partial":"complete") && r.counts["late_failed_batches"]==failures && pages.calls==n &&
+              r.counts["late_observations"]==late,"holiday roster and late receipts");
+        auto restored=run_nav(ctx,*job);
+        check(pages.calls==n && restored.counts["already_committed"]==n,"restart skips committed batch");
+        queue.finish(*job,now,r);
+    };
+    poll("2027-01-01",20,3,0);
+    poll("2027-01-01",22,3,0);
+    pages.day="2027-01-04";
+    db.exec("ALTER TABLE jkc_ingest_fact ADD CONSTRAINT qa_no_extra CHECK(kind<>'nav_late') NOT VALID");
+    poll(pages.day,0,3,0,1);
+    check(db.exec("SELECT FROM fund_daily WHERE trade_date='2027-01-04' AND nav_date=trade_date AND nav=1.23").size()==3,
+          "late insert failure did not lose current NAV");
+    db.exec("ALTER TABLE jkc_ingest_fact DROP CONSTRAINT qa_no_extra");
+    poll(pages.day,2,3,1);
+    pages.prior="1.12";
+    poll(pages.day,4,3,1);
+    poll(pages.day,6,3,0);
+    check(db.exec("SELECT FROM jkc_ingest_fact WHERE kind='nav_late'").size()==2,"no spurious late rows");
+    check(db.exec("SELECT FROM jkc_ingest_fact n JOIN jkc_ingest_fact p ON n.prior_id=p.id "
+                  "WHERE n.kind='nav_late' AND n.code='190003' AND n.day='2026-12-31' "
+                  "AND n.observed_at='2027-01-04T04:00:00+08:00' AND n.digest<>p.digest "
+                  "AND p.observed_at='2027-01-04T02:00:00+08:00' "
+                  "AND n.value->>'nav'='1.12' AND p.value->>'nav'='1.11'").size()==1,"real receipt and correction");
+    check(db.exec("SELECT FROM fund_daily WHERE code='190003' AND trade_date='2026-12-31' AND nav IS NULL").size()==1,
+          "late receipt preserves historical preimage");
+}
+
 void nav_test(Pool& pool,Second day) {
     Job j;
     j.kind="nav"; j.id=721; j.day=day_of(day); j.attempt=1;
@@ -621,6 +682,7 @@ int main(int argc,char** argv) {
                 Pool owner(profile+"test_fixture",1);
                 profile_history(market,owner);
                 turnover_database(market,owner);
+                holiday_nav(market,owner);
             }
         } else if (argc!=1) throw std::runtime_error("invalid arguments");
         std::cout<<"PASS "<<checks<<" ingest checks\n";
