@@ -211,6 +211,8 @@ void compare(Connection& db,const Row& row) {
          AND a.state=$5 AND a.role='user' AND a.last_login IS NOT DISTINCT FROM $6::timestamptz
          AND a.created_at IS NOT DISTINCT FROM $7::timestamptz
          AND l.confirmed=($4 IS NOT NULL) AND l.source_revision=decode($8,'hex')
+         AND l.source_role=($9::jsonb->>'role')
+         AND l.source_status=($9::jsonb->>'status')
          AND l.snapshot=$9::jsonb AND s.prefs IS NOT DISTINCT FROM $10::jsonb
          AND v.object_id IS NOT DISTINCT FROM a.avatar_id AND v.png IS NOT DISTINCT FROM decode($11,'hex')
          AND NOT EXISTS(

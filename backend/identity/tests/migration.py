@@ -131,6 +131,17 @@ check(sorted(outcomes)==[0,2])
 check(snap()=='4|2|1|0|1|0|0|4|2|f')
 check(call('apply',new,second,2)['changed']==0)
 check(sql("SELECT count(*) FROM jkc_identity.accounts a JOIN jkc_identity.legacy l ON a.id=l.account_id WHERE a.role='user' AND l.source_role='admin'")=='1')
+# Detect a changed audit field even if the snapshot and account are intact.
+for column, original, wrong in [('source_role','admin','user'),('source_status','banned','active')]:
+    before=snap()
+    where=f"snapshot->>'{column[7:]}'='{original}'"
+    check(sql(f"UPDATE jkc_identity.legacy SET {column}='{wrong}' WHERE {where} RETURNING 1")=='1')
+    call('check',new,deny=True)
+    call('apply',new,second,2,True)
+    call('seal',new,second,2,True)
+    check(snap()==before)
+    check(sql(f"SELECT {column} FROM jkc_identity.legacy WHERE {where}")==wrong)
+    sql(f"UPDATE jkc_identity.legacy SET {column}='{original}' WHERE {where}")
 check(call('seal',new,second,2)['sealed'])
 call('apply',new,second,2,True)
 check(snap()=='4|2|1|0|1|0|0|4|2|t')
