@@ -38,3 +38,11 @@ Changing routes requires signing in again. No session cookie is copied.
 The gateway marks invalid capability replies as 503 and returns a diagnostic
 category without the upstream body. The worker supports the 2025-01-01
 Pages compatibility date.
+
+## Dedicated account origin
+
+Only the account gateway uses the exact HTTPS host fixed in outer.ts.
+The browser fallback, market host and session route remain separate. The
+gateway never follows a service redirect, copies an upstream error body,
+or sends application credentials to an alternate host. A failed write is
+not replayed. Read-only administrator rows omit email addresses.

@@ -1,6 +1,6 @@
 // Capability state belongs to the Beijing source, not to a release-time constant.
 const enabled:Record<string,string[]> = /*ALLOWED*/;
-const site = {JKC_API_ORIGIN:"https://api.jinkuaicha.com"};
+const site = {JKC_API_ORIGIN:"https://account-origin.jinkuaicha.com"};
 const userId=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const publicAccount=new Set(["auth/login","auth/register","auth/recover","auth/verify","auth/reset"]);
 export default {

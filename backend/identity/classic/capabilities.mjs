@@ -1,5 +1,5 @@
 function capabilityReply(tag, data) {
-  const marker = "a5-" + tag;
+  const marker = "a7-" + tag;
   const healthy = tag === "ok";
   const value = healthy
     ? { code: 0, data }

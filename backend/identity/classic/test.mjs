@@ -20,7 +20,7 @@ globalThis.fetch=async (url,opts)=>{
   assert.equal(new Headers(opts.headers).get('Cache-Control'),'no-store');
   assert.equal(new Headers(opts.headers).get('Pragma'),'no-cache');
   const u=new URL(url);
-  assert.equal(u.origin,'https://api.jinkuaicha.com');
+  assert.equal(u.origin,'https://account-origin.jinkuaicha.com');
   const headers=new Headers(opts.headers);
   assert(!headers.has('cookie'));
   if(broken)return new Response('html',{headers:{'content-type':'text/html'}});
@@ -29,7 +29,7 @@ globalThis.fetch=async (url,opts)=>{
   if(u.pathname==='/api/v1/auth/login')
     return Response.json({code:0,data:{token,user:{id:crypto.randomUUID()},expires_at:new Date(Date.now()+60000).toISOString()}});
   assert.equal(headers.get('authorization'),'Bearer '+token);
-  return Response.json({code:0,data:{}});
+  return Response.json({code:0,data:[]});
 };
 try {
   execFileSync(process.execPath,[resolve(import.meta.dirname,'build.mjs'),'--gateway-only',dest]);
