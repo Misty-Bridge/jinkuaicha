@@ -219,6 +219,9 @@ std::map<std::string,Second> Queue::wakeups() {
     return out;
 }
 
+
+static const std::string& pending_sql();
+
 std::optional<Job> Queue::claim(std::string_view lane, Second now) {
     if (lane!="realtime" && lane!="estimate" && lane!="general" && lane!="archive" && lane!="nav" &&
         lane!="history" && lane!="roster" && lane!="zero" && lane!="catalog" && lane!="repair")
@@ -298,10 +301,28 @@ std::optional<Job> Queue::claim(std::string_view lane, Second now) {
              ELSE jsonb_build_object('writer_epoch',$4::text) )"+receipt+R"( END FROM claimed
     )",{id,to_string(std::min(j.deadline,now+lease(j.kind))),to_string(now),writer_});
     if (j.kind=="archive") {
-        // Signals already visible before this claim are included in its
-        // planning snapshot. Retain any signals arriving while it is running.
-        db.exec("UPDATE jkc_ingest_recheck SET claimed_at=to_timestamp($2::bigint) WHERE day=$1 AND claimed_at IS NULL",
-                {j.day,to_string(now)});
+        // Minimal archive roles may only read the queue and set claimed_at.
+        // Do not parse the market evidence query for non-price signals.
+        auto pending=db.exec(R"(
+            SELECT bool_or(reason='daily') AS daily FROM jkc_ingest_recheck
+             WHERE day=$1 AND claimed_at IS NULL AND reason IN ('daily','name','verified_zero')
+             HAVING count(*)>0
+        )",{j.day});
+        if (!pending.empty() && pending.get(0,"daily")=="t") {
+            if (!switched) throw std::runtime_error("archive_daily_dependencies");
+            db.exec(pending_sql()+R"(
+                UPDATE jkc_ingest_recheck r SET claimed_at=to_timestamp($2::bigint)
+                  FROM eligible e WHERE r.day=$3::date
+                    AND (r.day,r.code,r.reason,r.detected_at)=(e.day,e.code,e.reason,e.detected_at)
+                    AND r.claimed_at IS NULL AND r.reason IN ('daily','name','verified_zero')
+            )",{day_of(now),to_string(now),j.day});
+        } else if (!pending.empty()) {
+            // A concurrent daily notification must wait for full validation.
+            db.exec(R"(
+                UPDATE jkc_ingest_recheck SET claimed_at=to_timestamp($2::bigint)
+                 WHERE day=$1 AND claimed_at IS NULL AND reason IN ('name','verified_zero')
+            )",{j.day,to_string(now)});
+        }
     }
     writer_fence(db,writer_,archives_);
 #ifdef JKC_CALENDAR_MODULE_ENABLED
@@ -456,7 +477,18 @@ void resolved(Connection& db,const Job& j,std::string_view code,std::string_view
 }
 void signal(Connection& db,std::string_view day,std::string_view code,std::string_view reason) {
     db.exec(R"(
-        WITH recent AS (
+        -- A changed bar can commit after the archive snapshot but before
+        -- its first receipt. Record the producer transaction's time bounds
+        -- for this attempt only. Already claimed: never arms a job itself.
+        WITH inflight AS (
+          INSERT INTO jkc_ingest_recheck(day,code,reason,detected_at,claimed_at)
+          SELECT j.day,$2::text,'inflight_daily:jkc-'||j.id||'-'||j.attempt,
+                 transaction_timestamp(),clock_timestamp()
+            FROM jkc_ingest_job j
+           WHERE $3='daily' AND j.kind='archive' AND j.day=$1::date AND j.state='running'
+             AND j.day>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
+          ON CONFLICT DO NOTHING
+        ), recent AS (
           SELECT state,receipt FROM jkc_archive_revision WHERE trade_date=$1::date
            ORDER BY revision DESC LIMIT 1
         ), prior AS (
@@ -490,19 +522,12 @@ void signal(Connection& db,std::string_view day,std::string_view code,std::strin
     )",{std::string(day),std::string(code),std::string(reason)});
 }
 
-void Queue::recheck(Second now) {
-    auto db = pool_.acquire();
-    Transaction tx(db);
-    writer_fence(db,writer_,archives_);
-    db.exec("UPDATE jkc_ingest_fact SET available_at=clock_timestamp() WHERE available_at IS NULL");
-    db.exec("UPDATE jkc_ingest_observation SET available_at=clock_timestamp() WHERE available_at IS NULL");
-    if (!archives_) {writer_fence(db,writer_,archives_);tx.commit();return;}
-    // Terminal legacy/CLI receipts are not restart requests. Only a later
-    // matching name, independently verified zero or positive dated bar can
-    // reopen one of their explicitly named gaps. Never scan all fund_daily.
-    db.exec(R"(
+// $1 is the current Shanghai date. Discovery and consumption must see the
+// same latest receipt and the newest same-source bar for the target date.
+static const std::string& evidence_sql() {
+    static const std::string sql=R"(
         WITH recent AS MATERIALIZED (
-          SELECT DISTINCT ON (trade_date) trade_date,recorded_at,state,receipt
+          SELECT DISTINCT ON (trade_date) trade_date,recorded_at,state,receipt,batch_id
             FROM jkc_archive_revision WHERE trade_date BETWEEN $1::date-7 AND $1::date-1
           AND trade_date>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
            ORDER BY trade_date,revision DESC
@@ -523,12 +548,6 @@ void Queue::recheck(Second now) {
             FROM raw r CROSS JOIN LATERAL jsonb_array_elements_text(
                 CASE WHEN jsonb_typeof(r.gaps)='array' THEN r.gaps ELSE '[]' END) v(code)
            WHERE v.code ~ '^[15][0-9]{5}$'
-        ), pending AS (
-          INSERT INTO jkc_ingest_issue(day,kind,code,source,reason)
-          SELECT g.trade_date,'archive',g.code,'name','pending_info'
-            FROM gaps g LEFT JOIN fund_info f ON f.code=g.code
-            WHERE g.no_name AND NOT coalesce(f.name ~ '[^[:space:]]',false)
-          ON CONFLICT DO NOTHING
         ), lost_prices AS MATERIALIZED (
           SELECT r.trade_date,r.recorded_at,m.code
             FROM recent r JOIN jkc_archive_authority a ON r.trade_date BETWEEN a.first_day AND a.last_day
@@ -561,18 +580,63 @@ void Queue::recheck(Second now) {
            WHERE g.no_name AND f.name ~ '[^[:space:]]'
           UNION ALL
           SELECT g.trade_date,g.code,'daily' FROM price_gaps g JOIN fund_daily d USING(code,trade_date)
-           WHERE d.updated_at>g.recorded_at AND d.volume>0 AND )"+dated_trade_sql+R"(
+           WHERE d.volume>0 AND )"+dated_trade_sql+R"(
              AND d.data_source IN ('tencent_kline','eastmoney_kline')
-             AND EXISTS(SELECT FROM jkc_ingest_observation o
+             AND EXISTS(SELECT FROM LATERAL (
+                       SELECT o.first_seen_at,b
+                         FROM jkc_ingest_observation o
                         CROSS JOIN LATERAL jsonb_array_elements(
                             CASE WHEN jsonb_typeof(o.sample->'rows')='array' THEN o.sample->'rows' ELSE '[]' END) b
-                      WHERE o.code=g.code AND o.source=d.data_source AND o.day BETWEEN g.trade_date AND $1::date
-                        AND o.first_seen_at>g.recorded_at AND b->>0=g.trade_date::text
-                        AND b->2=to_jsonb(d.close) AND b->5=to_jsonb(d.volume))
+                        WHERE o.code=g.code AND o.source=d.data_source AND o.day BETWEEN g.trade_date AND $1::date
+                          AND b->>0=g.trade_date::text
+                        ORDER BY o.taken_at DESC,o.first_seen_at DESC FETCH FIRST 1 ROW WITH TIES
+                     ) o HAVING bool_and(coalesce(((d.updated_at>g.recorded_at AND o.first_seen_at>g.recorded_at)
+                          OR EXISTS(SELECT FROM recent r JOIN jkc_ingest_recheck h
+                                  ON h.day=r.trade_date AND h.code=g.code
+                                 AND h.reason='inflight_daily:'||r.batch_id
+                               WHERE r.trade_date=g.trade_date
+                                 AND d.updated_at BETWEEN h.detected_at AND h.claimed_at
+                                 AND o.first_seen_at BETWEEN h.detected_at AND h.claimed_at))
+                        AND o.b->2=to_jsonb(d.close) AND o.b->5=to_jsonb(d.volume),false)))
           UNION ALL
           SELECT g.trade_date,g.code,'verified_zero' FROM gaps g
             JOIN jkc_ingest_zero z ON z.day=g.trade_date AND z.code=g.code AND z.verified_at>g.recorded_at
             JOIN jkc_ingest_quote q ON q.day=z.day AND q.phase='closing' AND q.batch_id=z.batch_id
+        ))";
+    return sql;
+}
+
+// A marker may corroborate a receipt but is never itself a pending signal.
+// Revalidate daily notifications in the same statement as each consumer.
+static const std::string& pending_sql() {
+    static const std::string sql=evidence_sql()+R"(, eligible AS MATERIALIZED (
+          SELECT r.day,r.code,r.reason,r.detected_at FROM jkc_ingest_recheck r
+           WHERE r.claimed_at IS NULL AND r.reason IN ('name','verified_zero','daily')
+             AND r.day BETWEEN $1::date-7 AND $1::date-1
+             AND r.day>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
+             AND (r.reason<>'daily' OR EXISTS (
+                SELECT FROM signals v WHERE v.trade_date=r.day AND v.code=r.code AND v.reason='daily'))
+        )
+    )";
+    return sql;
+}
+
+void Queue::recheck(Second now) {
+    auto db = pool_.acquire();
+    Transaction tx(db);
+    writer_fence(db,writer_,archives_);
+    db.exec("UPDATE jkc_ingest_fact SET available_at=clock_timestamp() WHERE available_at IS NULL");
+    db.exec("UPDATE jkc_ingest_observation SET available_at=clock_timestamp() WHERE available_at IS NULL");
+    if (!archives_) {writer_fence(db,writer_,archives_);tx.commit();return;}
+    // Terminal legacy/CLI receipts are not restart requests. Only a later
+    // matching name, independently verified zero or positive dated bar can
+    // reopen one of their explicitly named gaps. Never scan all fund_daily.
+    db.exec(evidence_sql()+R"(, pending AS (
+          INSERT INTO jkc_ingest_issue(day,kind,code,source,reason)
+          SELECT g.trade_date,'archive',g.code,'name','pending_info'
+            FROM gaps g LEFT JOIN fund_info f ON f.code=g.code
+            WHERE g.no_name AND NOT coalesce(f.name ~ '[^[:space:]]',false)
+          ON CONFLICT DO NOTHING
         )
         INSERT INTO jkc_ingest_recheck(day,code,reason)
         SELECT trade_date,code,reason FROM signals
@@ -592,21 +656,21 @@ void Queue::recheck(Second now) {
           AND i.day>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
          ON CONFLICT DO NOTHING
     )",{day_of(now)});
-    db.exec(R"(
+    db.exec(pending_sql()+R"(
         INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget)
-        SELECT DISTINCT 'archive',r.day,30600,to_timestamp($1::bigint),to_timestamp($1::bigint)+interval '1 day',3
-          FROM jkc_ingest_recheck r
+        SELECT DISTINCT 'archive',r.day,30600,to_timestamp($2::bigint),to_timestamp($2::bigint)+interval '1 day',3
+          FROM eligible r
           JOIN trade_calendar c ON c.trade_date=r.day AND c.is_trading
           JOIN jkc_archive_authority a ON r.day BETWEEN a.first_day AND a.last_day
-         WHERE r.claimed_at IS NULL AND r.reason IN ('verified_zero','name','daily')
+         WHERE r.reason IN ('verified_zero','name','daily')
           AND r.day>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
-           AND r.day>=(to_timestamp($1::bigint) AT TIME ZONE 'Asia/Shanghai')::date-7
-           AND to_timestamp($1::bigint)>=(r.day+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai'
+           AND r.day>=(to_timestamp($2::bigint) AT TIME ZONE 'Asia/Shanghai')::date-7
+           AND to_timestamp($2::bigint)>=(r.day+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai'
            AND (EXISTS(SELECT FROM jkc_ingest_roster z WHERE z.day=r.day)
              OR EXISTS(SELECT FROM archive_daily l WHERE l.trade_date=r.day AND l.state IN ('manual','failed','partial'))
              OR EXISTS(SELECT FROM jkc_archive_revision v WHERE v.trade_date=r.day))
         ON CONFLICT DO NOTHING
-    )",{to_string(now)});
+    )",{day_of(now),to_string(now)});
     db.exec(R"(
         INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget)
         SELECT 'repair',$1::date,0,to_timestamp($2::bigint),
@@ -620,26 +684,28 @@ void Queue::recheck(Second now) {
     )",{day_of(now),to_string(now)});
     // A finite new chance per witnessed change, not an unbounded restart loop.
     // Signals arriving during an in-flight submission remain unclaimed.
-    db.exec(R"(
-        WITH armed AS (
-          UPDATE jkc_ingest_job j SET state='retry',due_at=to_timestamp($1::bigint),
+    db.exec(pending_sql()+R"(
+        , armed AS (
+          UPDATE jkc_ingest_job j SET state='retry',due_at=to_timestamp($2::bigint),
               budget=GREATEST(budget,attempt+1),
-              deadline=GREATEST(deadline,to_timestamp($1::bigint)+interval '1 hour'),
-              updated_at=to_timestamp($1::bigint)
+              deadline=GREATEST(deadline,to_timestamp($2::bigint)+interval '1 hour'),
+              updated_at=to_timestamp($2::bigint)
            WHERE kind='archive' AND (state IN ('partial','manual','failed','retry','expired')
-                    OR (state='complete' AND EXISTS(SELECT FROM jkc_ingest_recheck n
-                        WHERE n.day=j.day AND n.reason='daily' AND n.claimed_at IS NULL)))
-             AND j.day>=(to_timestamp($1::bigint) AT TIME ZONE 'Asia/Shanghai')::date-7
+                    OR (state='complete' AND EXISTS(SELECT FROM eligible n
+                        WHERE n.day=j.day AND n.reason='daily')))
+             AND j.day>=(to_timestamp($2::bigint) AT TIME ZONE 'Asia/Shanghai')::date-7
              AND j.day>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
-             AND to_timestamp($1::bigint)>=(j.day+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai'
+             AND to_timestamp($2::bigint)>=(j.day+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai'
              AND EXISTS(SELECT FROM trade_calendar t WHERE t.trade_date=j.day AND t.is_trading)
              AND attempt<12 AND EXISTS(SELECT FROM jkc_archive_authority a WHERE j.day BETWEEN a.first_day AND a.last_day)
-             AND EXISTS (SELECT FROM jkc_ingest_recheck s WHERE s.day=j.day AND s.claimed_at IS NULL)
+             AND EXISTS (SELECT FROM eligible s WHERE s.day=j.day AND s.reason IN ('daily','name','verified_zero'))
            RETURNING day
         )
-        UPDATE jkc_ingest_recheck r SET claimed_at=to_timestamp($1::bigint)
-        FROM armed WHERE r.day=armed.day AND r.claimed_at IS NULL
-    )",{to_string(now)});
+        UPDATE jkc_ingest_recheck r SET claimed_at=to_timestamp($2::bigint)
+        FROM armed JOIN eligible e ON e.day=armed.day
+        WHERE (r.day,r.code,r.reason,r.detected_at)=(e.day,e.code,e.reason,e.detected_at)
+          AND r.claimed_at IS NULL AND r.reason IN ('daily','name','verified_zero')
+    )",{day_of(now),to_string(now)});
     writer_fence(db,writer_,archives_);
     tx.commit();
 }

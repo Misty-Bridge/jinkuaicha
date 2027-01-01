@@ -120,16 +120,25 @@ void recovery(Pool& pool,Pool& setup,const std::string& isolated) {
         ++now;
     };
     quiet("manual and witnessed does not imply retry");
-    auto bar=[&](string code,string source,string price,string vol,string status) {
-        auto db=setup.acquire();
+    auto bar=[&](string code,string source,string price,string vol,string status,bool witnessed=false) {
+        auto db=pool.acquire();
+        Transaction tx(db);
+        if (witnessed) {
+            Json body={{"code",0},{"data",Json::object()}};
+            body["data"]["sh"+code]["day"]=Json::array({Json::array({friday,price,price,price,price,vol})});
+            const auto raw=body.dump();
+            auto observation=history_observation(raw,code,now);
+            store_original(db,observation,raw);
+            store_observation(db,observation);
+        }
         db.exec(R"(
            INSERT INTO fund_daily(code,trade_date,close,volume,data_source,suspension_status,updated_at)
              VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())
            ON CONFLICT(code,trade_date) DO UPDATE SET close=excluded.close,volume=excluded.volume,
                 data_source=excluded.data_source,suspension_status=excluded.suspension_status,updated_at=clock_timestamp()
         )",{code,friday,price,vol,source,status});
-        auto writer=pool.acquire();
-        signal(writer,friday,code,"daily");
+        signal(db,friday,code,"daily");
+        tx.commit();
     };
     bar("510003","tencent_kline","1.112","100","trading");
     quiet("unrelated late trade does not reopen a manual gap");
@@ -151,6 +160,9 @@ void recovery(Pool& pool,Pool& setup,const std::string& isolated) {
     }
     quiet("a clock-only touch with no new witness does not reopen");
     bar("510002","tencent_kline","1.224","101","trading");
+    quiet("no authenticated observation for an otherwise valid daily notification");
+    now=tue+at(20,30); // Dated Friday correction collected after Tuesday close.
+    bar("510002","tencent_kline","1.224","101","trading",true);
     q.recheck(now);
     auto repair=q.claim("archive",now);
     check(repair && repair->day==friday && repair->attempt==1,"fresh dated trade rechecks only that day");
@@ -161,13 +173,19 @@ void recovery(Pool& pool,Pool& setup,const std::string& isolated) {
         db.exec(R"(
             INSERT INTO jkc_archive_revision(trade_date,revision,batch_id,request_hash,evidence_hash,state,expected,price_saved,saved,receipt)
             VALUES($1,1,'frozen',repeat('0',64),repeat('1',64),'complete',20,19,20,
-                '{"missing_codes":[],"pending_info":[],"zero_codes":["510003"]}')
+                '{"verified":true,"expected":20,"saved":20,"price_saved":19,
+                  "codes":["510001","510002","510003","510004","510005","510006","510007","510008","510009","510010",
+                           "510011","510012","510013","510014","510015","510016","510017","510018","510019","510020"],
+                  "missing_codes":[],"pending_info":[],"zero_codes":["510003"],
+                  "zero_evidence":{"510003":{"batch_id":"frozen","code":"510003"}}}')
         )",{friday});
         db.exec("UPDATE jkc_ingest_job SET state='complete' WHERE day=$1 AND kind='archive'",{friday});
     }
-    bar("510002","tencent_kline","1.225","105","trading");
+    bar("510002","tencent_kline","1.225","105","trading",true);
     quiet("stale legacy receipt cannot override a completed revision");
     bar("510003","tencent_kline","1.23","105","trading");
+    quiet("no correction of a verified zero by an unwitnessed daily notification");
+    bar("510003","tencent_kline","1.23","105","trading",true);
     q.recheck(now);
     auto correction=q.claim("archive",now);
     check(correction && correction->attempt==2,"fresh trade corrects a previously verified zero");

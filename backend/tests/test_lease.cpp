@@ -122,6 +122,30 @@ struct Runner {
         report["reclaimed"]=recovered.claim("archive",clock).has_value();
     }
     void run(const std::string& mode) {
+        if (mode=="bar") {
+            // The producer commits a correction after the archive has taken
+            // its snapshot, but before its first receipt becomes visible.
+            auto db=workers.acquire();
+            Transaction tx(db);
+            db.exec(R"SQL(
+                UPDATE fund_daily SET close=1.02,volume=57,amount=5814,
+                    updated_at=clock_timestamp(),data_source='tencent_kline'
+                 WHERE trade_date='2024-12-23' AND code='160009'
+            )SQL");
+            db.exec(R"SQL(
+                INSERT INTO jkc_ingest_observation(day,code,market,source,unit,taken_at,sha256,sample)
+                VALUES('2024-12-23','160009','SZ','tencent_kline','lot',
+                       '2024-12-23T16:00:00+08:00',repeat('b',64),
+                       '{"rows":[["2024-12-23",1,1.02,1.02,1,57]]}')
+            )SQL");
+            signal(db,"2024-12-23","160009","daily");
+            tx.commit();
+            return;
+        }
+        if (mode=="claim_retry") {
+            claim(2);
+            return;
+        }
         if (mode=="early" || mode=="recheck") {
             queue.recheck(clock.load() - (mode=="early" ? 1 : 0));
             return;
