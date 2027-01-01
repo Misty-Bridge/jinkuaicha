@@ -579,7 +579,7 @@ void Queue::recheck(Second now) {
         ON CONFLICT(day,code,reason) DO UPDATE
            SET claimed_at=NULL,detected_at=clock_timestamp()
          WHERE excluded.reason='daily' AND jkc_ingest_recheck.claimed_at IS NOT NULL
-           AND EXISTS (SELECT FROM revised_prices p WHERE p.trade_date=excluded.day
+           AND EXISTS (SELECT FROM price_gaps p WHERE p.trade_date=excluded.day
                        AND p.code=excluded.code AND p.recorded_at>jkc_ingest_recheck.detected_at)
     )",{day_of(now)});
     // Detect late arrival from a different process, including the old info writer.
@@ -631,6 +631,8 @@ void Queue::recheck(Second now) {
                         WHERE n.day=j.day AND n.reason='daily' AND n.claimed_at IS NULL)))
              AND j.day>=(to_timestamp($1::bigint) AT TIME ZONE 'Asia/Shanghai')::date-7
              AND j.day>=coalesce((SELECT cutover_day FROM public.jkc_ingest_cutover),'-infinity'::date)
+             AND to_timestamp($1::bigint)>=(j.day+1+TIME '08:30') AT TIME ZONE 'Asia/Shanghai'
+             AND EXISTS(SELECT FROM trade_calendar t WHERE t.trade_date=j.day AND t.is_trading)
              AND attempt<12 AND EXISTS(SELECT FROM jkc_archive_authority a WHERE j.day BETWEEN a.first_day AND a.last_day)
              AND EXISTS (SELECT FROM jkc_ingest_recheck s WHERE s.day=j.day AND s.claimed_at IS NULL)
            RETURNING day
