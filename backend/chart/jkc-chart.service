@@ -1,0 +1,31 @@
+[Unit]
+Description=JKC local chart reader
+After=postgresql.service
+[Service]
+Type=simple
+User=jkc_chart_reader
+Group=jkc_chart_reader
+Environment=PGHOST=/run/postgresql PGPORT=5432
+EnvironmentFile=/etc/jkc-chart.conf
+ExecStart=/opt/jkc-chart/jkc_chart
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryHigh=48M
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=12
+CPUQuota=25%
+LimitCORE=0
+UMask=0077
+Restart=no
+[Install]
+WantedBy=multi-user.target
