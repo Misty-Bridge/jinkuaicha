@@ -1,0 +1,11 @@
+{
+  "classic.html": "3f60f3538f0bf38a3f742c9ff637fdf799a0db73ef5a93271dda63829323e811",
+  "_worker.js": "c95cfee66746f9a2773699512acb86bd43f48585b3f5d315df4cdc5ce692dc69",
+  "_routes.json": "d002f02fece7670bb182a1b815ec0ee0e90c0f20602efab17da2ea958d2cc42b",
+  "js/account.js": "e8a3644fbc29cd14ef077aa79c0f963d711341bc588c31921f82efd33ae2ed6b",
+  "js/admin.js": "01d76d7f4f5c616bf88372b802fc766fee5bbd53c5374e1e3d25ec40be684617",
+  "js/auth.js": "285929ea260ff785451eb05695beef9509991a79869dc54d34d09f369e6562a5",
+  "js/favorites-sync.js": "ef52723b91a78e4795de052c7d736e647af4d23ba125771ff1ce243a796653f7",
+  "js/settings-sync.js": "4a8e5117c9a29e3d38aa0e1a7c3d1f3963ac4ad99091abe2530b417b6b8e9716",
+  "js/supabase.js": "4a1e1e16bebffef869b722f74b019c575aae32ffab388267ee625805b952cffd"
+}
