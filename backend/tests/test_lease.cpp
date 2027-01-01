@@ -122,6 +122,10 @@ struct Runner {
         report["reclaimed"]=recovered.claim("archive",clock).has_value();
     }
     void run(const std::string& mode) {
+        if (mode=="early" || mode=="recheck") {
+            queue.recheck(clock.load() - (mode=="early" ? 1 : 0));
+            return;
+        }
         auto old=claim(1);
         report["first"]=old.batch_id();
         if (mode=="reclaim") before_submit(old);

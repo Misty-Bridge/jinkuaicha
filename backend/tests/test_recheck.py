@@ -9,6 +9,57 @@ from isolation import Sandbox
 
 
 class ClaimRights(unittest.TestCase):
+    def test_daily_gap_rearms_once_at_next_morning_on_a_trading_origin(self):
+        binary = Path(os.environ["JKC_TEST_LEASE"]).resolve(strict=True)
+        with Sandbox() as box:
+            configure(box)
+            box.schema("ingest/worker.sql")
+            seed(box, n=3, witnessed=0, legacy=True)
+            # A consumed signal predates the manual ledger. Newer daily evidence
+            # must match both price and volume before that signal can reopen.
+            box.sql(f"""
+              GRANT SELECT ON jkc_ingest_cutover TO qa_worker;
+              GRANT UPDATE (available_at) ON jkc_ingest_fact,jkc_ingest_observation TO qa_worker;
+              GRANT INSERT,UPDATE ON jkc_ingest_job,jkc_ingest_issue,jkc_ingest_recheck TO qa_worker;
+              INSERT INTO jkc_ingest_job(kind,day,slot,due_at,deadline,budget,state,attempt)
+                VALUES('archive','{MON}',30600,'2024-12-24T08:30:00+08:00',
+                       '2024-12-25T00:00:00+08:00',3,'manual',3);
+              UPDATE archive_daily SET updated_at='{MON}T16:10:00+08:00';
+              INSERT INTO jkc_ingest_recheck(day,code,reason,detected_at,claimed_at)
+                SELECT trade_date,'501001','daily',updated_at-interval '2 minutes',updated_at-interval '1 minute'
+                FROM archive_daily;
+              UPDATE fund_daily SET close=1.02,volume=100,amount=10200,
+                updated_at='{MON}T16:20:00+08:00',data_source='tencent_kline'
+                WHERE trade_date='{MON}' AND code='501001';
+            """)
+            ledger = "SELECT to_jsonb(a) FROM archive_daily a"
+            before = box.sql(ledger)
+            self.assertTrue(before)
+
+            def check(mode, expected):
+                box.run([binary, mode], env=box.runtime(), check=True)
+                self.assertEqual(box.sql("""SELECT state,attempt,budget,claimed_at IS NOT NULL
+                    FROM jkc_ingest_job JOIN jkc_ingest_recheck USING(day)"""), expected)
+                self.assertEqual(box.sql(ledger), before)
+                self.assertEqual(box.sql("SELECT count(*) FROM jkc_archive_revision"), "0")
+
+            check("recheck", "manual|3|3|t")
+            box.sql(f"""
+              INSERT INTO jkc_ingest_observation(day,code,market,source,unit,taken_at,first_seen_at,sha256,sample)
+                VALUES('{MON}','501001','SH','tencent_kline','lot',
+                       '{MON}T16:15:00+08:00','{MON}T16:16:00+08:00',
+                       repeat('a',64),'{{"rows":[["{MON}",1,1.02,1.02,1,100]]}}');
+            """)
+            check("early", "manual|3|3|f")
+            box.sql(f"UPDATE trade_calendar SET is_trading=false WHERE trade_date='{MON}'")
+            check("recheck", "manual|3|3|f")
+            # The release day itself need not be open.
+            box.sql(f"UPDATE trade_calendar SET is_trading=(trade_date='{MON}')")
+            check("recheck", "retry|3|4|t")
+            # Simulate a second terminal result with no newer evidence.
+            box.sql("UPDATE jkc_ingest_job SET state='manual'")
+            check("recheck", "manual|3|4|t")
+
     def test_archive_claim_needs_only_claim_timestamp_on_recheck(self):
         binary=Path(os.environ["JKC_TEST_LEASE"]).resolve(strict=True)
         with Sandbox() as box:
